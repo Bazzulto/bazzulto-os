@@ -10,18 +10,31 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_setfgpid(pid_arg: i32) -> i64 {
-    if pid_arg <= 0 {
+    // Convention:
+    //   pid_arg > 0 — promote that PID to terminal foreground.
+    //   pid_arg == 0 — restore the calling process as foreground (used by
+    //                  shells after waiting on a child to recover input).
+    //   pid_arg < 0 — invalid.
+    //
+    // Rejecting 0 outright caused the shell to hang after any external
+    // command: the dead child stayed marked as foreground and the TTY
+    // never routed input back to the shell.
+    if pid_arg < 0 {
         return EINVAL;
     }
-    let pid = crate::process::Pid::new(pid_arg as u16, 1);
     crate::scheduler::with_scheduler(|scheduler| {
+        let target_pid = if pid_arg == 0 {
+            scheduler.current_pid()
+        } else {
+            crate::process::Pid::new(pid_arg as u16, 1)
+        };
         // Clear foreground from all processes, set on target.
         for slot_index in 0..crate::scheduler::PID_MAX {
             if let Some(process) = scheduler.process_mut(crate::process::Pid::new(slot_index as u16, 1)) {
                 process.is_foreground = false;
             }
         }
-        if let Some(process) = scheduler.process_mut(pid) {
+        if let Some(process) = scheduler.process_mut(target_pid) {
             process.is_foreground = true;
             0i64
         } else {

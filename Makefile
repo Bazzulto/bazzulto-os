@@ -54,6 +54,7 @@ BSL_DIRS := \
 	DIR:/system/include \
 	DIR:/system/share \
 	DIR:/system/config \
+	DIR:/system/etc \
 	DIR:/system/fonts \
 	DIR:/system/fonts/JetBrainsMono \
 	DIR:/data \
@@ -69,6 +70,7 @@ BSL_DIRS := \
 DISK_FILES := \
 	$(_BSL_BIN_MAPPINGS) \
 	$(BSL_FONT_DIR)/JetBrainsMono/JetBrainsMono-Regular.ttf:/system/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf \
+	userspace/config/ld-musl-aarch64.path:/system/etc/ld-musl-aarch64.path \
 	userspace/config/disk-mounts:/system/config/disk-mounts \
 	userspace/config/system_config/passwd:/system/config/passwd \
 	userspace/config/system_config/shadow:/system/config/shadow \
@@ -84,7 +86,10 @@ DISK_FILES := \
 	tests/libc/test_string:/data/test/test_string \
 	tests/libc/test_signal:/data/test/test_signal \
 	tests/libc/test_time:/data/test/test_time \
-	tests/libc/test_pthread:/data/test/test_pthread
+	tests/libc/test_pthread:/data/test/test_pthread \
+	tests/dynlink/test_dynamic:/data/test/test_dynamic \
+	tests/dynlink/test_bsl:/data/test/test_bsl \
+	tests/dynlink/test_bsl_minimal:/data/test/test_bsl_minimal
 
 # ---------------------------------------------------------------------------
 # Default: build everything (kernel + disk image)
@@ -155,17 +160,26 @@ musl-patch:
 	@echo "Done."
 
 # ---------------------------------------------------------------------------
-# musl libc — static library for C programs
+# musl libc — shared library and dynamic linker
+#
+# musl's libc.so IS the dynamic linker — the same binary handles both roles.
+# The build also produces libc.a and crt objects as a side effect.
+#
+# --syslibdir=/system/lib: default library search path embedded in the
+#   dynamic linker.  LD_LIBRARY_PATH overrides this at runtime.
+#
+# The resulting libc.so is installed on disk as ld-bazzulto.so.1.
 # ---------------------------------------------------------------------------
 
 .PHONY: musl
 musl: musl-patch
-	@if [ ! -f $(MUSL_DIR)/config.mak ]; then \
-	    echo "Configuring musl..."; \
+	@if [ ! -f $(MUSL_DIR)/config.mak ] || grep -q 'disable-shared' $(MUSL_DIR)/config.mak; then \
+	    echo "Configuring musl (shared + dynamic linker)..."; \
+	    $(MAKE) -C $(MUSL_DIR) distclean 2>/dev/null; true; \
 	    cd $(MUSL_DIR) && ./configure \
 	        --target=aarch64-elf \
 	        --prefix=$(CURDIR)/$(MUSL_SYSROOT) \
-	        --disable-shared \
+	        --syslibdir=/system/lib \
 	        CROSS_COMPILE=aarch64-elf-; \
 	fi
 	$(MAKE) -C $(MUSL_DIR) -j$$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -210,6 +224,27 @@ $(ZONEINFO_SRCDIR)/tzdata.zi: $(ZONEINFO_SRCDIR)/northamerica \
 zoneinfo: $(ZONEINFO_STAMP)
 
 # ---------------------------------------------------------------------------
+# libbsl.so.1 — Bazzulto System Library (shared, C ABI)
+#
+# Built with the cross-compiler as a position-independent shared library.
+# Provides Bazzulto-specific APIs (diagnostics, system control) to C/C++
+# programs.  Syscalls are routed through the vDSO, same as musl.
+# ---------------------------------------------------------------------------
+
+LIBBSL_SRC   := userspace/libraries/libbsl/libbsl.c
+LIBBSL_OUT   := userspace/libraries/libbsl/libbsl.so.1
+BSL_HEADERS  := include/bazzulto
+
+$(LIBBSL_OUT): $(LIBBSL_SRC)
+	aarch64-elf-gcc -shared -fPIC -nostdlib \
+	    -Wl,-soname,libbsl.so.1 \
+	    -Wl,-z,max-page-size=0x1000 \
+	    -o $(LIBBSL_OUT) $(LIBBSL_SRC)
+
+.PHONY: libbsl
+libbsl: $(LIBBSL_OUT)
+
+# ---------------------------------------------------------------------------
 # Disk image — built with the host Rust toolchain, no external tools needed.
 # ---------------------------------------------------------------------------
 
@@ -228,15 +263,18 @@ $(MKBTRFS_BIN): $(MKBTRFS)/src/main.rs $(MKBTRFS)/Cargo.toml
 # Root disk — 1 GiB Btrfs volume containing the entire system.
 # Btrfs is the default root filesystem from v1.0 onward.
 .PHONY: disk
-disk: bsl zoneinfo $(MKBTRFS_BIN)
+disk: bsl libbsl zoneinfo $(MKBTRFS_BIN)
 	$(MKBTRFS_BIN) disk.img 1024 --label BAZZULTO $(DISK_FILES) $(BSL_DIRS) \
 	  TREE:$(BSL_SVC_DIR):/system/config/services \
 	  TREE:$(ZONEINFO_OUTDIR):/system/share/zoneinfo \
+	  $(MUSL_SYSROOT)/lib/libc.so:/system/lib/ld-bazzulto.so.1 \
+	  $(LIBBSL_OUT):/system/lib/libbsl.so.1 \
 	  $(MUSL_SYSROOT)/lib/libc.a:/system/lib/libc.a \
 	  $(MUSL_SYSROOT)/lib/crt1.o:/system/lib/crt1.o \
 	  $(MUSL_SYSROOT)/lib/crti.o:/system/lib/crti.o \
 	  $(MUSL_SYSROOT)/lib/crtn.o:/system/lib/crtn.o \
-	  TREE:$(MUSL_SYSROOT)/include:/system/include
+	  TREE:$(MUSL_SYSROOT)/include:/system/include \
+	  TREE:$(BSL_HEADERS):/system/include/bazzulto
 
 # Second disk — 2 GiB Btrfs volume, mounted at /home/user by the kernel.
 .PHONY: disk2

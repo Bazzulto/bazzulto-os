@@ -17,6 +17,25 @@ pub(super) unsafe fn sys_write(fd: i32, buffer_ptr: *const u8, length: usize) ->
         // POSIX.1-2017 write(2): EFAULT if buf is outside the accessible address space.
         return EFAULT;
     }
+    // Debug: mirror fd=1 (stdout) and fd=2 (stderr) writes to UART.
+    if (fd == 1 || fd == 2) && length > 0 && length <= 512 {
+        let slice = core::slice::from_raw_parts(buffer_ptr, length);
+        if fd == 1 {
+            crate::uart::puts("[stdout] ");
+        } else {
+            crate::uart::puts("[stderr] ");
+        }
+        for &b in slice {
+            if b == b'\n' {
+                if fd == 1 { crate::uart::puts("\n[stdout] "); } else { crate::uart::puts("\n[stderr] "); }
+            } else if b >= 0x20 && b < 0x7f {
+                crate::uart::putc(b);
+            } else {
+                crate::uart::putc(b'?');
+            }
+        }
+        crate::uart::puts("\n");
+    }
     let source_slice = core::slice::from_raw_parts(buffer_ptr, length);
 
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
@@ -165,6 +184,12 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
         Ok(s) => s,
         Err(_) => return EINVAL,
     };
+    // Debug: trace .so opens for dynamic linker debugging.
+    if name_raw.as_bytes().windows(3).any(|w| w == b".so") {
+        crate::uart::puts("[open] ");
+        crate::uart::puts(name_raw);
+        crate::uart::puts("\n");
+    }
     // Resolve relative paths (e.g. "./foo", "foo") to absolute before dispatch.
     // Scheme paths ("//proc:...") are always absolute and left unchanged.
     let name_abs_owned;

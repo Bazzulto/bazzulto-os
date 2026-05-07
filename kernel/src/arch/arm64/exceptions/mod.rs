@@ -310,9 +310,36 @@ pub extern "C" fn exception_handler_sync_el0(frame: *mut ExceptionFrame) {
 
     match ec {
         ec::SVC_AARCH64 => {
-            // Extract syscall number from ESR_EL1.ISS[15:0].
+            // Syscall number resolution.
+            //
+            // Two userspace dispatch paths reach here:
+            //
+            //   1. vDSO slot N (the inline `__syscall*` macros in musl's
+            //      `syscall_arch.h`): the slot is `svc #N; ret`, so the
+            //      ESR_EL1.ISS field carries the syscall number directly.
+            //
+            //   2. `__syscall_cp_asm` (musl's cancellation-point asm in
+            //      `arch/aarch64/syscall_cp.s`): unpatched musl emits a
+            //      raw `svc #0` and places the syscall number in x8 (the
+            //      Linux AArch64 syscall ABI). For these calls ESR.ISS is
+            //      always 0 and we MUST read x8.
+            //
+            // Resolution rule:
+            //   - Prefer ESR.ISS when non-zero (vDSO path; explicit and
+            //     immune to register clobbering).
+            //   - Fall back to x8 when ESR.ISS == 0. Both vDSO slot 0
+            //     (SYS_exit) and `__syscall_cp_asm` set x8 to the syscall
+            //     number, so this is unambiguous.
+            //
             // ARM ARM DDI 0487, §D13.2.36: ISS for SVC is imm16 = bits [15:0].
-            let syscall_number = unsafe { (*frame).esr & 0xFFFF };
+            // Linux arch/arm64/kernel/syscall.c uses x8 as the canonical
+            // syscall number register on AArch64.
+            let svc_imm = unsafe { (*frame).esr & 0xFFFF };
+            let syscall_number = if svc_imm != 0 {
+                svc_imm
+            } else {
+                unsafe { (*frame).x[8] }
+            };
             crate::systemcalls::dispatch(frame, syscall_number);
         }
         ec::DATA_ABORT_EL0 | ec::INSTRUCTION_ABORT_EL0 => {

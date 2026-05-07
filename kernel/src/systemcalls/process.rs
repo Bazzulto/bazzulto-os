@@ -9,7 +9,13 @@ use super::*;
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_exit(exit_code: i32) -> i64 {
+    sys_exit_raw(exit_code as i64)
+}
+
+pub(super) unsafe fn sys_exit_raw(exit_code_raw: i64) -> i64 {
+    let exit_code = exit_code_raw as i32;
     let pid = crate::scheduler::with_scheduler(|s| s.current_pid());
+    let _ = exit_code; // exit code is consumed by scheduler.exit() below
 
     // If this is the permissiond process, clear the registration so a
     // restart can re-register.
@@ -97,21 +103,37 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
     // Collect the parent's environ so the child inherits it on the initial stack.
     // We build a Vec<Vec<u8>> of "KEY=VALUE" byte strings first, then build
     // &[&[u8]] slices for load_elf.
-    let parent_environ: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+    let (parent_environ, spawn_uid, spawn_gid): (alloc::vec::Vec<alloc::vec::Vec<u8>>, u32, u32) =
         crate::scheduler::with_scheduler(|scheduler| {
             match scheduler.current_process() {
-                Some(p) => p.environ.iter()
-                    .map(|s| s.as_bytes().to_vec())
-                    .collect(),
-                None => alloc::vec::Vec::new(),
+                Some(p) => (
+                    p.environ.iter().map(|s| s.as_bytes().to_vec()).collect(),
+                    p.uid,
+                    p.gid,
+                ),
+                None => (alloc::vec::Vec::new(), 0, 0),
             }
         });
     let envp_slices: alloc::vec::Vec<&[u8]> =
         parent_environ.iter().map(|v| v.as_slice()).collect();
 
+    // For spawn the child inherits the parent's identity unchanged (no exec setuid).
+    let spawn_identity = crate::loader::ProcessIdentity {
+        uid:  spawn_uid,
+        euid: spawn_uid,
+        gid:  spawn_gid,
+        egid: spawn_gid,
+    };
+
     // Load the ELF into a new address space.
+    //
+    // POSIX exec convention: argv[0] = program name. musl ldso dereferences
+    // argv[0] very early during dynamic-linker init, so passing an empty argv
+    // crashes any dynamically-linked binary.
+    let argv0: &[u8] = name.as_bytes();
+    let argv_slices: [&[u8]; 1] = [argv0];
     let loaded = crate::memory::with_physical_allocator(|phys| {
-        crate::loader::load_elf(elf_data, phys, &[], &envp_slices)
+        crate::loader::load_elf(elf_data, phys, &argv_slices, &envp_slices, spawn_identity)
     });
 
     let loaded = match loaded {
@@ -599,9 +621,22 @@ pub(super) unsafe fn sys_exec(
     let mut argv_bufs = [[0u8; 256]; 64];
     let mut argv_lens = [0usize; 64];
     let argv_count = read_user_string_array_into::<64>(argv_ptr, &mut argv_bufs, &mut argv_lens);
-    let argv: alloc::vec::Vec<&[u8]> = (0..argv_count)
+    let parsed_argv: alloc::vec::Vec<&[u8]> = (0..argv_count)
         .map(|i| &argv_bufs[i][..argv_lens[i]])
         .collect();
+
+    // POSIX-defensive: when the caller hands us an empty argv (or argv = NULL),
+    // inject the resolved program name as argv[0].  Every POSIX shell does this
+    // (`execve(path, [path, ...], envp)`), and musl ldso dereferences argv[0]
+    // very early during dynamic-linker init.  This mirrors what we do in the
+    // boot-time spawn paths and shields the system from any caller that
+    // forgets to set argv[0].
+    let argv0_default: [&[u8]; 1] = [name.as_bytes()];
+    let argv: alloc::vec::Vec<&[u8]> = if parsed_argv.is_empty() {
+        argv0_default.iter().copied().collect()
+    } else {
+        parsed_argv
+    };
 
     // Parse envp: NULL-terminated array of NUL-terminated C string pointers.
     // Cap at 128 entries.
@@ -612,8 +647,43 @@ pub(super) unsafe fn sys_exec(
         .map(|i| &envp_bufs[i][..envp_lens[i]])
         .collect();
 
+    // Compute process identity for the auxiliary vector.
+    //
+    // The new process's effective UID/GID after exec depends on whether the
+    // binary has setuid/setgid bits.  musl's dynlink.c uses AT_UID/AT_EUID/
+    // AT_GID/AT_EGID/AT_SECURE to decide whether to trust LD_LIBRARY_PATH.
+    // Without these entries, musl sets libc.secure=1 and ignores LD_LIBRARY_PATH,
+    // so shared libraries in non-standard paths (e.g. /system/lib) are not found.
+    //
+    // Reference: musl ldso/dynlink.c `libc.secure` init, Linux fs/binfmt_elf.c.
+    let exec_identity = {
+        let (current_uid, current_gid, current_euid, current_egid) =
+            crate::scheduler::with_scheduler(|scheduler| {
+                scheduler.current_process()
+                    .map(|p| (p.uid, p.gid, p.euid, p.egid))
+                    .unwrap_or((0, 0, 0, 0))
+            });
+        // New effective UID/GID after exec: if the inode has setuid/setgid bits,
+        // the effective ID becomes the file's owner/group; otherwise unchanged.
+        let (new_euid, new_egid) = vfs_inode.as_ref().map(|inode| {
+            let stat = inode.stat();
+            let s_isuid = stat.mode & 0o4000 != 0;
+            let s_isgid = stat.mode & 0o2000 != 0;
+            (
+                if s_isuid { stat.uid } else { current_euid },
+                if s_isgid { stat.gid } else { current_egid },
+            )
+        }).unwrap_or((current_euid, current_egid));
+        crate::loader::ProcessIdentity {
+            uid:  current_uid,
+            euid: new_euid,
+            gid:  current_gid,
+            egid: new_egid,
+        }
+    };
+
     let loaded = crate::memory::with_physical_allocator(|phys| {
-        crate::loader::load_elf(elf_data, phys, &argv, &envp)
+        crate::loader::load_elf(elf_data, phys, &argv, &envp, exec_identity)
     });
 
     let loaded = match loaded {
@@ -723,13 +793,6 @@ pub(super) unsafe fn sys_exec(
             (*frame).elr = loaded.entry_point;
             (*frame).spsr = 0; // EL0 state
             (*frame).sp = loaded.initial_stack_pointer;
-            crate::uart::puts("[exec] sp=");
-            crate::uart::put_hex(loaded.initial_stack_pointer);
-            crate::uart::puts(" demand=[");
-            crate::uart::put_hex(loaded.stack_demand_base);
-            crate::uart::puts(", ");
-            crate::uart::put_hex(loaded.stack_demand_top);
-            crate::uart::puts(")\r\n");
             // Clear GP registers x0–x30, then set AArch64 SysV ABI entry args:
             //   x0 = argc, x1 = argv VA, x2 = envp VA.
             // x0 is written by dispatch() using this function's return value.

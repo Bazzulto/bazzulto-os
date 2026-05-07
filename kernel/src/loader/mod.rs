@@ -41,10 +41,51 @@ const ELF_MACHINE_AARCH64: u16 = 183;
 /// ELF program header type: loadable segment.
 const PT_LOAD: u32 = 1;
 
+/// ELF program header type: interpreter path.
+/// When present, the kernel loads the specified interpreter (dynamic linker)
+/// and sets the process entry point to the interpreter's entry.
+/// Reference: ELF-64 Object File Format v1.5, §5; Linux fs/binfmt_elf.c.
+const PT_INTERP: u32 = 3;
+
+/// ELF program header type: program header table itself.
+/// Used to locate the phdr in memory for the auxiliary vector (AT_PHDR).
+const PT_PHDR: u32 = 6;
+
 /// ELF segment flag: execute permission.
 const PF_X: u32 = 0x1;
 /// ELF segment flag: write permission.
 const PF_W: u32 = 0x2;
+
+// ---------------------------------------------------------------------------
+// Auxiliary vector types — passed on the initial stack after envp[].
+//
+// The dynamic linker reads these to locate the main binary's program headers
+// and entry point.  musl reads AT_PAGESZ and AT_RANDOM even for static
+// binaries.
+//
+// Reference: Linux include/uapi/linux/auxvec.h, glibc elf/elf.h.
+// ---------------------------------------------------------------------------
+
+const AT_NULL:    u64 = 0;   // End of auxiliary vector.
+const AT_PHDR:    u64 = 3;   // VA of program header table of the main binary.
+const AT_PHENT:   u64 = 4;   // Size of one program header entry (56 bytes).
+const AT_PHNUM:   u64 = 5;   // Number of program header entries.
+const AT_PAGESZ:  u64 = 6;   // System page size.
+const AT_BASE:    u64 = 7;   // Load base of the interpreter (0 if none).
+const AT_ENTRY:   u64 = 9;   // Original entry point of the main binary.
+const AT_UID:     u64 = 11;  // Real user ID of the calling process.
+const AT_EUID:    u64 = 12;  // Effective user ID of the calling process.
+const AT_GID:     u64 = 13;  // Real group ID of the calling process.
+const AT_EGID:    u64 = 14;  // Effective group ID of the calling process.
+const AT_SECURE:  u64 = 23;  // Non-zero if the process is setuid/setgid.
+const AT_RANDOM:  u64 = 25;  // VA of 16 random bytes (for stack canary, etc.).
+const AT_EXECFN:  u64 = 31;  // VA of the executable filename string.
+
+/// One entry in the auxiliary vector: (type, value).
+struct AuxvEntry {
+    auxv_type: u64,
+    value: u64,
+}
 
 // ---------------------------------------------------------------------------
 // ELF64 header — §4 of the ELF-64 spec.
@@ -343,11 +384,26 @@ pub fn compute_binary_hash(elf_data: &[u8]) -> Option<[u8; 32]> {
 /// # Safety
 /// `elf_data` must be a valid ELF64 binary.
 /// `allocator` must be the active physical allocator with IRQs disabled.
+/// Process identity forwarded into the auxiliary vector.
+///
+/// Fields: (real_uid, effective_uid, real_gid, effective_gid).
+/// `AT_SECURE` is derived from `euid != uid || egid != gid`.
+///
+/// Reference: Linux fs/binfmt_elf.c `create_elf_tables()` — AT_UID through
+/// AT_SECURE are required by musl's `libc.secure` check in dynlink.c.
+pub struct ProcessIdentity {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+}
+
 pub unsafe fn load_elf(
     elf_data: &[u8],
     allocator: &mut PhysicalAllocator,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    identity: ProcessIdentity,
 ) -> Result<LoadedImage, LoaderError> {
     // --- 1. Validate ELF header ---
     if elf_data.len() < core::mem::size_of::<Elf64Header>() {
@@ -399,11 +455,75 @@ pub unsafe fn load_elf(
         0
     };
 
-    // --- 3. Map PT_LOAD segments ---
+    // --- 3. Pre-scan: detect PT_INTERP and PT_PHDR ---
     let program_header_count = header.e_phnum as usize;
     let program_header_offset = header.e_phoff as usize;
     let program_header_entry_size = header.e_phentsize as usize;
-    // Track the highest mapped VA to compute brk_start.
+
+    let mut interp_path: Option<alloc::vec::Vec<u8>> = None;
+    let mut phdr_vaddr: u64 = 0; // VA of PT_PHDR segment (for auxv AT_PHDR)
+    // Track the first PT_LOAD's file offset and virtual address so we can
+    // reconstruct AT_PHDR when the binary lacks an explicit PT_PHDR entry.
+    // Many ET_EXEC binaries do include PT_PHDR, but ELFs produced by minimal
+    // linkers may omit it.  In standard ELF layout the program headers live
+    // inside the first PT_LOAD segment, so:
+    //     phdr_va = first_load_vaddr + (e_phoff - first_load_offset)
+    let mut first_load_vaddr:  u64 = 0;
+    let mut first_load_offset: u64 = 0;
+    let mut first_load_seen:   bool = false;
+
+    for index in 0..program_header_count {
+        let ph_offset = program_header_offset
+            .checked_add(index.checked_mul(program_header_entry_size)
+                .ok_or(LoaderError::Truncated)?)
+            .ok_or(LoaderError::Truncated)?;
+        if ph_offset + core::mem::size_of::<Elf64ProgramHeader>() > elf_data.len() {
+            return Err(LoaderError::Truncated);
+        }
+        let ph: Elf64ProgramHeader = core::ptr::read_unaligned(
+            elf_data.as_ptr().add(ph_offset) as *const Elf64ProgramHeader
+        );
+
+        if ph.p_type == PT_INTERP {
+            // Read the interpreter path (NUL-terminated string in the segment).
+            let start = ph.p_offset as usize;
+            let len = ph.p_filesz as usize;
+            if start + len <= elf_data.len() && len > 1 {
+                let mut path = alloc::vec::Vec::new();
+                // Copy the path bytes, strip the trailing NUL.
+                for &b in &elf_data[start..start + len] {
+                    if b == 0 { break; }
+                    path.push(b);
+                }
+                if !path.is_empty() {
+                    interp_path = Some(path);
+                }
+            }
+        } else if ph.p_type == PT_PHDR {
+            phdr_vaddr = ph.p_vaddr;
+        } else if ph.p_type == PT_LOAD && !first_load_seen {
+            first_load_vaddr  = ph.p_vaddr;
+            first_load_offset = ph.p_offset;
+            first_load_seen   = true;
+        }
+    }
+
+    // If no PT_PHDR was found, derive AT_PHDR from the first PT_LOAD.
+    //
+    // Note: e_phoff is a FILE offset, NOT a virtual address. The previous
+    // implementation assigned e_phoff directly to phdr_vaddr, which broke
+    // any binary without PT_PHDR (the resulting AT_PHDR pointed at a low
+    // unmapped address like 0x40, not at the actual in-memory PHDRs).
+    //
+    // Standard ELF layout maps the first PT_LOAD with file offset 0 covering
+    // the ELF header and the program headers, so:
+    //     phdr_va = first_load_vaddr + (e_phoff - first_load_offset)
+    if phdr_vaddr == 0 && header.e_phoff > 0 && first_load_seen {
+        phdr_vaddr = first_load_vaddr
+            + header.e_phoff.saturating_sub(first_load_offset);
+    }
+
+    // --- 4. Map PT_LOAD segments of the main binary ---
     let mut segments_end: u64 = 0;
 
     for index in 0..program_header_count {
@@ -429,43 +549,48 @@ pub unsafe fn load_elf(
         let segment_page_count = ((segment_end_page - segment_vaddr_page) / page_size) as usize;
 
         if segment_vaddr % page_size != ph.p_vaddr % page_size {
-            // Page offset within the segment must be preserved.
-            // Both must agree on intra-page offset.
-            // Actually: ELF spec requires p_vaddr % p_align == p_offset % p_align.
-            // We check that p_vaddr is page-aligned for simplicity.
             if ph.p_vaddr % page_size != 0 {
                 return Err(LoaderError::UnalignedSegment);
             }
         }
 
-        // Select page flags based on segment permissions.
         let flags = if ph.p_flags & PF_X != 0 {
             PAGE_FLAGS_USER_CODE
         } else {
             PAGE_FLAGS_USER_DATA
         };
 
-        // Allocate physical pages, copy data, map.
         for page_index in 0..segment_page_count {
             let phys = allocator.alloc().ok_or(LoaderError::OutOfPhysicalMemory)?;
             let phys_virt = phys.to_virtual(hhdm_offset).as_ptr::<u8>();
-
-            // Zero the physical page.
             core::ptr::write_bytes(phys_virt, 0, page_size as usize);
 
-            // Copy file data into the page (only up to p_filesz).
             let page_vaddr = segment_vaddr_page + page_index as u64 * page_size;
-            // Offset of this page within the segment (in file).
-            let segment_page_start = page_vaddr.saturating_sub(segment_vaddr);
-            let file_offset = ph.p_offset as usize + segment_page_start as usize;
+
+            // Handle non-page-aligned segments.  When the segment starts
+            // mid-page (p_vaddr % page_size != 0), the first page's data
+            // must be written at the intra-page offset, not at byte 0.
+            //
+            // dest_offset: where within the physical page to start writing.
+            // segment_page_start: how far into the segment's file data we are.
+            let (dest_offset, segment_page_start) = if page_vaddr < segment_vaddr {
+                // First page: segment starts partway through this page.
+                let intra = (segment_vaddr - page_vaddr) as usize;
+                (intra, 0usize)
+            } else {
+                (0usize, (page_vaddr - segment_vaddr) as usize)
+            };
+
+            let file_offset = ph.p_offset as usize + segment_page_start;
             let file_bytes_remaining =
-                (ph.p_filesz as usize).saturating_sub(segment_page_start as usize);
-            let copy_length = file_bytes_remaining.min(page_size as usize);
+                (ph.p_filesz as usize).saturating_sub(segment_page_start);
+            let space_in_page = page_size as usize - dest_offset;
+            let copy_length = file_bytes_remaining.min(space_in_page);
 
             if copy_length > 0 && file_offset + copy_length <= elf_data.len() {
                 core::ptr::copy_nonoverlapping(
                     elf_data.as_ptr().add(file_offset),
-                    phys_virt,
+                    phys_virt.add(dest_offset),
                     copy_length,
                 );
             }
@@ -480,7 +605,6 @@ pub unsafe fn load_elf(
                 .map_err(LoaderError::MappingFailed)?;
         }
 
-        // Track the highest virtual address mapped by this segment.
         let seg_top = segment_vaddr + ph.p_memsz;
         if seg_top > segments_end {
             segments_end = seg_top;
@@ -490,15 +614,141 @@ pub unsafe fn load_elf(
     // Compute brk_start: end of last PT_LOAD segment, page-aligned.
     let brk_start = align_up(segments_end, page_size);
 
-    // --- 4. Map signal trampoline ---
-    // The trampoline is one page at SIGNAL_TRAMPOLINE_VA.
-    // It contains one instruction: `svc #SYSCALL_SIGRETURN`.
+    // --- 5. Load interpreter (dynamic linker) if PT_INTERP is present ---
+    //
+    // When PT_INTERP is found, we load the interpreter ELF into the same
+    // address space at a high ASLR base (INTERP_LOAD_BASE + random offset).
+    // The process entry point becomes the interpreter's entry; it reads the
+    // auxiliary vector to find the main binary's phdr and entry point.
+    //
+    // Reference: Linux fs/binfmt_elf.c load_elf_interp().
+    let mut interpreter_base: u64 = 0;
+    let main_entry = header.e_entry + load_base + aslr_offset;
+    let entry_point;
+
+    if let Some(ref interp_path_bytes) = interp_path {
+        let interp_str = core::str::from_utf8(interp_path_bytes)
+            .map_err(|_| LoaderError::NotFound)?;
+
+        // Read the interpreter ELF from the VFS.
+        let interp_inode = crate::fs::vfs_resolve(interp_str, None)
+            .map_err(|_| LoaderError::NotFound)?;
+        let interp_size = interp_inode.stat().size as usize;
+        if interp_size == 0 {
+            return Err(LoaderError::NotFound);
+        }
+        let mut interp_elf = alloc::vec![0u8; interp_size];
+        let _ = interp_inode.read_at(0, &mut interp_elf);
+
+        // Validate the interpreter ELF.
+        if interp_elf.len() < core::mem::size_of::<Elf64Header>() {
+            return Err(LoaderError::Truncated);
+        }
+        let interp_header: Elf64Header = core::ptr::read_unaligned(
+            interp_elf.as_ptr() as *const Elf64Header
+        );
+        if interp_header.e_ident[..4] != ELF_MAGIC
+            || interp_header.e_ident[4] != ELF_CLASS_64
+            || interp_header.e_machine != ELF_MACHINE_AARCH64
+        {
+            return Err(LoaderError::UnsupportedFormat);
+        }
+
+        // Load the interpreter at a high base with ASLR.
+        // 0x4_0000_0000 (16 GiB) is well above the main binary's VA range.
+        // 0x10000 = 65536 pages of randomization (256 MiB span at 4 KiB pages).
+        const INTERP_LOAD_BASE: u64 = 0x0000_0004_0000_0000;
+        let interp_aslr = aslr_page_offset(page_size, 0x10000);
+        interpreter_base = INTERP_LOAD_BASE + interp_aslr;
+
+        // Map PT_LOAD segments of the interpreter.
+        let interp_ph_count = interp_header.e_phnum as usize;
+        let interp_ph_offset = interp_header.e_phoff as usize;
+        let interp_ph_entry_size = interp_header.e_phentsize as usize;
+
+        for index in 0..interp_ph_count {
+            let ph_offset = interp_ph_offset
+                .checked_add(index.checked_mul(interp_ph_entry_size)
+                    .ok_or(LoaderError::Truncated)?)
+                .ok_or(LoaderError::Truncated)?;
+            if ph_offset + core::mem::size_of::<Elf64ProgramHeader>() > interp_elf.len() {
+                return Err(LoaderError::Truncated);
+            }
+            let ph: Elf64ProgramHeader = core::ptr::read_unaligned(
+                interp_elf.as_ptr().add(ph_offset) as *const Elf64ProgramHeader
+            );
+
+            if ph.p_type != PT_LOAD {
+                continue;
+            }
+
+            // Interpreter is ET_DYN (position-independent): add our chosen base.
+            let segment_vaddr = ph.p_vaddr + interpreter_base;
+            let segment_vaddr_page = align_down(segment_vaddr, page_size);
+            let segment_end = segment_vaddr + ph.p_memsz;
+            let segment_end_page = align_up(segment_end, page_size);
+            let segment_page_count =
+                ((segment_end_page - segment_vaddr_page) / page_size) as usize;
+
+            let flags = if ph.p_flags & PF_X != 0 {
+                PAGE_FLAGS_USER_CODE
+            } else {
+                PAGE_FLAGS_USER_DATA
+            };
+
+            for page_index in 0..segment_page_count {
+                let phys = allocator.alloc().ok_or(LoaderError::OutOfPhysicalMemory)?;
+                let phys_virt = phys.to_virtual(hhdm_offset).as_ptr::<u8>();
+                core::ptr::write_bytes(phys_virt, 0, page_size as usize);
+
+                let page_vaddr = segment_vaddr_page + page_index as u64 * page_size;
+
+                // Same intra-page offset handling as the main binary loop.
+                let (dest_offset, segment_page_start) = if page_vaddr < segment_vaddr {
+                    let intra = (segment_vaddr - page_vaddr) as usize;
+                    (intra, 0usize)
+                } else {
+                    (0usize, (page_vaddr - segment_vaddr) as usize)
+                };
+
+                let file_offset = ph.p_offset as usize + segment_page_start;
+                let file_bytes_remaining =
+                    (ph.p_filesz as usize).saturating_sub(segment_page_start);
+                let space_in_page = page_size as usize - dest_offset;
+                let copy_length = file_bytes_remaining.min(space_in_page);
+
+                if copy_length > 0 && file_offset + copy_length <= interp_elf.len() {
+                    core::ptr::copy_nonoverlapping(
+                        interp_elf.as_ptr().add(file_offset),
+                        phys_virt.add(dest_offset),
+                        copy_length,
+                    );
+                }
+
+                page_table
+                    .map(
+                        VirtualAddress::new(page_vaddr),
+                        phys,
+                        flags,
+                        allocator,
+                    )
+                    .map_err(LoaderError::MappingFailed)?;
+            }
+        }
+
+        // Entry point is the interpreter's entry (relocated to our chosen base).
+        entry_point = interp_header.e_entry + interpreter_base;
+
+    } else {
+        // No interpreter: static binary — entry point is the main binary's.
+        entry_point = main_entry;
+    }
+
+    // --- 6. Map signal trampoline ---
     {
         let phys = allocator.alloc().ok_or(LoaderError::OutOfPhysicalMemory)?;
         let phys_virt = phys.to_virtual(hhdm_offset).as_ptr::<u32>();
-        // Zero the page.
         core::ptr::write_bytes(phys_virt as *mut u8, 0, page_size as usize);
-        // Write the trampoline instruction.
         core::ptr::write_volatile(phys_virt, SIGNAL_TRAMPOLINE_INSTRUCTION);
         page_table
             .map(
@@ -510,19 +760,11 @@ pub unsafe fn load_elf(
             .map_err(LoaderError::MappingFailed)?;
     }
 
-    // --- 5. User stack ---
-    // Stack top base + random ASLR offset (separate from load ASLR).
+    // --- 7. User stack ---
     let stack_aslr = aslr_page_offset(page_size, ASLR_MAX_OFFSET_PAGES);
     let stack_top = USER_STACK_TOP_BASE - stack_aslr;
     let stack_bottom = stack_top - USER_STACK_PAGES as u64 * page_size;
 
-    // Demand-paging stack: only the topmost page (which holds argv/envp) is
-    // mapped immediately.  All other pages in [stack_bottom, stack_top - page)
-    // are left unmapped; the page fault handler will allocate them on first
-    // access.  The guard page below stack_bottom is left unmapped as a sentinel.
-    //
-    // This reduces memory usage from USER_STACK_PAGES * 4 KiB to 1 page at
-    // exec time while still providing the full stack virtual address range.
     let top_page_va = stack_top - page_size;
     let stack_top_page_phys = allocator.alloc().ok_or(LoaderError::OutOfPhysicalMemory)?;
     let phys_virt = stack_top_page_phys.to_virtual(hhdm_offset).as_ptr::<u8>();
@@ -536,25 +778,59 @@ pub unsafe fn load_elf(
         )
         .map_err(LoaderError::MappingFailed)?;
 
-    // Build the AArch64 SYSV ABI argv/envp layout in the topmost stack page.
+    // --- 8. Build auxiliary vector ---
+    //
+    // For static binaries: AT_PAGESZ, AT_RANDOM, AT_UID, AT_EUID, AT_GID,
+    //   AT_EGID, AT_SECURE (musl reads these on all binaries).
+    // For dynamic binaries: additionally AT_PHDR, AT_PHNUM, AT_PHENT,
+    //   AT_ENTRY (original main entry), AT_BASE (interpreter load base).
+    //
+    // AT_RANDOM value is a placeholder — build_argv_on_stack replaces it
+    // with the actual VA of 16 random bytes placed in the string area.
+    //
+    // AT_UID / AT_EUID / AT_GID / AT_EGID: musl's dynlink.c uses these to
+    // set `libc.secure`.  If AT_SECURE is 0 and UID == EUID && GID == EGID,
+    // musl trusts LD_LIBRARY_PATH and LD_PRELOAD.  Without these entries in
+    // the auxv musl treats all processes as privileged (libc.secure = 1),
+    // which silently drops LD_LIBRARY_PATH — causing shared libraries in
+    // non-standard paths like /system/lib to not be found.
+    //
+    // Reference: Linux fs/binfmt_elf.c create_elf_tables(), musl ldso/dynlink.c
+    // `libc.secure` initialisation, Linux include/uapi/linux/auxvec.h.
+    let at_secure: u64 = if identity.euid != identity.uid || identity.egid != identity.gid { 1 } else { 0 };
+    let phdr_va = phdr_vaddr + load_base + aslr_offset;
+    let mut auxv_entries = alloc::vec![
+        AuxvEntry { auxv_type: AT_PAGESZ,  value: page_size },
+        AuxvEntry { auxv_type: AT_RANDOM,  value: 0 }, // replaced by build_argv_on_stack
+        AuxvEntry { auxv_type: AT_UID,     value: identity.uid  as u64 },
+        AuxvEntry { auxv_type: AT_EUID,    value: identity.euid as u64 },
+        AuxvEntry { auxv_type: AT_GID,     value: identity.gid  as u64 },
+        AuxvEntry { auxv_type: AT_EGID,    value: identity.egid as u64 },
+        AuxvEntry { auxv_type: AT_SECURE,  value: at_secure },
+    ];
+
+    if interp_path.is_some() {
+        // Dynamic binary: the interpreter needs these to find the main binary.
+        auxv_entries.push(AuxvEntry { auxv_type: AT_PHDR, value: phdr_va });
+        auxv_entries.push(AuxvEntry { auxv_type: AT_PHNUM, value: program_header_count as u64 });
+        auxv_entries.push(AuxvEntry { auxv_type: AT_PHENT, value: program_header_entry_size as u64 });
+        auxv_entries.push(AuxvEntry { auxv_type: AT_ENTRY, value: main_entry });
+        auxv_entries.push(AuxvEntry { auxv_type: AT_BASE, value: interpreter_base });
+    }
+
     let (initial_stack_pointer, argc, argv_va, envp_va) = build_argv_on_stack(
         argv,
         envp,
+        &auxv_entries,
         stack_top_page_phys,
         stack_top,
         hhdm_offset,
         page_size,
     );
 
-    let entry_point = header.e_entry + load_base + aslr_offset;
-
     // Map the vDSO code page read-only at VDSO_BASE_VA = 0x1000.
-    // Userspace branches into this page for all syscalls instead of encoding
-    // SVC immediates in compiled binaries (ABI stability).
-    // A mapping failure here is non-fatal: userspace falls back to direct SVC.
     let _ = crate::vdso::vdso_map_into_process(&mut page_table, allocator);
     // Map the vDSO data page read-only at 0x3000.
-    // Contains boot_rtc_seconds for the fast clock_gettime userspace implementation.
     let _ = crate::vdso::vdso_map_data_into_process(&mut page_table, allocator);
 
     Ok(LoadedImage {
@@ -583,6 +859,7 @@ pub unsafe fn load_elf(
 pub unsafe fn spawn_from_ramfs(
     scheduler: &mut crate::scheduler::Scheduler,
     elf_bytes: &'static [u8],
+    program_name: &str,
 ) -> Result<crate::process::Pid, LoaderError> {
     // 1. Create a new process slot.
     let parent_pid = scheduler.current_pid();
@@ -594,8 +871,16 @@ pub unsafe fn spawn_from_ramfs(
     // allocation (Box) because GlobalAlloc also accesses the physical allocator
     // internally — aliased mutable references would corrupt allocator state.
     // We return PageTable by value and box it after the closure returns.
+    // spawn_from_ramfs runs at boot with root identity (uid=0, euid=0, gid=0, egid=0).
+    //
+    // POSIX exec convention: argv[0] = program name. musl ldso dereferences
+    // argv[0] very early during dynamic-linker init, so passing an empty argv
+    // crashes any dynamically-linked binary.
+    let boot_identity = ProcessIdentity { uid: 0, euid: 0, gid: 0, egid: 0 };
+    let argv0: &[u8] = program_name.as_bytes();
+    let argv: [&[u8]; 1] = [argv0];
     let loaded = crate::memory::with_physical_allocator(|phys| {
-        load_elf(elf_bytes, phys, &[], &[])
+        load_elf(elf_bytes, phys, &argv, &[], boot_identity)
     })?;
     // Box the page table here, outside with_physical_allocator.
     let page_table_box = Box::new(loaded.page_table);
@@ -672,8 +957,16 @@ pub unsafe fn spawn_from_vfs(
         .create_process(Some(parent_pid))
         .ok_or(LoaderError::OutOfPhysicalMemory)?;
 
+    // spawn_from_vfs runs at boot with root identity (uid=0, euid=0, gid=0, egid=0).
+    //
+    // POSIX exec convention: argv[0] = program path. musl ldso dereferences
+    // argv[0] very early during dynamic-linker init, so passing an empty argv
+    // crashes any dynamically-linked binary.
+    let boot_identity = ProcessIdentity { uid: 0, euid: 0, gid: 0, egid: 0 };
+    let argv0: &[u8] = path.as_bytes();
+    let argv: [&[u8]; 1] = [argv0];
     let loaded = crate::memory::with_physical_allocator(|phys| {
-        load_elf(&elf_buf, phys, &[], &[])
+        load_elf(&elf_buf, phys, &argv, &[], boot_identity)
     })?;
     let page_table_box = Box::new(loaded.page_table);
 
@@ -717,7 +1010,7 @@ pub unsafe fn spawn_from_vfs(
 // build_argv_on_stack — write AArch64 SYSV initial stack layout
 // ---------------------------------------------------------------------------
 
-/// Write argc/argv/envp onto the topmost stack page.
+/// Write argc/argv/envp/auxv onto the topmost stack page.
 ///
 /// Returns `(new_sp, argc, argv_va, envp_va)`.
 ///
@@ -729,11 +1022,19 @@ pub unsafe fn spawn_from_vfs(
 /// [sp + 8*(argc+1)]           NULL  (end of argv[])
 /// [sp + 8*(argc+2) ..]        envp[0..envc-1] VAs
 /// [sp + 8*(argc+2+envc)]      NULL  (end of envp[])
-/// [string area]               "arg0\0arg1\0...\0KEY=VAL\0..."
+/// [sp + ..]                   auxv[0].type, auxv[0].value   (16 bytes each)
+/// [sp + ..]                   ...
+/// [sp + ..]                   AT_NULL, 0                    (terminator)
+/// [string area]               "arg0\0arg1\0...\0KEY=VAL\0..." + AT_RANDOM bytes
 /// ```
 ///
 /// The entire layout must fit within one page.  Excess entries are silently
-/// dropped (argv + envp entries capped at 64 each; total string area 3072 bytes).
+/// dropped (argv + envp entries capped at 64 each).
+///
+/// The auxiliary vector is written between the envp NULL terminator and the
+/// string area.  musl's `_start_c` walks past envp[] to find auxv.
+///
+/// Reference: Linux fs/binfmt_elf.c create_elf_tables(), glibc sysdeps/unix/sysv/linux/dl-auxv.h.
 ///
 /// # Safety
 /// `stack_top_page_phys` must be the physical address of the topmost mapped
@@ -742,6 +1043,7 @@ pub unsafe fn spawn_from_vfs(
 unsafe fn build_argv_on_stack(
     argv: &[&[u8]],
     envp: &[&[u8]],
+    auxv: &[AuxvEntry],
     stack_top_page_phys: PhysicalAddress,
     stack_top: u64,
     hhdm_offset: u64,
@@ -757,13 +1059,15 @@ unsafe fn build_argv_on_stack(
     // Kernel virtual address of the page (via HHDM) for writing.
     let page_ptr = stack_top_page_phys.to_virtual(hhdm_offset).as_ptr::<u8>();
 
-    // Header layout (pointer arrays):
+    // Header layout (pointer arrays + auxv):
     //   8 bytes  argc
     //   argc * 8 bytes  argv[] pointers
     //   8 bytes  NULL  (end of argv)
     //   envc * 8 bytes  envp[] pointers
     //   8 bytes  NULL  (end of envp)
-    let header_size = 8 * (1 + argc + 1 + envc + 1);
+    //   (auxv.len() + 1) * 16 bytes  auxv pairs + AT_NULL terminator
+    let auxv_count = auxv.len() + 1; // +1 for AT_NULL terminator
+    let header_size = 8 * (1 + argc + 1 + envc + 1) + 16 * auxv_count;
     let string_area_offset = header_size;
 
     // Write argc.
@@ -777,20 +1081,15 @@ unsafe fn build_argv_on_stack(
         |strings: &[&[u8]], slot_base: usize, mut cursor: usize| -> usize {
             for (index, s) in strings.iter().enumerate() {
                 let remaining = (page_size as usize).saturating_sub(cursor);
-                // Empty strings still need a NUL byte in the string area so that
-                // the pointer in the slot is non-NULL and points to "\0".
-                // An empty string with remaining == 0 is dropped (no space left).
                 if remaining == 0 {
                     let slot = page_ptr.add(slot_base + index * 8) as *mut u64;
                     core::ptr::write(slot, 0u64);
                     continue;
                 }
                 let copy_len = s.len().min(remaining.saturating_sub(1));
-                // Write string bytes (may be zero for an empty string).
                 if copy_len > 0 {
                     core::ptr::copy_nonoverlapping(s.as_ptr(), page_ptr.add(cursor), copy_len);
                 }
-                // Always write the NUL terminator.
                 *page_ptr.add(cursor + copy_len) = 0u8;
                 let string_va = page_va + cursor as u64;
                 let slot = page_ptr.add(slot_base + index * 8) as *mut u64;
@@ -810,14 +1109,46 @@ unsafe fn build_argv_on_stack(
 
     // envp[] starts immediately after the argv NULL.
     let envp_slot_base = argv_null_offset + 8;
-    // VA of envp[0] pointer slot (what x2 should hold on entry).
     let envp_va = page_va + envp_slot_base as u64;
 
-    let _string_cursor = write_string_array(envp, envp_slot_base, string_cursor);
+    let string_cursor = write_string_array(envp, envp_slot_base, string_cursor);
 
     // NULL terminator after envp[].
     let envp_null_offset = envp_slot_base + envc * 8;
     core::ptr::write(page_ptr.add(envp_null_offset) as *mut u64, 0u64);
+
+    // --- Auxiliary vector ---
+    // Written as (type: u64, value: u64) pairs immediately after envp NULL.
+    // AT_RANDOM is special: its value is a VA pointing to 16 random bytes
+    // that we place in the string area.
+    let auxv_base_offset = envp_null_offset + 8;
+    let mut string_cursor = string_cursor;
+
+    // Place 16 random bytes for AT_RANDOM in the string area.
+    let at_random_va = page_va + string_cursor as u64;
+    {
+        let random_bytes = read_aslr_entropy().to_le_bytes();
+        let random_bytes2 = read_aslr_entropy().to_le_bytes();
+        core::ptr::copy_nonoverlapping(random_bytes.as_ptr(), page_ptr.add(string_cursor), 8);
+        core::ptr::copy_nonoverlapping(random_bytes2.as_ptr(), page_ptr.add(string_cursor + 8), 8);
+        string_cursor += 16;
+    }
+
+    // Write each auxv entry.
+    for (i, entry) in auxv.iter().enumerate() {
+        let off = auxv_base_offset + i * 16;
+        let value = if entry.auxv_type == AT_RANDOM {
+            at_random_va // replace placeholder with actual VA
+        } else {
+            entry.value
+        };
+        core::ptr::write(page_ptr.add(off) as *mut u64, entry.auxv_type);
+        core::ptr::write(page_ptr.add(off + 8) as *mut u64, value);
+    }
+    // AT_NULL terminator.
+    let null_off = auxv_base_offset + auxv.len() * 16;
+    core::ptr::write(page_ptr.add(null_off) as *mut u64, AT_NULL);
+    core::ptr::write(page_ptr.add(null_off + 8) as *mut u64, 0u64);
 
     let new_sp  = page_va;
     let argv_va = page_va + 8;

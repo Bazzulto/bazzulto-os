@@ -70,9 +70,11 @@ pub unsafe fn sys_get_robust_list(pid: i32, head_ptr: u64, len_ptr: u64) -> i64 
 // ---------------------------------------------------------------------------
 
 pub unsafe fn sys_exit_group(exit_code: i32) -> i64 {
-    // For a single-threaded process this is identical to sys_exit.
-    // A multi-threaded implementation would signal all sibling threads first.
-    super::process::sys_exit(exit_code)
+    super::process::sys_exit_raw(exit_code as i64)
+}
+
+pub unsafe fn sys_exit_group_raw(exit_code_raw: i64) -> i64 {
+    super::process::sys_exit_raw(exit_code_raw)
 }
 
 // ---------------------------------------------------------------------------
@@ -124,7 +126,6 @@ pub unsafe fn sys_openat(dirfd: i32, path_ptr: *const u8, flags: i32, mode: u32)
         // TODO: resolve relative to open directory fd.
         return EBADF;
     }
-    // Delegate to the existing sys_open which already handles path resolution.
     super::io::sys_open(path_ptr, 0, flags, mode)
 }
 

@@ -85,7 +85,6 @@ qemu_debug.log
 .mcp.json
 invocation_reasons.yaml
 .qwen/
-.claude/
 
 # ---------------------------------------------------------------------------
 # Python

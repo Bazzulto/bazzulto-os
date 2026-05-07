@@ -286,6 +286,11 @@ const ESPIPE:   i64 = -29;
 /// Linux value: 0x01.
 const MAP_SHARED: i32 = 0x01;
 
+/// MAP_FIXED — place the mapping at exactly the requested address.
+/// Any pre-existing mappings in the range are silently replaced.
+/// Linux value: 0x10.
+const MAP_FIXED: i32 = 0x10;
+
 /// MAP_ANONYMOUS — not backed by a file; contents initialised to zero.
 /// Linux value: 0x20.
 const MAP_ANONYMOUS: i32 = 0x20;
@@ -548,7 +553,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
 
     let return_value: i64 = unsafe {
         match syscall_number {
-            EXIT          => sys_exit(arg0 as i32),
+            EXIT          => sys_exit_raw(arg0 as i64),
             WRITE         => sys_write(arg0 as i32, arg1 as *const u8, arg2 as usize),
             READ          => sys_read(arg0 as i32, arg1 as *mut u8, arg2 as usize),
             YIELD         => sys_yield(),
@@ -681,7 +686,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             SET_TID_ADDRESS  => posix_abi::sys_set_tid_address(arg0),
             SET_ROBUST_LIST  => posix_abi::sys_set_robust_list(arg0, arg1 as usize),
             GET_ROBUST_LIST  => posix_abi::sys_get_robust_list(arg0 as i32, arg1, arg2),
-            EXIT_GROUP       => posix_abi::sys_exit_group(arg0 as i32),
+            EXIT_GROUP       => posix_abi::sys_exit_group_raw(arg0 as i64),
             BRK              => posix_abi::sys_brk(arg0),
             OPENAT           => posix_abi::sys_openat(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as u32),
             FSTATAT          => posix_abi::sys_fstatat(arg0 as i32, arg1 as *const u8, arg2 as *mut u64, arg3 as i32),
@@ -739,6 +744,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             _          => ENOSYS,
         }
     };
+
 
     // For SVC exceptions, ELR_EL1 already holds the address of the instruction
     // AFTER the SVC (ARM ARM DDI 0487 §D1.10.1 "Preferred exception return address").

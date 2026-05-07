@@ -264,8 +264,19 @@ fn do_spawn(service_state: &mut ServiceState, binary: &str) {
             let mut binary_buf = [0u8; 512];
             let binary_len = binary.len().min(511);
             binary_buf[..binary_len].copy_from_slice(&binary.as_bytes()[..binary_len]);
-            let argv: [*const u8; 1] = [core::ptr::null()];
-            let envp: [*const u8; 1] = [core::ptr::null()];
+            // argv[0] must be the program path: POSIX exec convention. musl
+            // ldso dereferences argv[0] very early (before openat of any .so),
+            // so passing argv = [NULL] crashes dynamic binaries during init.
+            let argv: [*const u8; 2] = [binary_buf.as_ptr(), core::ptr::null()];
+            let env_ld   = b"LD_LIBRARY_PATH=/system/lib\0";
+            let env_path = b"PATH=/system/bin\0";
+            let env_home = b"HOME=/home/user\0";
+            let envp: [*const u8; 4] = [
+                env_ld.as_ptr(),
+                env_path.as_ptr(),
+                env_home.as_ptr(),
+                core::ptr::null(),
+            ];
             raw::raw_exec(binary_buf.as_ptr(), argv.as_ptr(), envp.as_ptr());
             // exec failed — exit child.
             raw::raw_exit(1);
