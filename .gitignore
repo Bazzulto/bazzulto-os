@@ -103,3 +103,18 @@ __pycache__/
 *.pem
 *.key
 .api_docs_stamp
+
+# C test programs and libbsl are built from source (make tests / make libbsl)
+tests/libc/*
+!tests/libc/*.c
+tests/dynlink/*
+!tests/dynlink/*.c
+userspace/libraries/libbsl/libbsl.so.1
+build/
+
+# Beads / Dolt files (added by bd init)
+.dolt/
+*.db
+.beads-credential-key
+.beads/proxieddb/
+*.gate.lock*
