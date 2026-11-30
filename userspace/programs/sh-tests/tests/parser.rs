@@ -6,8 +6,11 @@
 
 extern crate alloc;
 
-// Shim: lexer.rs calls crate::write_err in read_heredoc_body.
-pub fn write_err(_s: &str) {}
+// vars.rs keeps non-UTF-8 bytes in the text form of the BSL.
+#[path = "../../../../kernel/src/fs/name_bytes.rs"]
+mod name_bytes;
+#[allow(unused_imports)]
+use name_bytes::{decode_name_bytes, encode_name_text};
 
 // Minimal ShellState for vars::expand_special (used transitively by vars.rs).
 pub struct ShellState {
@@ -18,11 +21,11 @@ pub struct ShellState {
     pub positional_params:   Vec<String>,
 }
 
-#[path = "../sh/src/lexer.rs"]
+#[path = "../../sh/src/lexer.rs"]
 mod lexer;
-#[path = "../sh/src/vars.rs"]
+#[path = "../../sh/src/vars.rs"]
 mod vars;
-#[path = "../sh/src/parser.rs"]
+#[path = "../../sh/src/parser.rs"]
 mod parser;
 
 use lexer::tokenize;
@@ -169,17 +172,12 @@ fn or_or_list() {
 }
 
 #[test]
-fn semicolon_terminates_item() {
-    // In TopLevel context, `;` ends the statement; next statement in new parse.
-    // The parser (TopLevel) breaks after Semi, so we get one item with Semi separator.
+fn semicolon_separates_statements() {
     let tokens = tokenize("a ; b").unwrap();
-    // We can parse both statements by accumulating tokens:
-    // In the REPL, each statement is parsed individually. Here we test that
-    // the semicolon is parsed correctly as part of the first item.
     let list = parse_compound_list(&tokens).unwrap();
-    // TopLevel context: we stop after the first statement.
-    assert!(!list.is_empty());
+    assert_eq!(list.len(), 2);
     assert_eq!(list[0].pipeline.commands[0].words[0], "a");
+    assert_eq!(list[1].pipeline.commands[0].words[0], "b");
 }
 
 #[test]
@@ -569,4 +567,87 @@ fn funcdef_multiline() {
     let cmd = single_command(&list);
     assert_eq!(cmd.words[0], TAG_FUNCDEF);
     assert_eq!(cmd.words[1], "greet");
+}
+
+// ---------------------------------------------------------------------------
+// §2.9.4 Redirections after a compound command
+// ---------------------------------------------------------------------------
+
+fn redirect_summary(command: &SimpleCommand) -> Vec<String> {
+    command.redirects.iter().map(|redirect| format!("{:?}", redirect)).collect()
+}
+
+#[test]
+fn redirect_after_while_loop() {
+    let list = parse("while read line; do echo $line; done < input.txt");
+    let command = single_command(&list);
+    assert_eq!(command.words[0], parser::TAG_WHILE);
+    assert_eq!(redirect_summary(command), vec![r#"StdinFrom(None, "input.txt")"#]);
+}
+
+#[test]
+fn redirects_after_each_kind_of_compound_command() {
+    for (input, tag) in [
+        ("for i in 1 2; do echo $i; done > out", parser::TAG_FOR),
+        ("if true; then echo a; fi > out", parser::TAG_IF),
+        ("until true; do :; done > out", parser::TAG_UNTIL),
+        ("case x in x) echo a;; esac > out", parser::TAG_CASE),
+        ("{ echo a; echo b; } > out", parser::TAG_GROUP),
+        ("( echo a; echo b ) > out", parser::TAG_SUBSHELL),
+    ] {
+        let list = parse(input);
+        let command = single_command(&list);
+        assert_eq!(command.words[0], tag, "{}", input);
+        assert_eq!(redirect_summary(command), vec![r#"StdoutTo(None, "out")"#], "{}", input);
+    }
+}
+
+#[test]
+fn several_redirects_after_compound_keep_their_order_and_fds() {
+    let list = parse("{ echo a; } > out 2>&1 3< in");
+    assert_eq!(redirect_summary(single_command(&list)), vec![
+        r#"StdoutTo(None, "out")"#, r#"DupOut(Some(2), "1")"#, r#"StdinFrom(Some(3), "in")"#,
+    ]);
+}
+
+#[test]
+fn redirected_compound_command_in_pipeline_and_list() {
+    let list = parse("{ echo a; } 2> err | cat; echo next");
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].pipeline.commands.len(), 2);
+    assert_eq!(redirect_summary(&list[0].pipeline.commands[0]), vec![r#"StdoutTo(Some(2), "err")"#]);
+    assert_eq!(list[1].pipeline.commands[0].words, vec!["echo", "next"]);
+}
+
+#[test]
+fn redirect_survives_serialization_of_a_nested_compound() {
+    let list = parse("if true; then while read l; do :; done < file; fi");
+    let (then_body, _) = {
+        let words = &single_command(&list).words;
+        let (_condition, consumed) = parser::deserialize_list(words, 1);
+        parser::deserialize_list(words, 1 + consumed + 1)
+    };
+    assert_eq!(redirect_summary(&then_body[0].pipeline.commands[0]), vec![r#"StdinFrom(None, "file")"#]);
+}
+
+#[test]
+fn redirect_after_function_body_is_kept_with_the_function() {
+    let list = parse("f() { echo a; } > out");
+    let command = single_command(&list);
+    assert_eq!(command.words[0], parser::TAG_FUNCDEF);
+    assert!(command.redirects.is_empty());
+    // The stored body is a group around the redirected body.
+    assert_eq!(command.words[2], parser::TAG_GROUP);
+    let (wrapper, _) = parser::deserialize_list(&command.words, 3);
+    assert_eq!(redirect_summary(&wrapper[0].pipeline.commands[0]), vec![r#"StdoutTo(None, "out")"#]);
+}
+
+#[test]
+fn heredoc_body_reaches_a_nested_command() {
+    let list = parse("while true; do cat <<EOF\nbody\nEOF\ndone");
+    let words = &single_command(&list).words;
+    let (_condition, consumed) = parser::deserialize_list(words, 1);
+    let (body, _) = parser::deserialize_list(words, 1 + consumed + 1);
+    assert_eq!(redirect_summary(&body[0].pipeline.commands[0]),
+        vec![format!("{:?}", parser::Redirect::HereDoc(None, false, "\u{2}body\n\u{2}".into()))]);
 }

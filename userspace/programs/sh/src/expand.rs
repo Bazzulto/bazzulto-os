@@ -8,7 +8,7 @@
 //   3. Command substitution     (§2.6.3)   — implemented ($() and `...`)
 //   4. Arithmetic expansion     (§2.6.4)   — implemented ($((...)))
 //   5. Field splitting          (§2.6.5)   — implemented
-//   6. Pathname expansion       (§2.6.6)   — TODO (future spec, requires VFS readdir)
+//   6. Pathname expansion       (§2.6.6)   — implemented (directories read through crate::list_directory)
 //   7. Quote removal            (§2.6.7)   — implemented
 //
 // Public entry point:
@@ -28,7 +28,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::ShellState;
-use crate::vars::{expand_special, is_valid_name, format_u32};
+use crate::vars::{expand_special, is_valid_name, format_u32, parse_integer};
 
 // ---------------------------------------------------------------------------
 // Piece — internal expansion unit
@@ -41,11 +41,15 @@ use crate::vars::{expand_special, is_valid_name, format_u32};
 struct Piece {
     text:   String,
     quoted: bool,
+    /// Ends the current field: separates the parameters of a quoted `$@`.
+    field_break: bool,
 }
 
 impl Piece {
-    fn literal(s: &str) -> Self { Piece { text: s.to_string(), quoted: false } }
-    fn quoted(s: &str)  -> Self { Piece { text: s.to_string(), quoted: true  } }
+    fn literal(s: &str) -> Self { Piece { text: s.to_string(), quoted: false, field_break: false } }
+    fn quoted(s: &str)  -> Self { Piece { text: s.to_string(), quoted: true, field_break: false } }
+    // The space is what joins the parameters where no splitting happens.
+    fn field_break() -> Self { Piece { text: " ".to_string(), quoted: true, field_break: true } }
 }
 
 // ---------------------------------------------------------------------------
@@ -58,19 +62,32 @@ impl Piece {
 /// An empty `Vec` is possible if the word expands to nothing and field
 /// splitting produces no fields.
 pub fn expand_word(word: &str, state: &mut ShellState) -> Vec<String> {
+    // §2.5.2: "$@" with no positional parameters produces no field.
+    // ponytail: only the whole-word form; "x$@y" with no parameters still
+    // gives "xy", which is also what POSIX asks for.
+    if word == "\u{2}$@\u{2}" && state.positional_params.is_empty() {
+        return Vec::new();
+    }
     // Stage 1-4: produce a list of Pieces.
     let pieces = expand_to_pieces(word, state, false);
 
     // Stage 5: field splitting on unquoted pieces.
-    let fields = field_split(pieces, state);
+    let fields = field_split(escape_for_pathname_expansion(pieces), state);
 
-    // Stage 6: pathname expansion — deferred (TODO §2.6.6).
-    // Each field would be glob-expanded here.
-
-    // Stage 7: quote removal is already done — quoted Pieces had their
-    // surrounding quote characters stripped during lexing (§2.2); quote
-    // removal in §2.6.7 just means the tagged pieces are now plain strings.
-    fields
+    // Stage 6 and 7: pathname expansion, then removal of the pattern escapes
+    // that stand for the original quoting.
+    let mut expanded: Vec<String> = Vec::new();
+    for field in fields {
+        if has_pattern_characters(&field) {
+            let matches = pathname_expand(&field);
+            if !matches.is_empty() {
+                expanded.extend(matches);
+                continue;
+            }
+        }
+        expanded.push(remove_pattern_escapes(&field));
+    }
+    expanded
 }
 
 /// Like `expand_word`, but the result is always a single string (no field
@@ -97,10 +114,13 @@ fn expand_to_pieces(word: &str, state: &mut ShellState, inside_double_quote: boo
     let mut literal_buf = String::new();
 
     // Helper: flush the current literal buffer as an unquoted piece.
+    // Inside a QUOTE_DOUBLE region everything is exempt from field splitting.
+    let mut in_double_quote = inside_double_quote;
+
     macro_rules! flush_literal {
         () => {
             if !literal_buf.is_empty() {
-                pieces.push(Piece::literal(&literal_buf));
+                pieces.push(Piece { text: literal_buf.clone(), quoted: in_double_quote, field_break: false });
                 literal_buf.clear();
             }
         };
@@ -133,10 +153,43 @@ fn expand_to_pieces(word: &str, state: &mut ShellState, inside_double_quote: boo
             // -----------------------------------------------------------------
             // $ — parameter expansion, command substitution, arithmetic
             // -----------------------------------------------------------------
-            b'$' => {
-                let (piece, consumed) = expand_dollar(bytes, index, state, inside_double_quote);
+            // Quote markers left by the lexer (see lexer.rs "Quote markers").
+            0x01 => {
+                let end = bytes[index + 1..].iter().position(|&b| b == 0x01)
+                    .map_or(len, |offset| index + 1 + offset);
                 flush_literal!();
-                if let Some(p) = piece {
+                pieces.push(Piece::quoted(&word[index + 1..end]));
+                index = end + 1;
+            }
+            0x02 => {
+                flush_literal!();
+                in_double_quote = !in_double_quote;
+                // `""` still produces an (empty) field.
+                pieces.push(Piece::quoted(""));
+                index += 1;
+            }
+            0x03 => {
+                let end = index + 1 + word[index + 1..].chars().next().map_or(0, char::len_utf8);
+                flush_literal!();
+                pieces.push(Piece::quoted(&word[index + 1..end]));
+                index = end;
+            }
+
+            // §2.5.2: inside double quotes `$@` gives one field per parameter.
+            b'$' if in_double_quote && bytes.get(index + 1) == Some(&b'@') => {
+                flush_literal!();
+                for (position, parameter) in state.positional_params.iter().enumerate() {
+                    if position > 0 { pieces.push(Piece::field_break()); }
+                    pieces.push(Piece::quoted(parameter));
+                }
+                index += 2;
+            }
+
+            b'$' => {
+                let (piece, consumed) = expand_dollar(bytes, index, state, in_double_quote);
+                flush_literal!();
+                if let Some(mut p) = piece {
+                    p.quoted |= in_double_quote;
                     pieces.push(p);
                 }
                 index += consumed;
@@ -156,7 +209,7 @@ fn expand_to_pieces(word: &str, state: &mut ShellState, inside_double_quote: boo
                 flush_literal!();
                 let sub_fn = state.command_sub_fn;
                 let result = sub_fn(cmd_text, state);
-                pieces.push(Piece::literal(&result));
+                pieces.push(Piece { text: result, quoted: in_double_quote, field_break: false });
                 index = if j < bytes.len() { j + 1 } else { j }; // skip closing `
             }
 
@@ -164,8 +217,9 @@ fn expand_to_pieces(word: &str, state: &mut ShellState, inside_double_quote: boo
             // Regular character — accumulate into literal buffer.
             // -----------------------------------------------------------------
             _ => {
-                literal_buf.push(byte as char);
-                index += 1;
+                let character = word[index..].chars().next().unwrap_or(byte as char);
+                literal_buf.push(character);
+                index += character.len_utf8();
             }
         }
     }
@@ -472,9 +526,8 @@ fn expand_param_op(
                 let msg = if word.is_empty() { "parameter null or not set" } else { word };
                 crate::write_err(msg);
                 crate::write_err("\n");
-                // Non-interactive shell exits (§2.6.2). Interactive shell need not.
-                // We exit for simplicity — revisit when interactive detection is added.
-                crate::exit_on_error(1);
+                crate::expansion_error(state);
+                String::new()
             } else { value }
         }
 
@@ -487,7 +540,8 @@ fn expand_param_op(
                 let msg = if word.is_empty() { "parameter not set" } else { word };
                 crate::write_err(msg);
                 crate::write_err("\n");
-                crate::exit_on_error(1);
+                crate::expansion_error(state);
+                String::new()
             } else { value }
         }
 
@@ -618,8 +672,7 @@ fn remove_prefix(value: &str, pattern: &str, largest: bool) -> String {
     value.to_string()
 }
 
-/// Simple glob pattern match (§2.14 subset: `*`, `?`, literal chars).
-/// `[...]` character classes are not yet implemented.
+/// Pattern match (§2.13): `*`, `?`, `[...]` and backslash escapes.
 /// Returns true if `pattern` matches the entire string `s`.
 fn glob_match(pattern: &str, s: &str) -> bool {
     let pat: Vec<char> = pattern.chars().collect();
@@ -642,6 +695,10 @@ fn glob_match_inner(pat: &[char], text: &[char]) -> bool {
             false
         }
         (Some(&'?'), Some(_)) => glob_match_inner(&pat[1..], &text[1..]),
+        // §2.13.1: a backslash makes the next pattern character literal.
+        (Some(&'\\'), _) if pat.len() > 1 => {
+            text.first() == Some(&pat[1]) && glob_match_inner(&pat[2..], &text[1..])
+        }
         // Bracket expression `[...]` (§2.13.1).
         (Some(&'['), Some(&tc)) => {
             // Find the closing `]`, respecting `[!...]` negation and `[]...]` literal `]`.
@@ -692,6 +749,110 @@ pub fn pattern_matches(pattern: &str, subject: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// §2.6.6 Pathname expansion
+// ---------------------------------------------------------------------------
+//
+// Fields lose their Piece structure in field splitting, so quoting is carried
+// into this stage as backslash escapes in front of pattern characters.
+
+fn is_pattern_character(character: char) -> bool {
+    matches!(character, '*' | '?' | '[' | ']' | '\\')
+}
+
+fn escape_for_pathname_expansion(pieces: Vec<Piece>) -> Vec<Piece> {
+    pieces.into_iter().map(|piece| {
+        let mut text = String::with_capacity(piece.text.len());
+        for character in piece.text.chars() {
+            let literal = if piece.quoted { is_pattern_character(character) } else { character == '\\' };
+            if literal { text.push('\\'); }
+            text.push(character);
+        }
+        Piece { text, ..piece }
+    }).collect()
+}
+
+fn remove_pattern_escapes(field: &str) -> String {
+    let mut result = String::with_capacity(field.len());
+    let mut characters = field.chars();
+    while let Some(character) = characters.next() {
+        if character == '\\' {
+            if let Some(escaped) = characters.next() { result.push(escaped); }
+        } else {
+            result.push(character);
+        }
+    }
+    result
+}
+
+/// True if `field` has an unquoted `*`, `?` or a complete `[...]`.
+fn has_pattern_characters(field: &str) -> bool {
+    let mut open_bracket = false;
+    let mut characters = field.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => { characters.next(); }
+            '*' | '?' => return true,
+            '[' => open_bracket = true,
+            ']' if open_bracket => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Paths that match `pattern`, sorted; empty when nothing matches.
+fn pathname_expand(pattern: &str) -> Vec<String> {
+    let (mut candidates, relative_pattern) = match pattern.strip_prefix('/') {
+        Some(rest) => (alloc::vec![String::from("/")], rest),
+        None       => (alloc::vec![String::new()], pattern),
+    };
+    let components: Vec<&str> = relative_pattern.split('/').collect();
+    let mut matched_a_pattern = false;
+
+    for (index, component) in components.iter().enumerate() {
+        let is_last = index + 1 == components.len();
+        let mut next: Vec<String> = Vec::new();
+        for base in &candidates {
+            let directory = if base.is_empty() { "." } else { base.as_str() };
+            if component.is_empty() {
+                // A trailing slash only keeps directories.
+                if !is_last || crate::list_directory(directory).is_some() {
+                    next.push(base.clone());
+                }
+            } else if has_pattern_characters(component) {
+                let mut names = crate::list_directory(directory).unwrap_or_default();
+                names.sort();
+                for name in names {
+                    // §2.13.3: a leading period is matched only explicitly.
+                    if name.starts_with('.') && !component.starts_with('.') { continue; }
+                    if glob_match(component, &name) {
+                        next.push(alloc::format!("{}{}", base, name));
+                    }
+                }
+            } else {
+                let name = remove_pattern_escapes(component);
+                let exists = !matched_a_pattern || name == "." || name == ".."
+                    || crate::list_directory(directory).map_or(false, |names| names.contains(&name));
+                if exists {
+                    next.push(alloc::format!("{}{}", base, name));
+                }
+            }
+        }
+        matched_a_pattern |= has_pattern_characters(component);
+        if !is_last {
+            for path in next.iter_mut() {
+                if !path.ends_with('/') { path.push('/'); }
+            }
+        }
+        candidates = next;
+    }
+
+    if !matched_a_pattern { return Vec::new(); }
+    candidates.sort();
+    candidates
+}
+
+// ---------------------------------------------------------------------------
 // §2.6.5 Field splitting
 // ---------------------------------------------------------------------------
 
@@ -710,11 +871,7 @@ fn field_split(pieces: Vec<Piece>, state: &ShellState) -> Vec<String> {
         Some(v) => v,
         None    => " \t\n",
     };
-    // If IFS is empty, no field splitting occurs (§2.6.5).
-    if ifs.is_empty() {
-        return pieces.into_iter().map(|p| p.text).collect();
-    }
-
+    // An empty IFS leaves no delimiter, so no field splitting occurs (§2.6.5).
     let ifs_chars: Vec<char> = ifs.chars().collect();
 
     // Separate IFS into whitespace and non-whitespace sets (§2.6.5).
@@ -731,6 +888,12 @@ fn field_split(pieces: Vec<Piece>, state: &ShellState) -> Vec<String> {
     let mut last_was_nonws_delim = false;
 
     for piece in pieces {
+        if piece.field_break {
+            fields.push(core::mem::take(&mut current_field));
+            in_field = false;
+            last_was_nonws_delim = false;
+            continue;
+        }
         if piece.quoted {
             // Quoted: append verbatim, starts/continues a field.
             current_field.push_str(&piece.text);
@@ -830,23 +993,43 @@ fn find_close_brace(bytes: &[u8], start: usize) -> Option<usize> {
 // §2.6.4 Arithmetic expansion: $((...))
 // ---------------------------------------------------------------------------
 
-/// Evaluate a POSIX arithmetic expression (§2.6.4).
-///
-/// Supports: integer literals, variable references (no `$` prefix inside `(())`),
-/// unary `-`/`+`, binary `+` `-` `*` `/` `%`, parentheses.
-/// Returns 0 on any error (undefined value per POSIX).
+/// Value of `$((expr))`; an invalid expression is reported and fails the command.
 fn arithmetic_expand(expr: &str, state: &mut ShellState) -> i64 {
-    let expr = expr.trim();
-    // Expand variable references first (any $name or ${...} in the expression).
-    let expanded = expand_arith_vars(expr, state);
-    let bytes: Vec<u8> = expanded.bytes().collect();
-    let mut pos = 0usize;
-    let result = arith_expr(&bytes, &mut pos);
-    result.unwrap_or(0)
+    match arithmetic_evaluate(expr, state) {
+        Ok(value) => value,
+        Err(message) => {
+            crate::write_err("sh: arithmetic: ");
+            crate::write_err(message);
+            crate::write_err("\n");
+            crate::expansion_error(state);
+            0
+        }
+    }
 }
 
-/// Expand variable names within an arithmetic expression.
-/// $name and ${name} are expanded; other chars pass through.
+/// Evaluate an arithmetic expression (§2.6.4), shared by `$((expr))` and the
+/// `((expr))` command. Integers are signed 64-bit with C operator precedence.
+pub fn arithmetic_evaluate(expr: &str, state: &mut ShellState) -> Result<i64, &'static str> {
+    let expanded = expand_arith_vars(expr.trim(), state);
+    if expanded.trim().is_empty() { return Ok(0); }
+    let mut arithmetic = Arithmetic {
+        bytes: expanded.as_bytes(),
+        position: 0,
+        state,
+        skipped: 0,
+        error: None,
+    };
+    let value = arithmetic.assignment();
+    if arithmetic.peek_operator().is_some() || arithmetic.position < arithmetic.bytes.len() {
+        return Err("syntax error");
+    }
+    match arithmetic.error {
+        Some(message) => Err(message),
+        None => Ok(value),
+    }
+}
+
+/// Expand `$name`, `${name}` and `$(...)` inside an arithmetic expression.
 fn expand_arith_vars(expr: &str, state: &mut ShellState) -> String {
     let bytes = expr.as_bytes();
     let len = bytes.len();
@@ -867,77 +1050,228 @@ fn expand_arith_vars(expr: &str, state: &mut ShellState) -> String {
     out
 }
 
-/// Recursive-descent arithmetic parser for POSIX §2.6.4.
-/// Grammar (simplified):
-///   expr    = additive
-///   additive = multiplicative (('+' | '-') multiplicative)*
-///   multiplicative = unary (('*' | '/' | '%') unary)*
-///   unary   = ('+' | '-')? primary
-///   primary = number | identifier | '(' expr ')'
-fn arith_expr(bytes: &[u8], pos: &mut usize) -> Option<i64> {
-    arith_skip_ws(bytes, pos);
-    arith_additive(bytes, pos)
+/// Longest first, so that `<<=` is not read as `<` or `<<`.
+const ARITHMETIC_OPERATORS: &[&str] = &[
+    "<<=", ">>=",
+    "**", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+    "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
+    "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "!", "~", "?", ":", "=", "(", ")",
+];
+
+const ASSIGNMENT_OPERATORS: &[&str] = &[
+    "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+];
+
+fn binary_precedence(operator: &str) -> Option<u8> {
+    Some(match operator {
+        "||" => 1,
+        "&&" => 2,
+        "|" => 3,
+        "^" => 4,
+        "&" => 5,
+        "==" | "!=" => 6,
+        "<" | "<=" | ">" | ">=" => 7,
+        "<<" | ">>" => 8,
+        "+" | "-" => 9,
+        "*" | "/" | "%" => 10,
+        "**" => 11,
+        _ => return None,
+    })
 }
 
-fn arith_additive(bytes: &[u8], pos: &mut usize) -> Option<i64> {
-    let mut lhs = arith_multiplicative(bytes, pos)?;
-    loop {
-        arith_skip_ws(bytes, pos);
-        match bytes.get(*pos) {
-            Some(&b'+') => { *pos += 1; let rhs = arith_multiplicative(bytes, pos)?; lhs = lhs.wrapping_add(rhs); }
-            Some(&b'-') => { *pos += 1; let rhs = arith_multiplicative(bytes, pos)?; lhs = lhs.wrapping_sub(rhs); }
-            _ => break,
+struct Arithmetic<'a> {
+    bytes: &'a [u8],
+    position: usize,
+    state: &'a mut ShellState,
+    /// Non-zero while parsing an operand that must not take effect, as in
+    /// the right side of `0 && x++`.
+    skipped: usize,
+    error: Option<&'static str>,
+}
+
+impl<'a> Arithmetic<'a> {
+    fn skip_whitespace(&mut self) {
+        while self.position < self.bytes.len() && self.bytes[self.position].is_ascii_whitespace() {
+            self.position += 1;
         }
     }
-    Some(lhs)
-}
 
-fn arith_multiplicative(bytes: &[u8], pos: &mut usize) -> Option<i64> {
-    let mut lhs = arith_unary(bytes, pos)?;
-    loop {
-        arith_skip_ws(bytes, pos);
-        match bytes.get(*pos) {
-            Some(&b'*') => { *pos += 1; let rhs = arith_unary(bytes, pos)?; lhs = lhs.wrapping_mul(rhs); }
-            Some(&b'/') => { *pos += 1; let rhs = arith_unary(bytes, pos)?; if rhs == 0 { return None; } lhs /= rhs; }
-            Some(&b'%') => { *pos += 1; let rhs = arith_unary(bytes, pos)?; if rhs == 0 { return None; } lhs %= rhs; }
-            _ => break,
+    fn peek_operator(&mut self) -> Option<&'static str> {
+        self.skip_whitespace();
+        let rest = &self.bytes[self.position..];
+        ARITHMETIC_OPERATORS.iter().copied().find(|operator| rest.starts_with(operator.as_bytes()))
+    }
+
+    fn take_operator(&mut self, operator: &str) -> bool {
+        if self.peek_operator() == Some(operator) {
+            self.position += operator.len();
+            true
+        } else {
+            false
         }
     }
-    Some(lhs)
-}
 
-fn arith_unary(bytes: &[u8], pos: &mut usize) -> Option<i64> {
-    arith_skip_ws(bytes, pos);
-    match bytes.get(*pos) {
-        Some(&b'-') => { *pos += 1; Some(arith_primary(bytes, pos)?.wrapping_neg()) }
-        Some(&b'+') => { *pos += 1; arith_primary(bytes, pos) }
-        _ => arith_primary(bytes, pos),
+    fn fail(&mut self, message: &'static str) -> i64 {
+        if self.error.is_none() { self.error = Some(message); }
+        0
     }
-}
 
-fn arith_primary(bytes: &[u8], pos: &mut usize) -> Option<i64> {
-    arith_skip_ws(bytes, pos);
-    match bytes.get(*pos) {
-        Some(&b'(') => {
-            *pos += 1;
-            let val = arith_expr(bytes, pos)?;
-            arith_skip_ws(bytes, pos);
-            if bytes.get(*pos) == Some(&b')') { *pos += 1; }
-            Some(val)
+    fn take_name(&mut self) -> Option<&'a str> {
+        self.skip_whitespace();
+        let start = self.position;
+        let mut end = start;
+        while end < self.bytes.len()
+            && (self.bytes[end] == b'_' || self.bytes[end].is_ascii_alphabetic()
+                || (end > start && self.bytes[end].is_ascii_digit()))
+        {
+            end += 1;
         }
-        Some(&c) if c.is_ascii_digit() => {
-            let start = *pos;
-            while *pos < bytes.len() && bytes[*pos].is_ascii_digit() { *pos += 1; }
-            let s = core::str::from_utf8(&bytes[start..*pos]).ok()?;
-            s.parse::<i64>().ok()
-        }
-        _ => Some(0), // unrecognized: treat as 0
+        if end == start { return None; }
+        self.position = end;
+        core::str::from_utf8(&self.bytes[start..end]).ok()
     }
-}
 
-fn arith_skip_ws(bytes: &[u8], pos: &mut usize) {
-    while *pos < bytes.len() && (bytes[*pos] == b' ' || bytes[*pos] == b'\t') {
-        *pos += 1;
+    fn variable(&self, name: &str) -> i64 {
+        self.state.vars.get(name).and_then(parse_integer).unwrap_or(0)
+    }
+
+    fn store(&mut self, name: &str, value: i64) {
+        if self.skipped == 0 && self.state.vars.set(name, &format_i64(value)).is_err() {
+            self.fail("read-only variable");
+        }
+    }
+
+    fn assignment(&mut self) -> i64 {
+        let start = self.position;
+        if let Some(name) = self.take_name() {
+            if let Some(operator) = self.peek_operator().filter(|op| ASSIGNMENT_OPERATORS.contains(op)) {
+                self.position += operator.len();
+                let right = self.assignment();
+                let value = if operator == "=" {
+                    right
+                } else {
+                    let current = self.variable(name);
+                    self.apply(&operator[..operator.len() - 1], current, right)
+                };
+                self.store(name, value);
+                return value;
+            }
+        }
+        self.position = start;
+        self.ternary()
+    }
+
+    fn skipped_assignment(&mut self) -> i64 {
+        self.skipped += 1;
+        let value = self.assignment();
+        self.skipped -= 1;
+        value
+    }
+
+    fn ternary(&mut self) -> i64 {
+        let condition = self.binary(1);
+        if !self.take_operator("?") { return condition; }
+        let when_true = if condition != 0 { self.assignment() } else { self.skipped_assignment() };
+        if !self.take_operator(":") { return self.fail("expected ':'"); }
+        let when_false = if condition != 0 { self.skipped_assignment() } else { self.assignment() };
+        if condition != 0 { when_true } else { when_false }
+    }
+
+    fn binary(&mut self, minimum_precedence: u8) -> i64 {
+        let mut left = self.unary();
+        while let Some(operator) = self.peek_operator() {
+            let precedence = match binary_precedence(operator) {
+                Some(precedence) if precedence >= minimum_precedence => precedence,
+                _ => break,
+            };
+            self.position += operator.len();
+            let short_circuits = (operator == "&&" && left == 0) || (operator == "||" && left != 0);
+            if short_circuits { self.skipped += 1; }
+            // `**` is right-associative.
+            let right = self.binary(if operator == "**" { precedence } else { precedence + 1 });
+            if short_circuits { self.skipped -= 1; }
+            left = match operator {
+                "&&" => (left != 0 && right != 0) as i64,
+                "||" => (left != 0 || right != 0) as i64,
+                _ => self.apply(operator, left, right),
+            };
+        }
+        left
+    }
+
+    fn apply(&mut self, operator: &str, left: i64, right: i64) -> i64 {
+        match operator {
+            "+" => left.wrapping_add(right),
+            "-" => left.wrapping_sub(right),
+            "*" => left.wrapping_mul(right),
+            "/" | "%" if right == 0 => {
+                if self.skipped == 0 { self.fail("division by zero") } else { 0 }
+            }
+            "/" => left.wrapping_div(right),
+            "%" => left.wrapping_rem(right),
+            "**" if right < 0 => self.fail("exponent less than 0"),
+            "**" => left.wrapping_pow(right.min(u32::MAX as i64) as u32),
+            "<<" => left.wrapping_shl(right as u32),
+            ">>" => left.wrapping_shr(right as u32),
+            "&" => left & right,
+            "|" => left | right,
+            "^" => left ^ right,
+            "==" => (left == right) as i64,
+            "!=" => (left != right) as i64,
+            "<" => (left < right) as i64,
+            "<=" => (left <= right) as i64,
+            ">" => (left > right) as i64,
+            ">=" => (left >= right) as i64,
+            _ => self.fail("syntax error"),
+        }
+    }
+
+    fn unary(&mut self) -> i64 {
+        match self.peek_operator() {
+            Some("!") => { self.position += 1; (self.unary() == 0) as i64 }
+            Some("~") => { self.position += 1; !self.unary() }
+            Some("-") => { self.position += 1; self.unary().wrapping_neg() }
+            Some("+") => { self.position += 1; self.unary() }
+            Some(operator @ ("++" | "--")) => {
+                self.position += 2;
+                let name = match self.take_name() {
+                    Some(name) => name,
+                    None => return self.fail("expected a variable"),
+                };
+                let value = self.variable(name).wrapping_add(if operator == "++" { 1 } else { -1 });
+                self.store(name, value);
+                value
+            }
+            _ => self.primary(),
+        }
+    }
+
+    fn primary(&mut self) -> i64 {
+        if self.take_operator("(") {
+            let value = self.assignment();
+            if !self.take_operator(")") { return self.fail("expected ')'"); }
+            return value;
+        }
+        if let Some(name) = self.take_name() {
+            let value = self.variable(name);
+            match self.peek_operator() {
+                Some(operator @ ("++" | "--")) => {
+                    self.position += 2;
+                    self.store(name, value.wrapping_add(if operator == "++" { 1 } else { -1 }));
+                }
+                _ => {}
+            }
+            return value;
+        }
+        let start = self.position;
+        while self.position < self.bytes.len() && self.bytes[self.position].is_ascii_alphanumeric() {
+            self.position += 1;
+        }
+        let literal = core::str::from_utf8(&self.bytes[start..self.position]).unwrap_or("");
+        match parse_integer(literal) {
+            Some(value) if !literal.is_empty() => value,
+            _ => self.fail("syntax error"),
+        }
     }
 }
 
@@ -961,21 +1295,19 @@ fn format_i64(n: i64) -> String {
     result
 }
 
-/// Skip over a parenthesized group starting at `start` (the `(` position).
-/// Returns `(inner_str, bytes_consumed_including_parens)`.
+/// The parenthesized group that starts at `start` (the `(` position).
+/// Returns `(text between the parentheses, bytes consumed including both)`.
 fn skip_paren_group(bytes: &[u8], start: usize) -> (&[u8], usize) {
     let mut depth = 0usize;
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => { depth += 1; i += 1; }
+    for index in start..bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
             b')' => {
-                if depth == 0 { return (&bytes[start..i], i + 1 - start); }
                 depth -= 1;
-                i += 1;
+                if depth == 0 { return (&bytes[start + 1..index], index + 1 - start); }
             }
-            _ => { i += 1; }
+            _ => {}
         }
     }
-    (&bytes[start..], bytes.len() - start)
+    (&bytes[(start + 1).min(bytes.len())..], bytes.len() - start)
 }

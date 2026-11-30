@@ -9,6 +9,7 @@
 //                 §2.9.2 Pipelines, §2.9.3 Lists, §2.9.4 Compound Commands
 //   builtins.rs — §2.14 Special Built-In Utilities, §2.15 Regular Built-Ins
 //   vars.rs     — §2.5 Parameters and Variables (VarStore, special params)
+//   printf.rs, test_expression.rs — logic of the `printf` and `test` built-ins
 
 #![no_std]
 #![no_main]
@@ -20,10 +21,14 @@ pub(crate) mod expand;
 pub(crate) mod executor;
 mod lexer;
 mod parser;
+mod printf;
+mod test_expression;
 pub(crate) mod vars;
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use bazzulto_system::name_bytes::{decode_name_bytes, encode_name_text};
 use bazzulto_system::raw;
 use vars::VarStore;
 
@@ -32,7 +37,8 @@ use vars::VarStore;
 // ---------------------------------------------------------------------------
 
 pub(crate) fn write_fd(fd: i32, s: &str) {
-    raw::raw_write(fd, s.as_ptr(), s.len());
+    let bytes = encode_name_text(s);
+    raw::raw_write(fd, bytes.as_ptr(), bytes.len());
 }
 
 pub(crate) fn write_out(s: &str) {
@@ -50,6 +56,71 @@ pub(crate) fn write_err(s: &str) {
 /// can substitute a panic without pulling in `bazzulto_system::raw` directly.
 pub(crate) fn exit_on_error(code: i32) -> ! {
     raw::raw_exit(code)
+}
+
+/// An expansion error (§2.8.1): a non-interactive shell exits with status 1;
+/// the interactive one marks the command as failed and keeps running.
+pub(crate) fn expansion_error(state: &mut ShellState) {
+    if !state.is_interactive {
+        exit_on_error(1);
+    }
+    state.expansion_failed = true;
+}
+
+/// Exit the shell, running the `trap ... EXIT` action first.
+pub(crate) fn exit_shell(state: &mut ShellState, code: i32) -> ! {
+    if let Some(position) = state.traps.iter().position(|(signal, _)| *signal == 0) {
+        let (_, action) = state.traps.remove(position);
+        state.last_exit_status = code;
+        builtins::try_builtin(&[String::from("eval"), action], state);
+    }
+    raw::raw_exit(code)
+}
+
+/// Longest path the kernel accepts, NUL included (POSIX PATH_MAX, as Linux).
+pub(crate) const PATH_MAX: usize = 4096;
+
+/// `path` as a NUL-terminated byte string for the raw system calls.
+pub(crate) fn c_path(path: &str) -> Vec<u8> {
+    let mut bytes = encode_name_text(path);
+    bytes.push(0);
+    bytes
+}
+
+/// Names in the directory `path` without `.` and `..`, or `None` if it is
+/// not a readable directory. Pathname expansion and completion read
+/// directories only through this function (the host tests replace it).
+pub(crate) fn list_directory(path: &str) -> Option<Vec<String>> {
+    let trimmed = path.trim_end_matches('/');
+    let fd = raw::raw_open(c_path(if trimmed.is_empty() { "/" } else { trimmed }).as_ptr(), 0, 0) as i32;
+    if fd < 0 { return None; }
+
+    // Record layout written by the kernel's sys_getdents64: d_reclen is a
+    // u16 at offset 16 and the NUL-terminated name starts at offset 19.
+    const RECORD_LENGTH_OFFSET: usize = 16;
+    const NAME_OFFSET: usize = 19;
+    let mut names: Vec<String> = Vec::new();
+    let mut buffer = [0u8; 2048];
+    let mut is_directory = false;
+    loop {
+        let length = raw::raw_getdents64(fd, buffer.as_mut_ptr(), buffer.len());
+        if length < 0 { break; }
+        is_directory = true;
+        if length == 0 { break; }
+        let mut offset = 0usize;
+        while offset + NAME_OFFSET < length as usize {
+            let record_length = u16::from_le_bytes(
+                [buffer[offset + RECORD_LENGTH_OFFSET], buffer[offset + RECORD_LENGTH_OFFSET + 1]]) as usize;
+            if record_length == 0 { break; }
+            let record = &buffer[offset + NAME_OFFSET..offset + record_length];
+            let name_length = record.iter().position(|&byte| byte == 0).unwrap_or(record.len());
+            let name = decode_name_bytes(&record[..name_length]);
+            if name != "." && name != ".." { names.push(name); }
+            offset += record_length;
+        }
+    }
+    raw::raw_close(fd);
+    if is_directory { Some(names) } else { None }
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +227,33 @@ pub(crate) struct ShellState {
     /// Body is the serialized words vector from the compound body command.
     pub functions: Vec<(String, Vec<String>)>,
 
+    /// `trap` actions: (signal number, command text); signal 0 is EXIT.
+    pub traps: Vec<(i32, String)>,
+
+    /// Background and stopped jobs that have not been reported finished yet.
+    pub jobs: Vec<Job>,
+
+    /// Non-zero while running a command whose failure `set -e` ignores:
+    /// a condition of if/while/until, a non-final part of an AND-OR list or
+    /// a negated pipeline (§2.8.1 errexit).
+    pub errexit_suppressed: usize,
+
+    /// Job control (§2.11): the interactive shell runs every job in its own
+    /// process group and hands the terminal to the foreground one. Off in
+    /// subshells and in non-interactive shells.
+    pub job_control: bool,
+
+    /// Set by a forked child that only runs one external command: the
+    /// command replaces the child instead of being forked again, so the job
+    /// is the command itself. Taken (cleared) by `execute_command`.
+    pub exec_in_place: bool,
+
+    /// An expansion error happened (§2.6.2 `${x:?}`, §2.6.4 division by
+    /// zero). A non-interactive shell exits on the spot; the interactive
+    /// shell must survive, so the expansion only records it here and the
+    /// executor skips the command with status 1. Taken by the executor.
+    pub expansion_failed: bool,
+
     // --- §2.6.3 Command substitution callback ---
 
     /// Called by the expander for `$(...)` and `` `...` `` substitutions.
@@ -204,7 +302,7 @@ impl ShellState {
         }
 
         {
-            let mut buf = [0u8; 512];
+            let mut buf = alloc::vec![0u8; PATH_MAX];
             let n = raw::raw_getcwd(buf.as_mut_ptr(), buf.len());
             if n > 1 {
                 let len = (n as usize).saturating_sub(1);
@@ -282,9 +380,46 @@ impl ShellState {
             option_noexec:  false,
             option_verbose: false,
             functions: Vec::new(),
+            traps: Vec::new(),
+            jobs: Vec::new(),
+            errexit_suppressed: 0,
+            job_control: false,
+            exec_in_place: false,
+            expansion_failed: false,
             command_sub_fn: executor::command_substitution,
         }
     }
+
+    /// Called in a forked child that keeps running shell code (§2.12): traps
+    /// are not inherited and the parent's jobs are not this process's children.
+    pub fn enter_subshell(&mut self) {
+        for (signal, action) in core::mem::take(&mut self.traps) {
+            if signal > 0 && !action.is_empty() {
+                set_signal_disposition(signal, SignalDisposition::Default, self.is_interactive);
+            }
+        }
+        self.jobs.clear();
+        self.job_control = false;
+    }
+
+    /// `enter_subshell` for a child that is (or runs) a job: the signals the
+    /// interactive shell catches or ignores get their default actions back.
+    pub fn enter_job(&mut self) {
+        if self.job_control {
+            for signal in [SIGINT, SIGTSTP, SIGTTIN, SIGTTOU] {
+                set_signal_disposition(signal, SignalDisposition::Default, false);
+            }
+        }
+        self.enter_subshell();
+    }
+}
+
+/// A job: the process that runs it leads its process group, whose ID is `pid`.
+pub(crate) struct Job {
+    pub id: usize,
+    pub pid: i32,
+    pub command: String,
+    pub stopped: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -295,17 +430,36 @@ impl ShellState {
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
 
-    let args_vec = bazzulto_system::args();
-    let shell_name = args_vec
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| "sh")
-        .to_string();
+    let args: Vec<String> = bazzulto_system::args().into_iter().map(|a| a.to_string()).collect();
+    let shell_name = args.first().cloned().unwrap_or_else(|| "sh".to_string());
 
     let mut state = unsafe { ShellState::init(&shell_name, envp) };
 
+    // `sh -c 'commands'` and `sh script [args...]` reuse the eval and dot built-ins.
+    let builtin_args: Option<Vec<String>> = match args.get(1).map(|a| a.as_str()) {
+        Some("-c") => {
+            // POSIX: sh -c commands [name [arguments...]] sets $0 and $1...
+            if let Some(name) = args.get(3) {
+                state.shell_name = name.clone();
+                state.positional_params = args[4..].to_vec();
+            }
+            args.get(2).map(|commands| alloc::vec!["eval".to_string(), commands.clone()])
+        }
+        Some(script) => {
+            state.positional_params = args[2..].to_vec();
+            Some(alloc::vec![".".to_string(), script.to_string()])
+        }
+        None => None,
+    };
+    if let Some(builtin_args) = builtin_args {
+        state.is_interactive = false;
+        let status = builtins::try_builtin(&builtin_args, &mut state).unwrap_or(2);
+        exit_shell(&mut state, status);
+    }
+
     shell_main(&mut state);
-    raw::raw_exit(state.last_exit_status)
+    let status = state.last_exit_status;
+    exit_shell(&mut state, status)
 }
 
 // ---------------------------------------------------------------------------
@@ -356,28 +510,11 @@ const TERMIOS_ICANON: u32 = 0x0002;
 const TERMIOS_ECHO:   u32 = 0x0008;
 
 fn tcgetattr(fd: i32, termios: &mut Termios) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("svc #61",
-            in("x0") fd as u64,
-            in("x1") termios as *mut Termios as u64,
-            lateout("x0") r,
-            options(nostack));
-    }
-    r
+    bazzulto_system::raw::raw_tcgetattr(fd, termios as *mut Termios as *mut u8)
 }
 
 fn tcsetattr(fd: i32, termios: &Termios) -> i64 {
-    let r: i64;
-    unsafe {
-        core::arch::asm!("svc #62",
-            in("x0") fd as u64,
-            in("x1") 0u64,  // TCSANOW
-            in("x2") termios as *const Termios as u64,
-            lateout("x0") r,
-            options(nostack));
-    }
-    r
+    bazzulto_system::raw::raw_tcsetattr(fd, 0, termios as *const Termios as *const u8) // TCSANOW
 }
 
 /// Switch fd 0 to raw mode (no echo, no line buffering).
@@ -463,19 +600,22 @@ fn format_usize(mut value: usize) -> String {
 ///   - Ctrl+U (kill line — erase entire input)
 ///   - Ctrl+K (kill to end of line)
 ///   - Ctrl+W (kill word backward)
+///   - Up / Down arrows (previous / next history entry)
+///   - Tab (complete the word before the cursor)
+///   - Ctrl+L (clear the screen and redraw the line)
 ///   - Ctrl+C (cancel line, return empty)
 ///   - Ctrl+D on empty line (EOF)
 ///   - Enter (submit line)
 ///
 /// Returns None on EOF, Some(line) on Enter.
-fn read_line_interactive() -> Option<String> {
+fn read_line_interactive(prompt: &str, history: &[String], state: &ShellState) -> Option<String> {
     let mut line: Vec<u8> = Vec::new();
     let mut cursor: usize = 0; // byte offset into `line`
 
     // Enter raw mode so we get bytes one at a time without echo.
     let saved_termios = tty_enter_raw_mode();
 
-    let result = read_line_inner(&mut line, &mut cursor);
+    let result = read_line_inner(&mut line, &mut cursor, prompt, history, state);
 
     // Restore cooked mode before returning.
     tty_restore_mode(&saved_termios);
@@ -483,7 +623,18 @@ fn read_line_interactive() -> Option<String> {
     result
 }
 
-fn read_line_inner(line: &mut Vec<u8>, pos: &mut usize) -> Option<String> {
+fn read_line_inner(
+    line: &mut Vec<u8>,
+    pos: &mut usize,
+    prompt: &str,
+    history: &[String],
+    state: &ShellState,
+) -> Option<String> {
+    // `history.len()` stands for the line being typed, kept in `unsent_line`
+    // while an older entry is shown.
+    let mut history_index = history.len();
+    let mut unsent_line: Vec<u8> = Vec::new();
+
     loop {
         let byte = match read_byte() {
             Some(b) => b,
@@ -528,6 +679,15 @@ fn read_line_inner(line: &mut Vec<u8>, pos: &mut usize) -> Option<String> {
                     cursor_backward(1);
                     redraw_from_cursor(line, *pos);
                 }
+            }
+
+            // Tab — complete the word before the cursor.
+            0x09 => complete_word(line, pos, prompt, state),
+
+            // Ctrl+L — clear the screen and redraw the line.
+            0x0C => {
+                term_write(b"\x1b[2J\x1b[H");
+                redraw_line(prompt, line, *pos);
             }
 
             // Ctrl+A — home.
@@ -587,7 +747,22 @@ fn read_line_inner(line: &mut Vec<u8>, pos: &mut usize) -> Option<String> {
                     match read_byte() {
                         Some(b'C') => { if *pos < line.len() { *pos += 1; cursor_forward(1); } }
                         Some(b'D') => { if *pos > 0 { *pos -= 1; cursor_backward(1); } }
-                        Some(b'A') | Some(b'B') => {} // history — not yet
+                        Some(b'A') => {
+                            if history_index > 0 {
+                                if history_index == history.len() { unsent_line = line.clone(); }
+                                history_index -= 1;
+                                replace_line(line, pos, history[history_index].as_bytes());
+                            }
+                        }
+                        Some(b'B') => {
+                            if history_index < history.len() {
+                                history_index += 1;
+                                match history.get(history_index) {
+                                    Some(entry) => replace_line(line, pos, entry.as_bytes()),
+                                    None => replace_line(line, pos, &unsent_line),
+                                }
+                            }
+                        }
                         Some(b'H') => { cursor_backward(*pos); *pos = 0; }
                         Some(b'F') => { cursor_forward(line.len() - *pos); *pos = line.len(); }
                         Some(b'3') => {
@@ -598,6 +773,8 @@ fn read_line_inner(line: &mut Vec<u8>, pos: &mut usize) -> Option<String> {
                         }
                         Some(b'1') => { if read_byte() == Some(b'~') { cursor_backward(*pos); *pos = 0; } }
                         Some(b'4') => { if read_byte() == Some(b'~') { cursor_forward(line.len() - *pos); *pos = line.len(); } }
+                        // Page Up / Page Down: consume the final '~'.
+                        Some(b'5') | Some(b'6') => { read_byte(); }
                         _ => {}
                     }
                 }
@@ -635,33 +812,226 @@ fn redraw_from_cursor(line: &[u8], cursor: usize) {
     cursor_backward(overshoot);
 }
 
-/// §2.7.4: For each here-document redirect in the pipeline, read body lines
-/// from stdin until the terminating delimiter line is found, and store the
-/// body in the `HereDoc` redirect variant replacing the delimiter string.
-fn read_heredoc_bodies(list: &mut parser::CompoundList, state: &ShellState) {
-    let ps2 = state.vars.get("PS2").unwrap_or("> ").to_string();
-    for item in list.iter_mut() {
-        for cmd in item.pipeline.commands.iter_mut() {
-            for redirect in &mut cmd.redirects {
-                if let parser::Redirect::HereDoc(_fd, strip_tabs, delim) = redirect {
-                    let delimiter = delim.clone();
-                    let strip = *strip_tabs;
-                    let body = lexer::read_heredoc_body(
-                        &delimiter,
-                        false,
-                        strip,
-                        || read_line(0),
-                        &ps2,
-                    );
-                    *delim = body;
-                }
-            }
+/// Replace the whole edited line, on screen and in the buffer.
+fn replace_line(line: &mut Vec<u8>, cursor: &mut usize, text: &[u8]) {
+    cursor_backward(*cursor);
+    term_write(text);
+    term_write(b"\x1b[K");
+    line.clear();
+    line.extend_from_slice(text);
+    *cursor = line.len();
+}
+
+/// Print the prompt and the line on a fresh row, cursor at its position.
+fn redraw_line(prompt: &str, line: &[u8], cursor: usize) {
+    term_write(prompt.as_bytes());
+    term_write(line);
+    cursor_backward(line.len() - cursor);
+}
+
+/// Tab completion: a command name (built-ins and `PATH`) for the first word
+/// without a slash, a path otherwise. One match is completed; several are
+/// listed and the line is completed up to their common prefix.
+fn complete_word(line: &mut Vec<u8>, cursor: &mut usize, prompt: &str, state: &ShellState) {
+    let word_start = line[..*cursor].iter().rposition(|&byte| byte == b' ').map_or(0, |index| index + 1);
+    let word = String::from_utf8_lossy(&line[word_start..*cursor]).into_owned();
+    let is_command = !word.contains('/') && line[..word_start].iter().all(|&byte| byte == b' ');
+    if is_command && word.is_empty() { return; }
+    let (directory, prefix) = match word.rfind('/') {
+        Some(slash) => (&word[..=slash], &word[slash + 1..]),
+        None => ("", word.as_str()),
+    };
+
+    let mut candidates: Vec<String> = Vec::new();
+    if is_command {
+        candidates.extend(builtins::BUILTIN_NAMES.iter()
+            .filter(|name| name.starts_with(prefix)).map(|name| name.to_string()));
+        for path_directory in state.vars.get("PATH").unwrap_or("/system/bin").split(':') {
+            candidates.extend(list_directory(path_directory).unwrap_or_default()
+                .into_iter().filter(|name| name.starts_with(prefix)));
+        }
+    } else {
+        for name in list_directory(if directory.is_empty() { "." } else { directory }).unwrap_or_default() {
+            if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) { continue; }
+            let is_directory = list_directory(&alloc::format!("{}{}", directory, name)).is_some();
+            candidates.push(if is_directory { name + "/" } else { name });
+        }
+    }
+    candidates.sort();
+    candidates.dedup();
+    let first = match candidates.first() {
+        Some(first) => first.clone(),
+        None => return,
+    };
+
+    let mut common_length = first.len();
+    for candidate in &candidates {
+        let shared = first.bytes().zip(candidate.bytes()).take_while(|(left, right)| left == right).count();
+        common_length = common_length.min(shared);
+    }
+    while !first.is_char_boundary(common_length) { common_length -= 1; }
+    let mut insertion = String::from(&first[prefix.len()..common_length]);
+    if candidates.len() == 1 && !first.ends_with('/') { insertion.push(' '); }
+
+    for byte in insertion.bytes() {
+        line.insert(*cursor, byte);
+        *cursor += 1;
+    }
+    if candidates.len() > 1 {
+        term_write(b"\n");
+        for candidate in &candidates {
+            term_write(candidate.as_bytes());
+            term_write(b"  ");
+        }
+        term_write(b"\n");
+        redraw_line(prompt, line, *cursor);
+    } else {
+        term_write(insertion.as_bytes());
+        redraw_from_cursor(line, *cursor);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command history
+// ---------------------------------------------------------------------------
+
+const HISTORY_LIMIT: usize = 1000;
+
+fn history_path(state: &ShellState) -> Vec<u8> {
+    c_path(&alloc::format!("{}/.bzsh_history", state.vars.get("HOME").unwrap_or("/home/user")))
+}
+
+/// The last `HISTORY_LIMIT` lines of the history file.
+fn load_history(state: &ShellState) -> Vec<String> {
+    let fd = raw::raw_open(history_path(state).as_ptr(), 0, 0) as i32;
+    if fd < 0 { return Vec::new(); }
+    let mut content: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 512];
+    loop {
+        let length = raw::raw_read(fd, buffer.as_mut_ptr(), buffer.len());
+        if length <= 0 { break; }
+        content.extend_from_slice(&buffer[..length as usize]);
+    }
+    raw::raw_close(fd);
+
+    // The line editor only handles printable ASCII.
+    let mut history: Vec<String> = String::from_utf8_lossy(&content).lines()
+        .filter(|line| !line.is_empty() && line.bytes().all(|byte| (0x20..=0x7E).contains(&byte)))
+        .map(String::from)
+        .collect();
+    let excess = history.len().saturating_sub(HISTORY_LIMIT);
+    history.drain(..excess);
+    history
+}
+
+/// Add a submitted line to the history, in memory and in the history file.
+fn remember_line(line: &str, history: &mut Vec<String>, state: &ShellState) {
+    if line.trim().is_empty() || history.last().map(String::as_str) == Some(line) { return; }
+    if history.len() == HISTORY_LIMIT { history.remove(0); }
+    history.push(String::from(line));
+
+    const O_WRONLY_CREAT_APPEND: i32 = 1 | 0x40 | 0x400;
+    let fd = raw::raw_open(history_path(state).as_ptr(), O_WRONLY_CREAT_APPEND, 0o600) as i32;
+    if fd >= 0 {
+        raw::raw_write(fd, line.as_ptr(), line.len());
+        raw::raw_write(fd, b"\n".as_ptr(), 1);
+        raw::raw_close(fd);
+    }
+}
+
+pub(crate) const SIGINT: i32 = 2;
+const SIGTSTP: i32 = 20;
+const SIGTTIN: i32 = 21;
+const SIGTTOU: i32 = 22;
+
+/// Set by SIGINT; makes the executor abandon the command line it is running.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The last signal the shell caught, for the status of an interrupted `wait`.
+static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::Relaxed)
+}
+
+/// Abandon the command line, as if the shell had caught SIGINT itself (a
+/// foreground job that Ctrl-C killed).
+pub(crate) fn mark_interrupted() {
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn last_signal() -> i32 {
+    LAST_SIGNAL.load(Ordering::Relaxed)
+}
+
+extern "C" fn on_interrupt(signal_number: i32) {
+    LAST_SIGNAL.store(signal_number, Ordering::Relaxed);
+    INTERRUPTED.store(true, Ordering::Relaxed);
+}
+
+/// Bit `n` is set when signal `n` arrived and its `trap` action has not run.
+static PENDING_TRAPS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn on_trapped_signal(signal_number: i32) {
+    LAST_SIGNAL.store(signal_number, Ordering::Relaxed);
+    PENDING_TRAPS.fetch_or(1u64 << (signal_number as u32 & 63), Ordering::Relaxed);
+}
+
+pub(crate) enum SignalDisposition {
+    Default,
+    Ignore,
+    /// Record the signal for `run_pending_traps`.
+    Trap,
+}
+
+pub(crate) fn set_signal_disposition(signal: i32, disposition: SignalDisposition, interactive: bool) {
+    let interrupt_handler: extern "C" fn(i32) = on_interrupt;
+    let trap_handler: extern "C" fn(i32) = on_trapped_signal;
+    let handler: u64 = match disposition {
+        // An interactive shell survives Ctrl-C: the signal reaches the shell
+        // when it is in the foreground (running a built-in or a loop) and
+        // only stops the running command line.
+        SignalDisposition::Default if signal == SIGINT && interactive => interrupt_handler as usize as u64,
+        SignalDisposition::Default => 0, // SIG_DFL
+        SignalDisposition::Ignore => 1,  // SIG_IGN
+        SignalDisposition::Trap => trap_handler as usize as u64,
+    };
+    // rt_sigaction layout: sa_handler, sa_flags, sa_restorer, sa_mask.
+    let mut action = [0u8; 152];
+    action[..8].copy_from_slice(&handler.to_le_bytes());
+    raw::raw_sigaction(signal, action.as_ptr(), core::ptr::null_mut());
+}
+
+/// Run the `trap` actions of the signals that arrived since the last call.
+/// Called after each command and before each prompt; `$?` is preserved.
+pub(crate) fn run_pending_traps(state: &mut ShellState) {
+    let pending = PENDING_TRAPS.swap(0, Ordering::Relaxed);
+    if pending == 0 { return; }
+    for signal in 1..64i32 {
+        if pending & (1u64 << signal) == 0 { continue; }
+        let action = state.traps.iter().find(|(trapped, _)| *trapped == signal).map(|(_, action)| action.clone());
+        if let Some(action) = action {
+            let saved_status = state.last_exit_status;
+            builtins::try_builtin(&[String::from("eval"), action], state);
+            state.last_exit_status = saved_status;
         }
     }
 }
 
 fn shell_main(state: &mut ShellState) {
     write_out("Bazzulto sh\r\n");
+    let mut history: Vec<String> = Vec::new();
+    if state.is_interactive {
+        set_signal_disposition(SIGINT, SignalDisposition::Default, true);
+        history = load_history(state);
+        // §2.11 job control: lead a process group that owns the terminal, and
+        // let Ctrl-Z and terminal access stop only the jobs.
+        for signal in [SIGTSTP, SIGTTIN, SIGTTOU] {
+            set_signal_disposition(signal, SignalDisposition::Ignore, true);
+        }
+        raw::raw_setpgid(0, 0);
+        state.job_control = raw::raw_tcsetpgrp(0, state.shell_pid as i32) == 0;
+    }
 
     // Accumulated token buffer for multi-line compound commands.
     let mut pending_tokens: Vec<lexer::Token> = Vec::new();
@@ -675,11 +1045,16 @@ fn shell_main(state: &mut ShellState) {
         } else {
             state.vars.get("PS1").unwrap_or("$ ").to_string()
         };
+        run_pending_traps(state);
+        builtins::report_finished_jobs(state);
         write_err(&prompt);
 
         let line = if state.is_interactive {
-            match read_line_interactive() {
-                Some(l) => l,
+            match read_line_interactive(&prompt, &history, state) {
+                Some(l) => {
+                    remember_line(&l, &mut history, state);
+                    l
+                }
                 None => break, // EOF
             }
         } else {
@@ -699,7 +1074,13 @@ fn shell_main(state: &mut ShellState) {
 
         // §2.3: Tokenize the new line and append to the pending buffer.
         // Append a newline token so the parser sees line boundaries.
-        let new_tokens = match lexer::tokenize(&line) {
+        // §2.7.4: here-document bodies are the lines that follow, read with PS2.
+        let ps2 = state.vars.get("PS2").unwrap_or("> ").to_string();
+        let mut next_line = || {
+            write_err(&ps2);
+            read_line(0)
+        };
+        let new_tokens = match lexer::tokenize_with_reader(&line, &mut next_line) {
             Ok(t) => t,
             Err(e) => {
                 write_err("sh: ");
@@ -747,12 +1128,12 @@ fn shell_main(state: &mut ShellState) {
             continue;
         }
 
-        // §2.7.4: Read here-document bodies for any `<<` in the list.
-        let mut list = list;
-        read_heredoc_bodies(&mut list, state);
-
         // Execute and update $?.
+        INTERRUPTED.store(false, Ordering::Relaxed);
         state.last_exit_status = executor::execute_compound_list(&list, state);
+        if interrupted() {
+            state.last_exit_status = 128 + SIGINT;
+        }
     }
 }
 

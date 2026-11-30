@@ -34,7 +34,7 @@
 //   [n]>&word    dup output fd         (default fd 1)
 //   [n]<&word    dup input fd          (default fd 0)
 //   [n]<>word    open read/write       (default fd 0)
-//   <<word       here-document         (emitted as token; REPL reads body)
+//   <<word       here-document         (the word token is replaced by the body)
 //   <<-word      here-document (strip tabs)
 
 extern crate alloc;
@@ -128,6 +128,28 @@ pub fn is_reserved_word(word: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Quote markers
+// ---------------------------------------------------------------------------
+//
+// Quoting decides field splitting and whether `$` expands (§2.2, §2.6.5), so
+// it must survive until expansion. A `Token::Word` therefore carries these
+// control characters instead of the original quote characters; expand.rs
+// consumes them and `strip_quote_markers` removes them.
+
+/// Encloses text that came from single quotes or `$'...'`: fully literal.
+pub const QUOTE_LITERAL: char = '\u{1}';
+/// Toggles a double-quoted region: `$` and backquotes still expand, but the
+/// result is not field-split.
+pub const QUOTE_DOUBLE: char = '\u{2}';
+/// Precedes one backslash-escaped character: literal.
+pub const QUOTE_ESCAPE: char = '\u{3}';
+
+/// The word as the user typed it, minus quoting.
+pub fn strip_quote_markers(word: &str) -> String {
+    word.chars().filter(|c| !matches!(*c, QUOTE_LITERAL | QUOTE_DOUBLE | QUOTE_ESCAPE)).collect()
+}
+
+// ---------------------------------------------------------------------------
 // Lexer state machine
 // ---------------------------------------------------------------------------
 
@@ -139,13 +161,23 @@ enum QuoteState {
     DollarSingleQuoted,
 }
 
-/// Tokenize a single input line according to POSIX §2.3 + §2.7.
-///
-/// Here-document bodies are NOT read here — the REPL loop must detect
-/// `Token::HereDoc` tokens and call `read_heredoc_body` for each one before
-/// executing the command.
+/// Gives the input lines that follow the text being tokenized.
+pub type LineReader<'a> = &'a mut dyn FnMut() -> Option<String>;
+
+/// Tokenize text that carries its own here-document bodies, if any.
 pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
+    tokenize_with_reader(input, &mut || None)
+}
+
+/// Tokenize `input` according to POSIX §2.3 + §2.7.
+///
+/// §2.7.4: the body of a here-document starts after the next newline. It is
+/// taken from the rest of `input`, then from `next_line`, and replaces the
+/// delimiter word that follows the `Token::HereDoc` (see `heredoc_body_word`).
+pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<Token>, &'static str> {
     let mut tokens: Vec<Token> = Vec::new();
+    // Tokens before this index already have their here-document bodies.
+    let mut heredocs_read = 0usize;
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut index = 0usize;
@@ -178,7 +210,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
                 match byte {
                     b' ' | b'\t' => { flush_word!(); index += 1; }
 
-                    b'#' if current_word.is_none() => { break; }
+                    b'#' if current_word.is_none() => {
+                        while index < len && bytes[index] != b'\n' { index += 1; }
+                    }
 
                     b'\\' => {
                         index += 1;
@@ -187,21 +221,30 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
                         } else if bytes[index] == b'\n' {
                             index += 1; // line continuation
                         } else {
-                            begin_word!();
+                            push_char!(QUOTE_ESCAPE);
                             push_byte_as_char(&mut current_word, bytes[index]);
                             index += 1;
                         }
                     }
 
-                    b'\'' => { begin_word!(); quote_state = QuoteState::SingleQuoted; index += 1; }
+                    b'\'' => { push_char!(QUOTE_LITERAL); quote_state = QuoteState::SingleQuoted; index += 1; }
 
                     b'$' if index + 1 < len && bytes[index + 1] == b'\'' => {
-                        begin_word!();
+                        push_char!(QUOTE_LITERAL);
                         quote_state = QuoteState::DollarSingleQuoted;
                         index += 2;
                     }
 
-                    b'"' => { begin_word!(); quote_state = QuoteState::DoubleQuoted; index += 1; }
+                    b'"' => { push_char!(QUOTE_DOUBLE); quote_state = QuoteState::DoubleQuoted; index += 1; }
+
+                    // §2.6.3: `$(...)` and `` `...` `` belong to the word verbatim,
+                    // including spaces, quotes and operators inside.
+                    b'$' | b'`' if substitution_end(bytes, index).is_some() => {
+                        let end = substitution_end(bytes, index).unwrap();
+                        begin_word!();
+                        current_word.as_mut().unwrap().push_str(&input[index..end]);
+                        index = end;
+                    }
 
                     b'$' | b'`' => {
                         begin_word!();
@@ -286,9 +329,29 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
                         }
                     }
 
+                    // `((expr))` in command position becomes the command `((`
+                    // with the expression as one literal argument.
+                    b'(' if current_word.is_none()
+                        && at_command_start(&tokens)
+                        && arithmetic_command_end(bytes, index).is_some() =>
+                    {
+                        let end = arithmetic_command_end(bytes, index).unwrap();
+                        let mut expression = String::new();
+                        expression.push(QUOTE_LITERAL);
+                        expression.push_str(&input[index + 2..end - 2]);
+                        expression.push(QUOTE_LITERAL);
+                        tokens.push(Token::Word(ARITHMETIC_COMMAND.to_string()));
+                        tokens.push(Token::Word(expression));
+                        index = end;
+                    }
+
                     b'(' => { flush_word!(); tokens.push(Token::LParen);  index += 1; }
                     b')' => { flush_word!(); tokens.push(Token::RParen);  index += 1; }
-                    b'\n' => { flush_word!(); tokens.push(Token::Newline); index += 1; }
+                    b'\n' => {
+                        flush_word!();
+                        index = read_heredoc_bodies(&mut tokens, &mut heredocs_read, input, index + 1, next_line);
+                        tokens.push(Token::Newline);
+                    }
 
                     _ => {
                         begin_word!();
@@ -302,7 +365,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
             // Single-quoted (§2.2.2)
             // ---------------------------------------------------------------
             QuoteState::SingleQuoted => {
-                if byte == b'\'' { quote_state = QuoteState::Unquoted; index += 1; }
+                if byte == b'\'' { push_char!(QUOTE_LITERAL); quote_state = QuoteState::Unquoted; index += 1; }
                 else             { push_byte_as_char(&mut current_word, byte); index += 1; }
             }
 
@@ -311,14 +374,24 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
             // ---------------------------------------------------------------
             QuoteState::DoubleQuoted => {
                 match byte {
-                    b'"' => { quote_state = QuoteState::Unquoted; index += 1; }
+                    b'"' => { push_char!(QUOTE_DOUBLE); quote_state = QuoteState::Unquoted; index += 1; }
+                    // A substitution keeps its own quoting: `"$(echo "a b")"`.
+                    b'$' | b'`' if substitution_end(bytes, index).is_some() => {
+                        let end = substitution_end(bytes, index).unwrap();
+                        current_word.as_mut().unwrap().push_str(&input[index..end]);
+                        index = end;
+                    }
                     b'\\' => {
                         index += 1;
                         if index < len {
                             let next = bytes[index];
                             if matches!(next, b'$' | b'`' | b'\\' | b'\n' | b'"') {
                                 if next == b'\n' { index += 1; }
-                                else { push_byte_as_char(&mut current_word, next); index += 1; }
+                                else {
+                                    push_char!(QUOTE_ESCAPE);
+                                    push_byte_as_char(&mut current_word, next);
+                                    index += 1;
+                                }
                             } else {
                                 push_char!('\\');
                                 push_byte_as_char(&mut current_word, next);
@@ -335,6 +408,7 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
             // ---------------------------------------------------------------
             QuoteState::DollarSingleQuoted => {
                 if byte == b'\'' {
+                    push_char!(QUOTE_LITERAL);
                     quote_state = QuoteState::Unquoted;
                     index += 1;
                 } else if byte == b'\\' {
@@ -364,7 +438,84 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, &'static str> {
         QuoteState::Unquoted           => {}
     }
     flush_word!();
+    read_heredoc_bodies(&mut tokens, &mut heredocs_read, input, len, next_line);
     Ok(tokens)
+}
+
+/// If `bytes[start]` opens a `$(` or backquote command substitution that is
+/// closed on this line, return the index just past its closing delimiter.
+fn substitution_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    if bytes[start] == b'`' {
+        let mut index = start + 1;
+        while index < len {
+            match bytes[index] {
+                b'\\' => index += 1,
+                b'`' => return Some(index + 1),
+                _ => {}
+            }
+            index += 1;
+        }
+        return None;
+    }
+    if bytes.get(start + 1) != Some(&b'(') {
+        return None;
+    }
+    let (open, close) = (b'(', b')');
+    let mut depth = 0usize;
+    let mut quote = 0u8;
+    let mut index = start + 1;
+    while index < len {
+        let byte = bytes[index];
+        if byte == b'\\' && quote != b'\'' {
+            index += 1;
+        } else if quote != 0 {
+            if byte == quote { quote = 0; }
+        } else if byte == b'\'' || byte == b'"' {
+            quote = byte;
+        } else if byte == open {
+            depth += 1;
+        } else if byte == close {
+            depth -= 1;
+            if depth == 0 { return Some(index + 1); }
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Command name the lexer gives to an arithmetic command `((expr))`.
+pub const ARITHMETIC_COMMAND: &str = "((";
+
+/// True if the next token would be a command name.
+fn at_command_start(tokens: &[Token]) -> bool {
+    match tokens.last() {
+        Some(Token::Word(word)) => {
+            matches!(word.as_str(), "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "{")
+        }
+        Some(token) => !token.is_redirect_op(),
+        None => true,
+    }
+}
+
+/// If `bytes[start..]` is `((` closed by `))` on this line, return the index
+/// just past the closing `))`. `((a); (b))` is not: its first `)` is single.
+fn arithmetic_command_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start + 1) != Some(&b'(') { return None; }
+    let mut depth = 0usize;
+    let mut index = start + 2;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                return if bytes.get(index + 1) == Some(&b')') { Some(index + 2) } else { None };
+            }
+            b')' => depth -= 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -407,63 +558,89 @@ fn parse_redir_op(bytes: &[u8], index: usize, fd: Option<u32>) -> (Token, usize)
 // §2.7.4 Here-document body reading
 // ---------------------------------------------------------------------------
 
-/// Read lines from `read_line_fn` until the delimiter line is found.
-///
-/// Called by the REPL loop after tokenizing a line that contains a
-/// `Token::HereDoc` operator. The delimiter is the word that follows the
-/// `<<` in the token stream (already extracted by the parser).
-///
-/// `quoted_delimiter`: if the original delimiter word was quoted (any part),
-/// no expansions are performed on the body lines (§2.7.4).
-/// `strip_tabs`: if `<<-`, leading tabs are stripped from each line.
-///
-/// Returns the here-document body as a single string (with `\n` line endings).
-pub fn read_heredoc_body<F>(
-    delimiter: &str,
-    quoted_delimiter: bool,
-    strip_tabs: bool,
-    mut read_line_fn: F,
-    ps2: &str,
-) -> String
-where
-    F: FnMut() -> Option<String>,
-{
-    let mut body = String::new();
+/// Read the body of every here-document in `tokens[*heredocs_read..]`, from
+/// `input[index..]` and then from `next_line`. Returns the index in `input`
+/// just past the bodies.
+fn read_heredoc_bodies(
+    tokens: &mut [Token],
+    heredocs_read: &mut usize,
+    input: &str,
+    mut index: usize,
+    next_line: LineReader,
+) -> usize {
+    for position in *heredocs_read..tokens.len().saturating_sub(1) {
+        let strip_tabs = match tokens[position] {
+            Token::HereDoc(_, strip_tabs) => strip_tabs,
+            _ => continue,
+        };
+        let delimiter_word = match &tokens[position + 1] {
+            Token::Word(word) => word.clone(),
+            _ => continue,
+        };
+        let delimiter = strip_quote_markers(&delimiter_word);
 
-    loop {
-        // §2.7.4: if interactive, write PS2 before each line.
-        if !ps2.is_empty() {
-            crate::write_err(ps2);
+        let mut body = String::new();
+        loop {
+            let line = if index < input.len() {
+                let end = input[index..].find('\n').map_or(input.len(), |offset| index + offset);
+                let line = input[index..end].to_string();
+                index = (end + 1).min(input.len());
+                line
+            } else {
+                match next_line() {
+                    Some(line) => line,
+                    None => break,
+                }
+            };
+            let line = if strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
+            if line == delimiter { break; }
+            body.push_str(line);
+            body.push('\n');
         }
-
-        let line = match read_line_fn() {
-            Some(l) => l,
-            None    => break, // EOF — treat as end of here-document
-        };
-
-        let line_to_check = if strip_tabs {
-            line.trim_start_matches('\t').to_string()
-        } else {
-            line.clone()
-        };
-
-        // Terminating delimiter line: only the delimiter text, nothing else.
-        if line_to_check == delimiter {
-            break;
-        }
-
-        // §2.7.4: <<- strips leading tabs from content lines too.
-        let content_line = if strip_tabs {
-            line.trim_start_matches('\t')
-        } else {
-            line.as_str()
-        };
-
-        body.push_str(content_line);
-        body.push('\n');
+        // §2.7.4: any quoting in the delimiter makes the body literal.
+        let literal = delimiter_word != delimiter;
+        tokens[position + 1] = Token::Word(heredoc_body_word(&body, literal));
     }
+    *heredocs_read = tokens.len();
+    index
+}
 
-    body
+/// A here-document body as a word for expand.rs: fully literal, or like the
+/// inside of double quotes, where `$` and backquotes expand and a backslash
+/// only escapes `$`, a backquote, a backslash or a newline.
+fn heredoc_body_word(body: &str, literal: bool) -> String {
+    let mut word = String::with_capacity(body.len() + 2);
+    if literal {
+        word.push(QUOTE_LITERAL);
+        word.push_str(body);
+        word.push(QUOTE_LITERAL);
+        return word;
+    }
+    let bytes = body.as_bytes();
+    let mut index = 0usize;
+    word.push(QUOTE_DOUBLE);
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if matches!(bytes.get(index + 1), Some(b'$' | b'`' | b'\\')) => {
+                word.push(QUOTE_ESCAPE);
+                word.push(bytes[index + 1] as char);
+                index += 2;
+            }
+            b'\\' if bytes.get(index + 1) == Some(&b'\n') => index += 2,
+            b'$' | b'`' if substitution_end(bytes, index).is_some() => {
+                let end = substitution_end(bytes, index).unwrap();
+                word.push_str(&body[index..end]);
+                index = end;
+            }
+            _ => {
+                let character = body[index..].chars().next().unwrap_or(' ');
+                word.push(character);
+                index += character.len_utf8();
+            }
+        }
+    }
+    word.push(QUOTE_DOUBLE);
+    word
 }
 
 // ---------------------------------------------------------------------------

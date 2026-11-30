@@ -58,6 +58,9 @@ struct VarEntry {
     name:  String,
     value: String,
     flags: VarFlags,
+    /// Function call depth that owns this entry; 0 for a global. A local
+    /// entry sits after the entry it shadows, so lookups search backwards.
+    scope: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -110,9 +113,7 @@ impl VarStore {
                 // Keys must be valid UTF-8 names.
                 if let Ok(name) = core::str::from_utf8(key_bytes) {
                     if is_valid_name(name) {
-                        // Values are decoded lossily; non-UTF-8 bytes become U+FFFD.
-                        let value = alloc::string::String::from_utf8_lossy(value_bytes);
-                        self.set_exported(name, &value);
+                        self.set_exported(name, &crate::decode_name_bytes(value_bytes));
                     }
                 }
             }
@@ -142,6 +143,7 @@ impl VarStore {
             name:  name.to_string(),
             value: value.to_string(),
             flags: VarFlags::new(VarFlags::NONE),
+            scope: 0,
         });
         Ok(())
     }
@@ -159,6 +161,7 @@ impl VarStore {
             name:  name.to_string(),
             value: value.to_string(),
             flags,
+            scope: 0,
         });
     }
 
@@ -175,6 +178,7 @@ impl VarStore {
             name:  name.to_string(),
             value: String::new(),
             flags,
+            scope: 0,
         });
     }
 
@@ -190,7 +194,38 @@ impl VarStore {
             name:  name.to_string(),
             value: String::new(),
             flags,
+            scope: 0,
         });
+    }
+
+    /// `local`: give the function call at depth `scope` its own `name`,
+    /// hidden from the caller. `value` of `None` starts from the visible value.
+    pub fn declare_local(&mut self, name: &str, value: Option<&str>, scope: usize) -> Result<(), &'static str> {
+        let visible = self.vars.iter().rfind(|e| e.name == name);
+        if visible.map_or(true, |entry| entry.scope != scope) {
+            let exported = visible.map_or(false, |entry| entry.flags.is_exported());
+            let inherited = visible.map_or(String::new(), |entry| entry.value.clone());
+            self.vars.push(VarEntry {
+                name:  name.to_string(),
+                value: inherited,
+                flags: VarFlags::new(if exported { VarFlags::EXPORT } else { VarFlags::NONE }),
+                scope,
+            });
+        }
+        match value {
+            Some(value) => self.set(name, value),
+            None => Ok(()),
+        }
+    }
+
+    /// Drop the locals of the function call at depth `scope` when it returns.
+    pub fn leave_scope(&mut self, scope: usize) {
+        self.vars.retain(|entry| entry.scope != scope);
+    }
+
+    /// True if a later entry (a local) hides the entry at `index`.
+    fn is_shadowed(&self, index: usize) -> bool {
+        self.vars[index + 1..].iter().any(|later| later.name == self.vars[index].name)
     }
 
     /// Unset a variable. No-op if not set.
@@ -212,8 +247,8 @@ impl VarStore {
 
     /// Iterate over all exported variables, calling `f(name, value)` for each.
     pub fn for_each_exported<F: FnMut(&str, &str)>(&self, mut f: F) {
-        for entry in &self.vars {
-            if entry.flags.is_exported() {
+        for (index, entry) in self.vars.iter().enumerate() {
+            if entry.flags.is_exported() && !self.is_shadowed(index) {
                 f(entry.name.as_str(), entry.value.as_str());
             }
         }
@@ -230,12 +265,12 @@ impl VarStore {
     pub fn build_envp(&self) -> (Vec<u8>, Vec<usize>) {
         let mut flat: Vec<u8> = Vec::new();
         let mut offsets: Vec<usize> = Vec::new();
-        for entry in &self.vars {
-            if !entry.flags.is_exported() { continue; }
+        for (index, entry) in self.vars.iter().enumerate() {
+            if !entry.flags.is_exported() || self.is_shadowed(index) { continue; }
             offsets.push(flat.len());
             flat.extend_from_slice(entry.name.as_bytes());
             flat.push(b'=');
-            flat.extend_from_slice(entry.value.as_bytes());
+            flat.extend_from_slice(&crate::encode_name_text(&entry.value));
             flat.push(b'\0');
         }
         (flat, offsets)
@@ -325,8 +360,25 @@ pub fn parse_assignment(word: &str) -> Option<(&str, &str)> {
 }
 
 // ---------------------------------------------------------------------------
-// Helpers — integer formatting without std
+// Helpers — integer parsing and formatting without std
 // ---------------------------------------------------------------------------
+
+/// `0x` hexadecimal, leading-`0` octal or decimal, with an optional sign.
+pub fn parse_integer(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let magnitude = if let Some(hex) = digits.strip_prefix("0x").or_else(|| digits.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()?
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        u64::from_str_radix(&digits[1..], 8).ok()?
+    } else {
+        digits.parse::<u64>().ok()?
+    } as i64;
+    Some(if negative { magnitude.wrapping_neg() } else { magnitude })
+}
 
 /// Format a u32 as a decimal string.
 pub fn format_u32(n: u32) -> String {

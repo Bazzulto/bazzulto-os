@@ -10,12 +10,25 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use bazzulto_system::raw;
 
-use crate::{ShellState, write_err, write_out};
-use crate::vars::{is_valid_name, parse_assignment};
+use crate::{PATH_MAX, ShellState, SignalDisposition, c_path, write_err, write_out};
+use crate::lexer::ARITHMETIC_COMMAND;
+use crate::vars::{format_i32, is_valid_name, parse_assignment};
 
 // ---------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------
+
+/// The names `try_builtin` handles (must list the same names).
+pub const BUILTIN_NAMES: &[&str] = &[
+    ":", "true", "false", "exit", "export", "readonly", "unset", "shift",
+    "set", "exec", "break", "continue", "return", "eval", ".", "read",
+    "trap", "times", "wait", "cd", "pwd", "echo", "jobs", "bg", "fg", "kill",
+    "test", "[", "printf", "local", ARITHMETIC_COMMAND,
+];
+
+pub fn is_builtin(name: &str) -> bool {
+    BUILTIN_NAMES.contains(&name)
+}
 
 /// Execute a built-in command.
 ///
@@ -49,17 +62,15 @@ pub fn try_builtin(args: &[String], state: &mut ShellState) -> Option<i32> {
         "pwd"       => Some(builtin_pwd(state)),
         "echo"      => Some(builtin_echo(args)),
 
-        // Job control (not yet supported)
-        "jobs" => {
-            write_out("(no background jobs)\n");
-            Some(0)
-        }
-        "bg" | "fg" => {
-            write_err("sh: ");
-            write_err(cmd);
-            write_err(": not supported\n");
-            Some(1)
-        }
+        "test" | "["  => Some(builtin_test(args)),
+        "printf"    => Some(builtin_printf(args)),
+        "local"     => Some(builtin_local(args, state)),
+        ARITHMETIC_COMMAND => Some(builtin_arithmetic(args, state)),
+
+        "jobs"      => Some(builtin_jobs(args, state)),
+        "fg"        => Some(builtin_fg(args, state)),
+        "bg"        => Some(builtin_bg(args, state)),
+        "kill"      => Some(builtin_kill(args, state)),
 
         _ => None,
     }
@@ -73,7 +84,7 @@ fn builtin_exit(args: &[String], state: &mut ShellState) -> Option<i32> {
     let code = args.get(1)
         .and_then(|s| parse_i32(s))
         .unwrap_or(state.last_exit_status);
-    raw::raw_exit(code)
+    crate::exit_shell(state, code)
 }
 
 // ---------------------------------------------------------------------------
@@ -308,8 +319,15 @@ fn builtin_set(args: &[String], state: &mut ShellState) -> i32 {
 // §2.15: cd [-L | -P] [dir]
 // ---------------------------------------------------------------------------
 
+const ENOTDIR: i64 = -20;
+const ENAMETOOLONG: i64 = -36;
+
 fn builtin_cd(args: &[String], state: &mut ShellState) -> i32 {
-    // Skip -L / -P flags (logical/physical; we always behave physically for now).
+    // `cd` is always physical (`-P`): the operand goes to chdir as written
+    // and PWD is read back with getcwd. The kernel resolves `..` against
+    // the real tree, so `cd link/..` goes to the parent of the link's
+    // target and `cd missing/..` fails. `-L` (fold `..` in the text of
+    // $PWD first) is accepted and ignored.
     let mut start = 1usize;
     if let Some(flag) = args.get(1) {
         if flag.as_str() == "-L" || flag.as_str() == "-P" {
@@ -318,21 +336,36 @@ fn builtin_cd(args: &[String], state: &mut ShellState) -> i32 {
     }
 
     // §2.5.3 HOME: cd with no operand goes to $HOME.
-    let path = args.get(start)
-        .map(|s| s.as_str())
-        .unwrap_or_else(|| state.vars.get("HOME").unwrap_or("/home/user"));
+    // `cd -` is `cd "$OLDPWD"`, and then prints the new directory.
+    let back = args.get(start).map(|s| s.as_str()) == Some("-");
+    let operand = if back {
+        match state.vars.get("OLDPWD") {
+            Some(old) if !old.is_empty() => Some(old.to_string()),
+            _ => {
+                write_err("sh: cd: OLDPWD not set\n");
+                return 1;
+            }
+        }
+    } else {
+        args.get(start).cloned()
+    };
+    let path = operand.as_deref()
+        .unwrap_or_else(|| state.vars.get("HOME").unwrap_or("/home/user"))
+        .to_string();
+    let path = path.as_str();
 
     // §2.5.3 OLDPWD: capture current PWD before changing.
     let old_pwd = state.vars.get("PWD").unwrap_or("").to_string();
 
-    let mut chdir_buf = [0u8; 512];
-    let chdir_len = path.len().min(511);
-    chdir_buf[..chdir_len].copy_from_slice(&path.as_bytes()[..chdir_len]);
-    let result = raw::raw_chdir(chdir_buf.as_ptr());
+    let result = raw::raw_chdir(c_path(path).as_ptr());
     if result < 0 {
         write_err("sh: cd: ");
         write_err(path);
-        write_err(": No such file or directory\n");
+        write_err(match result {
+            ENOTDIR => ": Not a directory\n",
+            ENAMETOOLONG => ": File name too long\n",
+            _ => ": No such file or directory\n",
+        });
         return 1;
     }
 
@@ -340,13 +373,15 @@ fn builtin_cd(args: &[String], state: &mut ShellState) -> i32 {
     let _ = state.vars.set("OLDPWD", &old_pwd);
 
     // §2.5.3 PWD: update PWD after a successful cd.
-    let mut buf = [0u8; 512];
+    let mut buf = alloc::vec![0u8; PATH_MAX];
     let n = raw::raw_getcwd(buf.as_mut_ptr(), buf.len());
     if n > 1 {
         let len = (n as usize).saturating_sub(1);
-        if let Ok(new_pwd) = core::str::from_utf8(&buf[..len]) {
-            let _ = state.vars.set("PWD", new_pwd);
-        }
+        let _ = state.vars.set("PWD", &crate::decode_name_bytes(&buf[..len]));
+    }
+    if back {
+        write_out(state.vars.get("PWD").unwrap_or(""));
+        write_out("\n");
     }
     0
 }
@@ -366,14 +401,12 @@ fn builtin_pwd(state: &ShellState) -> i32 {
         }
     }
     // Fallback: ask the kernel.
-    let mut buf = [0u8; 512];
+    let mut buf = alloc::vec![0u8; PATH_MAX];
     let n = raw::raw_getcwd(buf.as_mut_ptr(), buf.len());
     if n > 1 {
         let len = (n as usize).saturating_sub(1);
-        if let Ok(path) = core::str::from_utf8(&buf[..len]) {
-            write_out(path);
-            write_out("\n");
-        }
+        write_out(&crate::decode_name_bytes(&buf[..len]));
+        write_out("\n");
     }
     0
 }
@@ -413,34 +446,13 @@ fn builtin_exec(args: &[String], state: &mut ShellState) -> i32 {
     let cmd_name = args[1].as_str();
 
     // Resolve path using $PATH (same logic as executor).
-    let path: String = if cmd_name.contains('/') {
-        cmd_name.into()
-    } else {
-        let path_var = state.vars.get("PATH").unwrap_or("/system/bin");
-        let mut found: Option<String> = None;
-        for dir in path_var.split(':') {
-            if dir.is_empty() { continue; }
-            let mut candidate = alloc::string::String::from(dir);
-            if !candidate.ends_with('/') { candidate.push('/'); }
-            candidate.push_str(cmd_name);
-            let mut candidate_buf = [0u8; 512];
-            let candidate_len = candidate.len().min(511);
-            candidate_buf[..candidate_len].copy_from_slice(&candidate.as_bytes()[..candidate_len]);
-            let fd = raw::raw_open(candidate_buf.as_ptr(), 0, 0);
-            if fd >= 0 {
-                raw::raw_close(fd as i32);
-                found = Some(candidate);
-                break;
-            }
-        }
-        match found {
-            Some(p) => p,
-            None => {
-                write_err("sh: exec: ");
-                write_err(cmd_name);
-                write_err(": command not found\n");
-                return 127;
-            }
+    let path = match crate::executor::resolve_command_with_path(cmd_name, state) {
+        Some(path) => path,
+        None => {
+            write_err("sh: exec: ");
+            write_err(cmd_name);
+            write_err(": command not found\n");
+            return 127;
         }
     };
 
@@ -460,12 +472,7 @@ fn builtin_exec(args: &[String], state: &mut ShellState) -> i32 {
         envp_offsets.iter().map(|&off| envp_flat[off..].as_ptr()).collect();
     envp_ptrs.push(core::ptr::null());
 
-    // NUL-terminate the path.
-    let mut path_buf = [0u8; 512];
-    let path_buf_len = path.len().min(511);
-    path_buf[..path_buf_len].copy_from_slice(&path.as_bytes()[..path_buf_len]);
-
-    raw::raw_exec(path_buf.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+    raw::raw_exec(c_path(&path).as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
     // suppress unused warnings
     let _ = &argv_strings;
 
@@ -576,41 +583,17 @@ fn builtin_dot(args: &[String], state: &mut ShellState) -> i32 {
     };
 
     // Resolve via PATH if not an absolute or relative path.
-    let path: alloc::string::String = if filename.contains('/') {
-        filename.into()
-    } else {
-        let path_var = state.vars.get("PATH").unwrap_or("/system/bin");
-        let mut found: Option<alloc::string::String> = None;
-        for dir in path_var.split(':') {
-            if dir.is_empty() { continue; }
-            let mut candidate = alloc::string::String::from(dir);
-            if !candidate.ends_with('/') { candidate.push('/'); }
-            candidate.push_str(filename);
-            let mut dot_candidate_buf = [0u8; 512];
-            let dot_candidate_len = candidate.len().min(511);
-            dot_candidate_buf[..dot_candidate_len].copy_from_slice(&candidate.as_bytes()[..dot_candidate_len]);
-            let fd = raw::raw_open(dot_candidate_buf.as_ptr(), 0, 0);
-            if fd >= 0 {
-                raw::raw_close(fd as i32);
-                found = Some(candidate);
-                break;
-            }
-        }
-        match found {
-            Some(p) => p,
-            None => {
-                write_err("sh: .: ");
-                write_err(filename);
-                write_err(": not found\n");
-                return 127;
-            }
+    let path = match crate::executor::resolve_command_with_path(filename, state) {
+        Some(path) => path,
+        None => {
+            write_err("sh: .: ");
+            write_err(filename);
+            write_err(": not found\n");
+            return 127;
         }
     };
 
-    let mut dot_path_buf = [0u8; 512];
-    let dot_path_len = path.len().min(511);
-    dot_path_buf[..dot_path_len].copy_from_slice(&path.as_bytes()[..dot_path_len]);
-    let fd = raw::raw_open(dot_path_buf.as_ptr(), 0, 0);
+    let fd = raw::raw_open(c_path(&path).as_ptr(), 0, 0);
     if fd < 0 {
         write_err("sh: .: ");
         write_err(filename);
@@ -653,7 +636,11 @@ fn builtin_dot(args: &[String], state: &mut ShellState) -> i32 {
             break;
         }
 
-        let new_tokens = match crate::lexer::tokenize(&line) {
+        let mut next_line = || {
+            let (line, eof) = read_line_from_fd(fd);
+            if eof && line.is_empty() { None } else { Some(line) }
+        };
+        let new_tokens = match crate::lexer::tokenize_with_reader(&line, &mut next_line) {
             Ok(t)  => t,
             Err(_) => {
                 if eof { break; }
@@ -787,66 +774,73 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// §2.14: trap [action signal ...]
+// §2.14: trap [action condition ...]
 // ---------------------------------------------------------------------------
 
-fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
-    // Minimal implementation: signal ignore and reset.
-    // Full handler execution (async string eval on signal) deferred.
-    if args.len() < 2 {
-        // trap with no args: print current traps — not yet tracked.
-        return 0;
+/// Signal names `trap` accepts, with the Linux numbers the kernel uses.
+const SIGNAL_NAMES: &[(&str, i32)] = &[
+    ("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ABRT", 6), ("KILL", 9),
+    ("USR1", 10), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15),
+    ("CHLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22),
+];
+
+fn signal_number(name: &str) -> Option<i32> {
+    if let Some(number) = parse_i32(name) {
+        return if (0..64).contains(&number) { Some(number) } else { None };
     }
-
-    let action = &args[1];
-
-    if action == "-" {
-        // Reset signals to default (SIG_DFL = 0 at sa_handler offset 0).
-        // rt_sigaction struct: {sa_handler:u64, sa_flags:u64, sa_restorer:u64, sa_mask:[u64;16]}
-        // = 3*8 + 16*8 = 152 bytes total.
-        let mut sigact_default = [0u8; 152];
-        // sa_handler = 0 (SIG_DFL) — already zero-initialized.
-        for sig_name in &args[2..] {
-            let sig = signal_name_to_number(sig_name.as_str());
-            if sig > 0 {
-                raw::raw_sigaction(sig, sigact_default.as_ptr(), core::ptr::null_mut());
-            }
-        }
-        return 0;
-    }
-
-    if action.is_empty() {
-        // Ignore signals (SIG_IGN = 1 at sa_handler offset 0).
-        let mut sigact_ignore = [0u8; 152];
-        // sa_handler = 1 (SIG_IGN) stored as little-endian u64 at offset 0.
-        sigact_ignore[0] = 1u8;
-        for sig_name in &args[2..] {
-            let sig = signal_name_to_number(sig_name.as_str());
-            if sig > 0 {
-                raw::raw_sigaction(sig, sigact_ignore.as_ptr(), core::ptr::null_mut());
-            }
-        }
-        return 0;
-    }
-
-    // Store handler string (future: evaluate on signal delivery).
-    // For now, ignore handler strings — just acknowledge.
-    let _ = state;
-    0
+    let name = name.strip_prefix("SIG").unwrap_or(name);
+    SIGNAL_NAMES.iter().find(|(known, _)| *known == name).map(|(_, number)| *number)
 }
 
-fn signal_name_to_number(name: &str) -> i32 {
-    match name {
-        "0" | "EXIT"   =>  0,
-        "1" | "HUP"    =>  1,
-        "2" | "INT"    =>  2,
-        "3" | "QUIT"   =>  3,
-        "6" | "ABRT"   =>  6,
-        "9" | "KILL"   =>  9,
-        "14" | "ALRM"  => 14,
-        "15" | "TERM"  => 15,
-        _ => -1,
+/// `trap` lists the actions; `trap action condition...` sets one: `-` resets
+/// to the default, an empty action ignores the signal, any other text is run
+/// by `run_pending_traps` after the signal arrives (or at exit for `EXIT`).
+fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
+    if args.len() == 1 {
+        for (signal, action) in &state.traps {
+            write_out("trap -- '");
+            write_out(action);
+            write_out("' ");
+            match SIGNAL_NAMES.iter().find(|(_, number)| number == signal) {
+                Some((name, _)) => write_out(name),
+                None => write_out(&format_i32(*signal)),
+            }
+            write_out("\n");
+        }
+        return 0;
     }
+
+    // §2.14 trap: a first operand that is a number means "reset these".
+    let (action, conditions) = if parse_i32(&args[1]).is_some() {
+        ("-", &args[1..])
+    } else {
+        (args[1].as_str(), &args[2..])
+    };
+
+    let mut status = 0;
+    for condition in conditions {
+        let signal = match signal_number(condition) {
+            Some(signal) => signal,
+            None => {
+                write_err("sh: trap: ");
+                write_err(condition);
+                write_err(": bad signal\n");
+                status = 1;
+                continue;
+            }
+        };
+        state.traps.retain(|(trapped, _)| *trapped != signal);
+        let disposition = if action == "-" {
+            SignalDisposition::Default
+        } else {
+            state.traps.push((signal, String::from(action)));
+            if action.is_empty() { SignalDisposition::Ignore } else { SignalDisposition::Trap }
+        };
+        if signal > 0 {
+            crate::set_signal_disposition(signal, disposition, state.is_interactive);
+        }
+    }
+    status
 }
 
 // ---------------------------------------------------------------------------
@@ -861,28 +855,388 @@ fn builtin_times() -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// §2.15: wait [pid ...]
+// Background jobs: jobs, wait [%n | pid ...], fg [%n]
 // ---------------------------------------------------------------------------
 
-fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
-    if args.len() == 1 {
-        // No args: wait for the most recent background process.
-        if let Some(pid) = state.last_background_pid {
-            let mut raw_status = 0i32;
-            raw::raw_wait(pid, &mut raw_status as *mut i32, 0);
+// waitpid options (Linux values, as in the kernel).
+const WNOHANG: i32 = 1;
+const WCONTINUED: i32 = 8;
+const EINTR: i64 = -4;
+const SIGTERM: i32 = 15;
+const SIGHUP: i32 = 1;
+const SIGCONT: i32 = 18;
+
+/// Collect the stops and continues of the jobs; remove and return the ones
+/// that finished, with their exit status.
+fn take_finished_jobs(state: &mut ShellState) -> alloc::vec::Vec<(crate::Job, i32)> {
+    let mut finished = alloc::vec::Vec::new();
+    let mut index = 0;
+    while index < state.jobs.len() {
+        let mut raw_status = 0i32;
+        let options = WNOHANG | crate::executor::WUNTRACED | WCONTINUED;
+        let result = raw::raw_wait(state.jobs[index].pid, &mut raw_status, options);
+        let job = &mut state.jobs[index];
+        if result == 0 {
+            index += 1;
+        } else if result > 0 && crate::executor::is_stopped(raw_status) {
+            if !job.stopped && state.is_interactive { report_stopped(job); }
+            job.stopped = true;
+            index += 1;
+        } else if result > 0 && raw_status == 0xFFFF {
+            job.stopped = false;
+            index += 1;
+        } else {
+            // A negative result means the child is already gone.
+            let job = state.jobs.remove(index);
+            finished.push((job, crate::executor::decode_wait_status(raw_status)));
+        }
+    }
+    finished
+}
+
+fn write_job(write: fn(&str), job: &crate::Job, job_state: &str) {
+    write("[");
+    write(&format_i32(job.id as i32));
+    write("] ");
+    write(job_state);
+    write("  ");
+    write(&job.command);
+    write("\n");
+}
+
+fn finished_state(status: i32) -> String {
+    if status == 0 { String::from("Done") } else { alloc::format!("Exit {}", status) }
+}
+
+pub(crate) fn report_stopped(job: &crate::Job) {
+    write_job(write_err, job, "Stopped");
+}
+
+/// Tell the user about the jobs that finished since the last prompt.
+pub fn report_finished_jobs(state: &mut ShellState) {
+    if state.jobs.is_empty() { return; }
+    for (job, status) in take_finished_jobs(state) {
+        if state.is_interactive {
+            write_job(write_err, &job, &finished_state(status));
+        }
+    }
+}
+
+fn builtin_jobs(args: &[String], state: &mut ShellState) -> i32 {
+    // `jobs -p`: only the process ID of each job, one per line.
+    if args.get(1).map(|s| s.as_str()) == Some("-p") {
+        for job in &state.jobs {
+            write_out(&format_i32(job.pid));
+            write_out("\n");
         }
         return 0;
     }
+    for (job, status) in take_finished_jobs(state) {
+        write_job(write_out, &job, &finished_state(status));
+    }
+    for job in &state.jobs {
+        write_job(write_out, job, if job.stopped { "Stopped" } else { "Running" });
+    }
+    0
+}
 
-    let mut last_status = 0i32;
-    for arg in &args[1..] {
-        if let Some(pid) = parse_i32(arg) {
-            let mut raw_status = 0i32;
-            raw::raw_wait(pid, &mut raw_status as *mut i32, 0);
-            last_status = ((raw_status as u32) & 0xFF) as i32;
+/// Index in `state.jobs` of `%n` (job number) or `pid`.
+fn find_job(specification: &str, state: &ShellState) -> Option<usize> {
+    match specification.strip_prefix('%') {
+        Some(number) => {
+            let id = parse_i32(number)? as usize;
+            state.jobs.iter().position(|job| job.id == id)
+        }
+        None => {
+            let pid = parse_i32(specification)?;
+            state.jobs.iter().position(|job| job.pid == pid)
         }
     }
+}
+
+/// The job `fg` or `bg` acts on: the one named, or the most recent one.
+fn job_operand(args: &[String], name: &str, state: &ShellState) -> Option<usize> {
+    let index = match args.get(1) {
+        Some(specification) => find_job(specification, state),
+        None => state.jobs.len().checked_sub(1),
+    };
+    if index.is_none() {
+        write_err("sh: ");
+        write_err(name);
+        write_err(": no such job\n");
+    }
+    index
+}
+
+/// Wait for a job to end and remove it. A signal the shell catches ends the
+/// wait early with `Err(128 + its number)` (§2.11), and the job stays.
+fn wait_for_job(index: usize, state: &mut ShellState) -> Result<i32, i32> {
+    let mut raw_status = 0i32;
+    if raw::raw_wait(state.jobs[index].pid, &mut raw_status, 0) == EINTR {
+        return Err(128 + crate::last_signal());
+    }
+    state.jobs.remove(index);
+    Ok(crate::executor::decode_wait_status(raw_status))
+}
+
+fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
+    if args.len() == 1 {
+        while !state.jobs.is_empty() {
+            if let Err(status) = wait_for_job(0, state) { return status; }
+        }
+        return 0;
+    }
+    let mut last_status = 0i32;
+    for specification in &args[1..] {
+        last_status = match find_job(specification, state) {
+            Some(index) => match wait_for_job(index, state) {
+                Ok(status) => status,
+                Err(status) => return status,
+            },
+            // §2.15 wait: an unknown process counts as exited with 127.
+            None => 127,
+        };
+    }
     last_status
+}
+
+/// `fg [%n]`: continue the job in the foreground, with the terminal.
+fn builtin_fg(args: &[String], state: &mut ShellState) -> i32 {
+    let index = match job_operand(args, "fg", state) {
+        Some(index) => index,
+        None => return 1,
+    };
+    let pid = state.jobs[index].pid;
+    write_out(&state.jobs[index].command);
+    write_out("\n");
+    if state.job_control { raw::raw_tcsetpgrp(0, pid); }
+    raw::raw_kill(-pid, SIGCONT);
+    let raw_status = crate::executor::wait_foreground(pid, state);
+    if crate::executor::is_stopped(raw_status) {
+        state.jobs[index].stopped = true;
+        report_stopped(&state.jobs[index]);
+    } else {
+        state.jobs.remove(index);
+    }
+    crate::executor::decode_wait_status(raw_status)
+}
+
+/// `bg [%n]`: continue a stopped job in the background.
+fn builtin_bg(args: &[String], state: &mut ShellState) -> i32 {
+    let index = match job_operand(args, "bg", state) {
+        Some(index) => index,
+        None => return 1,
+    };
+    let job = &mut state.jobs[index];
+    job.stopped = false;
+    raw::raw_kill(-job.pid, SIGCONT);
+    write_out(&alloc::format!("[{}] {} &\n", job.id, job.command));
+    0
+}
+
+/// `kill [-s signal | -signal] pid | %job ...`: a job is signalled as a
+/// process group. A stopped job also gets SIGCONT after SIGTERM or SIGHUP,
+/// so that it can act on them.
+fn builtin_kill(args: &[String], state: &mut ShellState) -> i32 {
+    let (signal_name, operands) = match args.get(1).map(|arg| arg.as_str()) {
+        Some("-s") => (args.get(2).map_or("", |name| name.as_str()), args.get(3..).unwrap_or(&[])),
+        Some(arg) if arg.starts_with('-') => (&arg[1..], &args[2..]),
+        _ => ("TERM", args.get(1..).unwrap_or(&[])),
+    };
+    let signal = match signal_number(signal_name) {
+        Some(signal) => signal,
+        None => {
+            write_err("sh: kill: invalid signal: ");
+            write_err(signal_name);
+            write_err("\n");
+            return 1;
+        }
+    };
+    if operands.is_empty() {
+        write_err("usage: kill [-s signal | -signal] pid | %job ...\n");
+        return 1;
+    }
+    let mut status = 0;
+    for operand in operands {
+        let target = if operand.starts_with('%') {
+            find_job(operand, state).map(|index| (-state.jobs[index].pid, state.jobs[index].stopped))
+        } else {
+            parse_i32(operand).map(|pid| (pid, false))
+        };
+        let result = match target {
+            Some((pid, stopped)) => {
+                let result = raw::raw_kill(pid, signal);
+                if result == 0 && stopped && (signal == SIGTERM || signal == SIGHUP) {
+                    raw::raw_kill(pid, SIGCONT);
+                }
+                result
+            }
+            None => -3, // ESRCH
+        };
+        if result < 0 {
+            write_err("sh: kill: ");
+            write_err(operand);
+            write_err(match result {
+                -1 => ": Operation not permitted\n",
+                -3 => ": No such process\n",
+                _ => ": cannot send the signal\n",
+            });
+            status = 1;
+        }
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// test expression / [ expression ]
+// ---------------------------------------------------------------------------
+
+/// `(mode, size, owner uid, owner gid)` of `path`; of the link itself when
+/// `follow_links` is false.
+fn file_status(path: &str, follow_links: bool) -> Option<(u32, u64, u32, u32)> {
+    const AT_FDCWD: i32 = -100;
+    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+    // Layout written by the kernel's sys_fstatat: st_mode u32 at offset 16,
+    // st_uid at 24, st_gid at 28, st_size u64 at 40.
+    let mut buffer = [0u8; 128];
+    let flags = if follow_links { 0 } else { AT_SYMLINK_NOFOLLOW };
+    if raw::raw_fstatat(AT_FDCWD, c_path(path).as_ptr(), buffer.as_mut_ptr(), flags) < 0 {
+        return None;
+    }
+    let field = |offset: usize| u32::from_le_bytes([buffer[offset], buffer[offset + 1], buffer[offset + 2], buffer[offset + 3]]);
+    let mut size = [0u8; 8];
+    size.copy_from_slice(&buffer[40..48]);
+    Some((field(16), u64::from_le_bytes(size), field(24), field(28)))
+}
+
+fn file_test(operator: u8, path: &str) -> bool {
+    const S_IFMT: u32 = 0o170000;
+    let (mode, size, owner, group) = match file_status(path, operator != b'L') {
+        Some(status) => status,
+        None => return false,
+    };
+    let permitted = |bit: u32| {
+        let user = raw::raw_geteuid();
+        if user == 0 {
+            // The superuser passes every check but executing a file nobody may execute.
+            bit != 0o1 || mode & 0o111 != 0 || mode & S_IFMT == 0o040000
+        } else if user == owner {
+            mode & (bit << 6) != 0
+        } else if raw::raw_getegid() == group {
+            mode & (bit << 3) != 0
+        } else {
+            mode & bit != 0
+        }
+    };
+    match operator {
+        b'e' => true,
+        b'f' => mode & S_IFMT == 0o100000,
+        b'd' => mode & S_IFMT == 0o040000,
+        b'p' => mode & S_IFMT == 0o010000,
+        b'L' => mode & S_IFMT == 0o120000,
+        b's' => size > 0,
+        b'r' => permitted(0o4),
+        b'w' => permitted(0o2),
+        b'x' => permitted(0o1),
+        _ => false,
+    }
+}
+
+fn builtin_test(args: &[String]) -> i32 {
+    let operands = if args[0] == "[" {
+        if args.last().map(String::as_str) != Some("]") {
+            write_err("sh: [: missing ']'\n");
+            return 2;
+        }
+        &args[1..args.len() - 1]
+    } else {
+        &args[1..]
+    };
+    match crate::test_expression::evaluate(operands, &file_test) {
+        Ok(true) => 0,
+        Ok(false) => 1,
+        Err(message) => {
+            write_err("sh: ");
+            write_err(&args[0]);
+            write_err(": ");
+            write_err(message);
+            write_err("\n");
+            2
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// printf format [argument ...]
+// ---------------------------------------------------------------------------
+
+fn builtin_printf(args: &[String]) -> i32 {
+    let format_text = match args.get(1) {
+        Some(format_text) => format_text,
+        None => {
+            write_err("sh: printf: usage: printf format [arguments]\n");
+            return 2;
+        }
+    };
+    let (output, failed) = crate::printf::format_output(format_text, &args[2..]);
+    // Arguments hold non-UTF-8 bytes in their text form; turn them back into bytes.
+    let output = crate::encode_name_text(&crate::decode_name_bytes(&output));
+    raw::raw_write(1, output.as_ptr(), output.len());
+    if failed {
+        write_err("sh: printf: invalid argument\n");
+        return 1;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// local name[=value] ...
+// ---------------------------------------------------------------------------
+
+fn builtin_local(args: &[String], state: &mut ShellState) -> i32 {
+    if state.function_depth == 0 {
+        write_err("sh: local: not in a function\n");
+        return 1;
+    }
+    let mut status = 0;
+    for arg in &args[1..] {
+        let (name, value) = match parse_assignment(arg) {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        let result = if is_valid_name(name) {
+            state.vars.declare_local(name, value, state.function_depth)
+        } else {
+            Err("not a valid identifier")
+        };
+        if let Err(message) = result {
+            write_err("sh: local: ");
+            write_err(name);
+            write_err(": ");
+            write_err(message);
+            write_err("\n");
+            status = 1;
+        }
+    }
+    status
+}
+
+// ---------------------------------------------------------------------------
+// (( expression ))
+// ---------------------------------------------------------------------------
+
+/// Status 0 if the expression is non-zero, 1 if it is zero or invalid.
+fn builtin_arithmetic(args: &[String], state: &mut ShellState) -> i32 {
+    let expression = args.get(1).map(String::as_str).unwrap_or("");
+    match crate::expand::arithmetic_evaluate(expression, state) {
+        Ok(value) => (value == 0) as i32,
+        Err(message) => {
+            write_err("sh: ((: ");
+            write_err(message);
+            write_err("\n");
+            1
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

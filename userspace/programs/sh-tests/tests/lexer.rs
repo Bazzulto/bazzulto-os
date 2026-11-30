@@ -5,13 +5,10 @@
 
 extern crate alloc;
 
-// Shim: lexer.rs calls crate::write_err in read_heredoc_body.
-pub fn write_err(_s: &str) {}
-
-#[path = "../sh/src/lexer.rs"]
+#[path = "../../sh/src/lexer.rs"]
 mod lexer;
 
-use lexer::{tokenize, Token};
+use lexer::{strip_quote_markers, tokenize, Token};
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -24,7 +21,7 @@ fn tok(input: &str) -> Vec<Token> {
 fn words(input: &str) -> Vec<String> {
     tok(input)
         .into_iter()
-        .filter_map(|t| if let Token::Word(w) = t { Some(w) } else { None })
+        .filter_map(|t| if let Token::Word(w) = t { Some(strip_quote_markers(&w)) } else { None })
         .collect()
 }
 
@@ -201,7 +198,8 @@ fn redirect_read_write() {
 fn heredoc_operator() {
     let t = tok("<< EOF");
     assert!(matches!(t[0], Token::HereDoc(None, false)));
-    assert_eq!(t[1], Token::Word("EOF".into()));
+    // Without a following line the body is empty (and expandable).
+    assert_eq!(t[1], Token::Word("\u{2}\u{2}".into()));
 }
 
 #[test]
@@ -253,4 +251,113 @@ fn is_reserved_word_false_for_regular_words() {
     assert!(!is_reserved_word("echo"));
     assert!(!is_reserved_word("foo"));
     assert!(!is_reserved_word(""));
+}
+
+#[test]
+fn unquoted_substitutions_stay_in_one_word() {
+    for input in ["echo $(echo a b)", "echo `echo a b`", "echo $(echo $(echo a) ')')"] {
+        let tokens = tokenize(input).unwrap();
+        assert_eq!(tokens.len(), 2, "{input}");
+        assert_eq!(tokens[1].as_word().unwrap(), &input[5..], "{input}");
+    }
+}
+
+#[test]
+fn quoting_is_kept_as_markers() {
+    assert_eq!(tok("'a b'"), vec![Token::Word("\u{1}a b\u{1}".into())]);
+    assert_eq!(tok("\"a $X\""), vec![Token::Word("\u{2}a $X\u{2}".into())]);
+    assert_eq!(tok("a\\ b"), vec![Token::Word("a\u{3} b".into())]);
+    assert_eq!(tok("\"$(echo \"a b\")\""), vec![Token::Word("\u{2}$(echo \"a b\")\u{2}".into())]);
+}
+
+// ---------------------------------------------------------------------------
+// `((expr))` arithmetic command
+// ---------------------------------------------------------------------------
+
+#[test]
+fn arithmetic_command_is_one_command_with_literal_expression() {
+    let tokens = tokenize("(( i < 10 && (j + 1) > 2 ))").unwrap();
+    assert_eq!(tokens, vec![
+        Token::Word("((".into()),
+        Token::Word("\u{1} i < 10 && (j + 1) > 2 \u{1}".into()),
+    ]);
+}
+
+#[test]
+fn arithmetic_command_after_reserved_word_and_separator() {
+    let tokens = tokenize("while ((i<3)); do ((i++)); done").unwrap();
+    assert_eq!(tokens[1], Token::Word("((".into()));
+    assert_eq!(tokens[2], Token::Word("\u{1}i<3\u{1}".into()));
+    assert_eq!(tokens[5], Token::Word("((".into()));
+    assert_eq!(tokens[6], Token::Word("\u{1}i++\u{1}".into()));
+}
+
+#[test]
+fn nested_subshells_are_not_an_arithmetic_command() {
+    let tokens = tokenize("((echo a); (echo b))").unwrap();
+    assert_eq!(tokens[0], Token::LParen);
+    assert_eq!(tokens[1], Token::LParen);
+}
+
+#[test]
+fn double_paren_in_argument_position_is_not_arithmetic() {
+    let tokens = tokenize("echo ((1))").unwrap();
+    assert_eq!(tokens[1], Token::LParen);
+}
+
+// ---------------------------------------------------------------------------
+// §2.7.4 Here-document bodies
+// ---------------------------------------------------------------------------
+
+#[test]
+fn heredoc_body_is_taken_from_the_following_lines_of_the_input() {
+    let t = tok("cat <<EOF; echo after\nline $x\nsecond\nEOF\necho next");
+    assert_eq!(t[2], Token::Word("\u{2}line $x\nsecond\n\u{2}".into()));
+    assert_eq!(t[3], Token::Semi);
+    assert_eq!(t[6], Token::Newline);
+    assert_eq!(t[7], Token::Word("echo".into()));
+    assert_eq!(t[8], Token::Word("next".into()));
+}
+
+#[test]
+fn heredoc_body_is_read_from_the_line_reader() {
+    let mut lines = vec!["one", "two", "END", "not part of it"].into_iter();
+    let mut next_line = || lines.next().map(String::from);
+    let t = lexer::tokenize_with_reader("cat <<END", &mut next_line).unwrap();
+    assert_eq!(t[2], Token::Word("\u{2}one\ntwo\n\u{2}".into()));
+    assert_eq!(next_line(), Some("not part of it".to_string()));
+}
+
+#[test]
+fn heredoc_with_quoted_delimiter_is_literal() {
+    let t = tok("cat <<'EOF'\n$HOME `x`\nEOF");
+    assert_eq!(t[2], Token::Word("\u{1}$HOME `x`\n\u{1}".into()));
+    let t = tok("cat <<\\EOF\n$HOME\nEOF");
+    assert_eq!(t[2], Token::Word("\u{1}$HOME\n\u{1}".into()));
+}
+
+#[test]
+fn heredoc_unquoted_body_keeps_escapes_and_substitutions() {
+    let t = tok("cat <<EOF\ncost \\$5 \"q\" $(echo \"a b\") a\\\nb\nEOF");
+    assert_eq!(t[2], Token::Word("\u{2}cost \u{3}$5 \"q\" $(echo \"a b\") ab\n\u{2}".into()));
+}
+
+#[test]
+fn heredoc_strip_tabs_removes_leading_tabs_also_before_the_delimiter() {
+    let t = tok("cat <<-EOF\n\t\tindented\n\tEOF");
+    assert_eq!(t[2], Token::Word("\u{2}indented\n\u{2}".into()));
+}
+
+#[test]
+fn two_heredocs_on_one_line_are_read_in_order() {
+    let t = tok("cat <<A <<B\nfirst\nA\nsecond\nB");
+    assert_eq!(t[2], Token::Word("\u{2}first\n\u{2}".into()));
+    assert_eq!(t[4], Token::Word("\u{2}second\n\u{2}".into()));
+}
+
+#[test]
+fn comment_ends_at_the_newline() {
+    let t = tok("echo a # comment\necho b");
+    assert_eq!(t.len(), 5);
+    assert_eq!(t[4], Token::Word("b".into()));
 }
