@@ -8,7 +8,7 @@
  * Sections:
  *   1. Core syscalls (0–114)        — original Bazzulto-numbered syscalls
  *   2. musl bootstrap (115–119)     — set_tid_address, set_robust_list, etc.
- *   3. POSIX *at + new (120–161)    — musl ABI alignment additions
+ *   3. POSIX *at + new (120–171)    — musl ABI alignment additions
  *   4. Redirects for unimplemented  — map Linux-numbered calls that musl may
  *                                     invoke to the nearest working equivalent
  *                                     or to an unused slot (→ ENOSYS/-EINVAL)
@@ -22,7 +22,8 @@
 #define __NR_write              1
 #define __NR_read               2
 #define __NR_sched_yield        3
-#define __NR_open               4
+/* open is not defined: Bazzulto's open takes (name, length, flags, mode),
+ * so musl goes through openat, which has the Linux argument order. */
 #define __NR_close              5
 #define __NR_lseek              6
 /* 7  = spawn   (Bazzulto-specific) */
@@ -71,7 +72,10 @@
 #define __NR_getrusage          46
 #define __NR_prctl              47
 #define __NR_gettimeofday       48
-/* poll: Bazzulto 49, struct layout matches Linux {i32 fd; u16 events; u16 revents} */
+/* poll: Bazzulto 49, struct layout matches Linux {i32 fd; u16 events; u16 revents}.
+   It takes poll()'s millisecond timeout, so musl must use SYS_poll; ppoll()'s
+   timespec pointer is not understood. */
+#define __NR_poll               49
 #define __NR_ppoll              49
 #define __NR_getuid             50
 #define __NR_getgid             51
@@ -211,30 +215,28 @@
 #define __NR_timer_getoverrun   156
 #define __NR_setitimer          160
 #define __NR_getitimer          161
+#define __NR_utimensat          170
+#define __NR_sethostname        171
 
 /* -----------------------------------------------------------------------
  * Section 4 — Redirects for unimplemented Linux-numbered syscalls
  *
  * These map Linux aarch64 syscall numbers to valid Bazzulto entries when
- * the semantics are close enough, or to an unused slot (→ ENOSYS/EINVAL)
- * when there is no reasonable fallback.
+ * the semantics are close enough, or to 447, the last vDSO slot, which the
+ * kernel never assigns and answers with ENOSYS, when there is no reasonable
+ * fallback. A number past the vDSO page would jump to unmapped memory.
  * ----------------------------------------------------------------------- */
 
-/* stat / lstat: no separate path-based stat; use fstatat (AT_FDCWD + path) */
-#define __NR_stat               121
-#define __NR_lstat              121
+/* stat and lstat are not defined: musl would call them as (path, buffer);
+ * without them it uses newfstatat (AT_FDCWD, path, buffer, flags).
+ * This file is also filtered line by line into the SYS_ list, so a comment
+ * must never contain the macro prefix. */
 
-/* symlinkat: Bazzulto has no dirfd form yet; fallback to symlink */
-#define __NR_symlinkat          140
-/* linkat: same situation */
-#define __NR_linkat             141
-
-/* faccessat: AT_FDCWD + path behaves like access */
-#define __NR_faccessat          130
-#define __NR_faccessat2         130
+/* symlinkat, linkat and faccessat have no kernel entry: the overlay's
+ * src/unistd versions call symlink, link and access instead. */
 
 /* mknodat: not implemented */
-#define __NR_mknodat            162
+#define __NR_mknodat            447
 
 /* mkfifoat: no dirfd form; falls back to mkfifo */
 #define __NR_mkfifoat           71
@@ -251,205 +253,201 @@
 #define __NR_pwritev2           150
 
 /* rt_sigtimedwait / rt_sigqueueinfo: no implementation; map to unused slot */
-#define __NR_rt_sigtimedwait    162
-#define __NR_rt_sigqueueinfo    162
-#define __NR_rt_tgsigqueueinfo  162
+#define __NR_rt_sigtimedwait    447
+#define __NR_rt_sigqueueinfo    447
+#define __NR_rt_tgsigqueueinfo  447
 
 /* waitpid: musl uses wait4; map there */
 #define __NR_waitpid            9
 
 /* timerfd: not implemented */
-#define __NR_timerfd_create     162
-#define __NR_timerfd_settime    162
-#define __NR_timerfd_gettime    162
+#define __NR_timerfd_create     447
+#define __NR_timerfd_settime    447
+#define __NR_timerfd_gettime    447
 
 /* signalfd4: not implemented */
-#define __NR_signalfd4          162
+#define __NR_signalfd4          447
 
 /* eventfd2: not implemented */
-#define __NR_eventfd2           162
+#define __NR_eventfd2           447
 
 /* inotify: not implemented */
-#define __NR_inotify_init1      162
-#define __NR_inotify_add_watch  162
-#define __NR_inotify_rm_watch   162
+#define __NR_inotify_init1      447
+#define __NR_inotify_add_watch  447
+#define __NR_inotify_rm_watch   447
 
 /* SysV IPC: not implemented */
-#define __NR_msgget             162
-#define __NR_msgctl             162
-#define __NR_msgsnd             162
-#define __NR_msgrcv             162
-#define __NR_semget             162
-#define __NR_semctl             162
-#define __NR_semop              162
-#define __NR_semtimedop         162
-#define __NR_shmget             162
-#define __NR_shmctl             162
-#define __NR_shmat              162
-#define __NR_shmdt              162
+#define __NR_msgget             447
+#define __NR_msgctl             447
+#define __NR_msgsnd             447
+#define __NR_msgrcv             447
+#define __NR_semget             447
+#define __NR_semctl             447
+#define __NR_semop              447
+#define __NR_semtimedop         447
+#define __NR_shmget             447
+#define __NR_shmctl             447
+#define __NR_shmat              447
+#define __NR_shmdt              447
 
 /* remap_file_pages: not implemented */
-#define __NR_remap_file_pages   162
+#define __NR_remap_file_pages   447
 
 /* splice / tee / sendfile / vmsplice: not implemented */
-#define __NR_splice             162
-#define __NR_tee                162
-#define __NR_vmsplice           162
-#define __NR_sendfile           162
+#define __NR_splice             447
+#define __NR_tee                447
+#define __NR_vmsplice           447
+#define __NR_sendfile           447
 
 /* copy_file_range: not implemented */
-#define __NR_copy_file_range    162
-
-/* utimensat: not implemented */
-#define __NR_utimensat          162
+#define __NR_copy_file_range    447
 
 /* statfs / fstatfs: not implemented */
-#define __NR_statfs             162
-#define __NR_fstatfs            162
+#define __NR_statfs             447
+#define __NR_fstatfs            447
 
 /* fallocate: not implemented */
-#define __NR_fallocate          162
+#define __NR_fallocate          447
 
 /* fadvise64: not implemented */
-#define __NR_fadvise64          162
+#define __NR_fadvise64          447
 
 /* readahead: not implemented */
-#define __NR_readahead          162
+#define __NR_readahead          447
 
 /* mincore, mlock*: not implemented */
-#define __NR_mincore            162
-#define __NR_mlock              162
-#define __NR_munlock            162
-#define __NR_mlockall           162
-#define __NR_munlockall         162
-#define __NR_mlock2             162
+#define __NR_mincore            447
+#define __NR_mlock              447
+#define __NR_munlock            447
+#define __NR_mlockall           447
+#define __NR_munlockall         447
+#define __NR_mlock2             447
 
 /* sched_*: not implemented */
-#define __NR_sched_setscheduler 162
-#define __NR_sched_getscheduler 162
-#define __NR_sched_setparam     162
-#define __NR_sched_getparam     162
-#define __NR_sched_setaffinity  162
-#define __NR_sched_getaffinity  162
-#define __NR_sched_get_priority_max 162
-#define __NR_sched_get_priority_min 162
-#define __NR_sched_rr_get_interval  162
-#define __NR_sched_setattr      162
-#define __NR_sched_getattr      162
+#define __NR_sched_setscheduler 447
+#define __NR_sched_getscheduler 447
+#define __NR_sched_setparam     447
+#define __NR_sched_getparam     447
+#define __NR_sched_setaffinity  447
+#define __NR_sched_getaffinity  447
+#define __NR_sched_get_priority_max 447
+#define __NR_sched_get_priority_min 447
+#define __NR_sched_rr_get_interval  447
+#define __NR_sched_setattr      447
+#define __NR_sched_getattr      447
 
 /* ptrace: not implemented */
-#define __NR_ptrace             162
+#define __NR_ptrace             447
 
 /* xattr: not implemented */
-#define __NR_setxattr           162
-#define __NR_lsetxattr          162
-#define __NR_getxattr           162
-#define __NR_lgetxattr          162
-#define __NR_listxattr          162
-#define __NR_llistxattr         162
-#define __NR_removexattr        162
-#define __NR_lremovexattr       162
-#define __NR_fsetxattr          162
-#define __NR_fgetxattr          162
-#define __NR_flistxattr         162
-#define __NR_fremovexattr       162
-#define __NR_setxattrat         162
-#define __NR_getxattrat         162
-#define __NR_listxattrat        162
-#define __NR_removexattrat      162
+#define __NR_setxattr           447
+#define __NR_lsetxattr          447
+#define __NR_getxattr           447
+#define __NR_lgetxattr          447
+#define __NR_listxattr          447
+#define __NR_llistxattr         447
+#define __NR_removexattr        447
+#define __NR_lremovexattr       447
+#define __NR_fsetxattr          447
+#define __NR_fgetxattr          447
+#define __NR_flistxattr         447
+#define __NR_fremovexattr       447
+#define __NR_setxattrat         447
+#define __NR_getxattrat         447
+#define __NR_listxattrat        447
+#define __NR_removexattrat      447
 
 /* pivot_root, chroot: not implemented */
-#define __NR_pivot_root         162
-#define __NR_chroot             162
+#define __NR_pivot_root         447
+#define __NR_chroot             447
 
 /* vhangup: not implemented */
-#define __NR_vhangup            162
+#define __NR_vhangup            447
 
 /* swap: not applicable */
-#define __NR_swapon             162
-#define __NR_swapoff            162
+#define __NR_swapon             447
+#define __NR_swapoff            447
 
 /* umount2: not implemented */
-#define __NR_umount2            162
+#define __NR_umount2            447
 
 /* settimeofday: not implemented */
-#define __NR_settimeofday       162
+#define __NR_settimeofday       447
 
-/* sethostname / setdomainname: not implemented */
-#define __NR_sethostname        162
-#define __NR_setdomainname      162
+/* setdomainname: not implemented */
+#define __NR_setdomainname      447
 
 /* ioprio: not implemented */
-#define __NR_ioprio_set         162
-#define __NR_ioprio_get         162
+#define __NR_ioprio_set         447
+#define __NR_ioprio_get         447
 
 /* flock: not implemented */
-#define __NR_flock              162
+#define __NR_flock              447
 
 /* capget / capset: not implemented */
-#define __NR_capget             162
-#define __NR_capset             162
+#define __NR_capget             447
+#define __NR_capset             447
 
 /* unshare: not implemented */
-#define __NR_unshare            162
+#define __NR_unshare            447
 
 /* setns: not implemented */
-#define __NR_setns              162
+#define __NR_setns              447
 
 /* keyctl: not implemented */
-#define __NR_add_key            162
-#define __NR_request_key        162
-#define __NR_keyctl             162
+#define __NR_add_key            447
+#define __NR_request_key        447
+#define __NR_keyctl             447
 
 /* perf_event_open: not implemented */
-#define __NR_perf_event_open    162
+#define __NR_perf_event_open    447
 
 /* BPF: not implemented */
-#define __NR_bpf                162
+#define __NR_bpf                447
 
 /* io_uring: not implemented */
-#define __NR_io_uring_setup     162
-#define __NR_io_uring_enter     162
-#define __NR_io_uring_register  162
+#define __NR_io_uring_setup     447
+#define __NR_io_uring_enter     447
+#define __NR_io_uring_register  447
 
 /* rseq: not implemented */
-#define __NR_rseq               162
+#define __NR_rseq               447
 
 /* landlock: not implemented */
-#define __NR_landlock_create_ruleset 162
-#define __NR_landlock_add_rule       162
-#define __NR_landlock_restrict_self  162
+#define __NR_landlock_create_ruleset 447
+#define __NR_landlock_add_rule       447
+#define __NR_landlock_restrict_self  447
 
 /* close_range: not implemented */
-#define __NR_close_range        162
+#define __NR_close_range        447
 
 /* pidfd_*: not implemented */
-#define __NR_pidfd_open         162
-#define __NR_pidfd_send_signal  162
-#define __NR_pidfd_getfd        162
+#define __NR_pidfd_open         447
+#define __NR_pidfd_send_signal  447
+#define __NR_pidfd_getfd        447
 
 /* openat2: not implemented */
-#define __NR_openat2            162
+#define __NR_openat2            447
 
 /* memfd_create: not implemented */
-#define __NR_memfd_create       162
+#define __NR_memfd_create       447
 
 /* memfd_secret: not implemented */
-#define __NR_memfd_secret       162
+#define __NR_memfd_secret       447
 
 /* clone3: not implemented */
-#define __NR_clone3             162
+#define __NR_clone3             447
 
 /* execveat: not implemented */
-#define __NR_execveat           162
+#define __NR_execveat           447
 
 /* fanotify: not implemented */
-#define __NR_fanotify_init      162
-#define __NR_fanotify_mark      162
+#define __NR_fanotify_init      447
+#define __NR_fanotify_mark      447
 
 /* name_to_handle_at / open_by_handle_at: not implemented */
-#define __NR_name_to_handle_at  162
-#define __NR_open_by_handle_at  162
+#define __NR_name_to_handle_at  447
+#define __NR_open_by_handle_at  447
 
 /* futex variants: redirect to core futex (63) */
 #define __NR_futex_waitv        63
@@ -458,66 +456,66 @@
 #define __NR_futex_requeue      63
 
 /* statmount / listmount / listns: not implemented */
-#define __NR_statmount          162
-#define __NR_listmount          162
-#define __NR_listns             162
+#define __NR_statmount          447
+#define __NR_listmount          447
+#define __NR_listns             447
 
 /* lsm_*: not implemented */
-#define __NR_lsm_get_self_attr  162
-#define __NR_lsm_set_self_attr  162
-#define __NR_lsm_list_modules   162
+#define __NR_lsm_get_self_attr  447
+#define __NR_lsm_set_self_attr  447
+#define __NR_lsm_list_modules   447
 
 /* file_getattr / file_setattr / open_tree_attr: not implemented */
-#define __NR_file_getattr       162
-#define __NR_file_setattr       162
-#define __NR_open_tree_attr     162
+#define __NR_file_getattr       447
+#define __NR_file_setattr       447
+#define __NR_open_tree_attr     447
 
 /* open_tree / move_mount / fs*: not implemented */
-#define __NR_open_tree          162
-#define __NR_move_mount         162
-#define __NR_fsopen             162
-#define __NR_fsconfig           162
-#define __NR_fsmount            162
-#define __NR_fspick             162
-#define __NR_mount_setattr      162
+#define __NR_open_tree          447
+#define __NR_move_mount         447
+#define __NR_fsopen             447
+#define __NR_fsconfig           447
+#define __NR_fsmount            447
+#define __NR_fspick             447
+#define __NR_mount_setattr      447
 
 /* mseal / map_shadow_stack: not applicable */
-#define __NR_mseal              162
-#define __NR_map_shadow_stack   162
+#define __NR_mseal              447
+#define __NR_map_shadow_stack   447
 
 /* cachestat: not implemented */
-#define __NR_cachestat          162
+#define __NR_cachestat          447
 
 /* kcmp: not implemented */
-#define __NR_kcmp               162
+#define __NR_kcmp               447
 
 /* finit_module / init_module / delete_module: not implemented */
-#define __NR_init_module        162
-#define __NR_delete_module      162
-#define __NR_finit_module       162
+#define __NR_init_module        447
+#define __NR_delete_module      447
+#define __NR_finit_module       447
 
 /* kexec: not implemented */
-#define __NR_kexec_load         162
-#define __NR_kexec_file_load    162
+#define __NR_kexec_load         447
+#define __NR_kexec_file_load    447
 
 /* nfsservctl: not applicable */
-#define __NR_nfsservctl         162
+#define __NR_nfsservctl         447
 
 /* quotactl: not implemented */
-#define __NR_quotactl           162
-#define __NR_quotactl_fd        162
+#define __NR_quotactl           447
+#define __NR_quotactl_fd        447
 
 /* lookup_dcookie: not applicable */
-#define __NR_lookup_dcookie     162
+#define __NR_lookup_dcookie     447
 
 /* acct: not implemented */
-#define __NR_acct               162
+#define __NR_acct               447
 
 /* syslog: not implemented */
-#define __NR_syslog             162
+#define __NR_syslog             447
 
 /* personality: not implemented */
-#define __NR_personality        162
+#define __NR_personality        447
 
 /* IDs — setres*/
 #define __NR_setresuid          104
@@ -528,56 +526,56 @@
 #define __NR_setfsgid           105
 #define __NR_setreuid           104
 #define __NR_setregid           105
-#define __NR_setgroups          162
+#define __NR_setgroups          447
 
 /* getcpu: not implemented */
-#define __NR_getcpu             162
+#define __NR_getcpu             447
 
 /* clock_adjtime / adjtimex: not implemented */
-#define __NR_clock_adjtime      162
-#define __NR_adjtimex           162
+#define __NR_clock_adjtime      447
+#define __NR_adjtimex           447
 
 /* seccomp: not implemented */
-#define __NR_seccomp            162
+#define __NR_seccomp            447
 
 /* userfaultfd: not implemented */
-#define __NR_userfaultfd        162
+#define __NR_userfaultfd        447
 
 /* membarrier: not implemented */
-#define __NR_membarrier         162
+#define __NR_membarrier         447
 
 /* io_* (aio): not implemented */
-#define __NR_io_setup           162
-#define __NR_io_destroy         162
-#define __NR_io_submit          162
-#define __NR_io_cancel          162
-#define __NR_io_getevents       162
-#define __NR_io_pgetevents      162
+#define __NR_io_setup           447
+#define __NR_io_destroy         447
+#define __NR_io_submit          447
+#define __NR_io_cancel          447
+#define __NR_io_getevents       447
+#define __NR_io_pgetevents      447
 
 /* mbind / get_mempolicy / set_mempolicy / migrate_pages / move_pages */
-#define __NR_mbind              162
-#define __NR_get_mempolicy      162
-#define __NR_set_mempolicy      162
-#define __NR_set_mempolicy_home_node 162
-#define __NR_migrate_pages      162
-#define __NR_move_pages         162
+#define __NR_mbind              447
+#define __NR_get_mempolicy      447
+#define __NR_set_mempolicy      447
+#define __NR_set_mempolicy_home_node 447
+#define __NR_migrate_pages      447
+#define __NR_move_pages         447
 
 /* recvmmsg / sendmmsg: not implemented */
-#define __NR_recvmmsg           162
-#define __NR_sendmmsg           162
+#define __NR_recvmmsg           447
+#define __NR_sendmmsg           447
 
 /* pkey_*: not implemented */
-#define __NR_pkey_mprotect      162
-#define __NR_pkey_alloc         162
-#define __NR_pkey_free          162
+#define __NR_pkey_mprotect      447
+#define __NR_pkey_alloc         447
+#define __NR_pkey_free          447
 
 /* process_madvise / process_mrelease: not implemented */
-#define __NR_process_madvise    162
-#define __NR_process_mrelease   162
+#define __NR_process_madvise    447
+#define __NR_process_mrelease   447
 
 /* process_vm_readv / process_vm_writev: not implemented */
-#define __NR_process_vm_readv   162
-#define __NR_process_vm_writev  162
+#define __NR_process_vm_readv   447
+#define __NR_process_vm_writev  447
 
 /* restart_syscall: kernel internal, should never be called from userspace */
-#define __NR_restart_syscall    162
+#define __NR_restart_syscall    447
