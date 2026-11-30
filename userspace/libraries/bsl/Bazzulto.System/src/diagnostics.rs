@@ -1,116 +1,88 @@
-//! Diagnostics — Stopwatch, Diagnostics facade, DiagProcess.
+//! Diagnostics (the BSL "Bazzulto.Diagnostics" module): timing, checks and
+//! process statistics.
+//!
+//! Thread safety: every item is safe to use from any thread.
 
-use crate::time::{Time, Duration, Instant};
-use alloc::string::String;
-use alloc::vec::Vec;
+use crate::time::{Duration, Instant};
+use crate::{check, raw};
 
-// ---------------------------------------------------------------------------
-// Stopwatch
-// ---------------------------------------------------------------------------
-
-/// A wall-clock stopwatch.
+/// Measures elapsed time on the monotonic clock.
+///
+/// Stability: stable.
+#[derive(Clone, Copy, Debug)]
 pub struct Stopwatch {
     start: Instant,
 }
 
 impl Stopwatch {
+    /// A stopwatch started now. Stability: stable.
     pub fn start() -> Stopwatch {
-        Stopwatch { start: Time::now() }
+        Stopwatch { start: Instant::now() }
     }
 
+    /// Time since the start (or the last [`Stopwatch::reset`]).
+    ///
+    /// Stability: stable.
     pub fn elapsed(&self) -> Duration {
         self.start.elapsed()
     }
 
+    /// [`Stopwatch::elapsed`] in whole milliseconds. Stability: stable.
     pub fn elapsed_ms(&self) -> u64 {
-        self.start.elapsed().as_millis()
+        self.elapsed().as_millis()
     }
 
+    /// Restart from now. Stability: stable.
     pub fn reset(&mut self) {
-        self.start = Time::now();
+        self.start = Instant::now();
     }
 }
 
-// ---------------------------------------------------------------------------
-// Diagnostics
-// ---------------------------------------------------------------------------
+/// CPU time used by a process, from `getrusage`.
+///
+/// Stability: stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CpuTimes {
+    /// Time spent running user code.
+    pub user: Duration,
+    /// Time spent in the kernel (see docs/DEBT.md 1.7 for its accuracy).
+    pub system: Duration,
+}
 
+/// Diagnostic helpers.
+///
+/// Stability: stable.
 pub struct Diagnostics;
 
 impl Diagnostics {
-    /// Deferred — requires debugger detection support (see docs/tech-debt/bzinit-v1.md).
-    pub fn is_debugger_attached() -> bool {
-        false
-    }
-
-    /// No-op — deferred.
-    pub fn break_if_debugging() {}
-
-    /// Panics with `msg` if `condition` is false.
-    pub fn assert(condition: bool, msg: &str) {
+    /// Panic with `message` when `condition` is false. Stability: stable.
+    #[track_caller]
+    pub fn assert(condition: bool, message: &str) {
         if !condition {
-            panic!("{}", msg);
+            panic!("{}", message);
         }
     }
 
-    /// No-op — deferred (see docs/tech-debt/bzinit-v1.md).
-    pub fn print_stack_trace() {}
+    /// CPU time of the calling process.
+    ///
+    /// Errors: kernel errors of `getrusage`. Stability: stable.
+    pub fn process_times() -> Result<CpuTimes, i32> {
+        cpu_times(0)
+    }
+
+    /// CPU time of the caller's children that have been waited for.
+    ///
+    /// Errors: kernel errors of `getrusage`. Stability: stable.
+    pub fn children_times() -> Result<CpuTimes, i32> {
+        cpu_times(-1)
+    }
 }
 
-// ---------------------------------------------------------------------------
-// DiagProcess
-// ---------------------------------------------------------------------------
-
-/// Per-process diagnostic information.
-pub struct DiagProcess {
-    pub pid: i32,
-}
-
-impl DiagProcess {
-    pub fn current() -> DiagProcess {
-        DiagProcess { pid: crate::raw::raw_getpid() as i32 }
-    }
-
-    pub fn find_by_pid(pid: i32) -> Option<DiagProcess> {
-        Some(DiagProcess { pid })
-    }
-
-    /// Deferred — requires kernel process search (see docs/tech-debt/bzinit-v1.md).
-    pub fn find_by_name(_name: &str) -> Option<DiagProcess> {
-        None
-    }
-
-    /// Deferred — requires kernel process list (see docs/tech-debt/bzinit-v1.md).
-    pub fn list() -> Vec<DiagProcess> {
-        Vec::new()
-    }
-
-    pub fn pid(&self) -> i32 {
-        self.pid
-    }
-
-    /// Deferred — requires kernel sysinfo syscall (see docs/tech-debt/bzinit-v1.md).
-    pub fn cpu_usage(&self) -> Option<u32> {
-        None
-    }
-
-    /// Deferred — requires kernel sysinfo syscall (see docs/tech-debt/bzinit-v1.md).
-    pub fn memory_usage(&self) -> Option<u64> {
-        None
-    }
-
-    /// Deferred — requires kernel thread list syscall (see docs/tech-debt/bzinit-v1.md).
-    pub fn threads(&self) -> Vec<i32> {
-        Vec::new()
-    }
-
-    /// Deferred — requires kernel fd list syscall (see docs/tech-debt/bzinit-v1.md).
-    pub fn open_files(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// Deferred — requires kernel sysinfo syscall (see docs/tech-debt/bzinit-v1.md).
-    pub fn start_time(&self) -> Option<crate::time::SystemTime> {
-        None
-    }
+fn cpu_times(who: i32) -> Result<CpuTimes, i32> {
+    let mut usage = [0u64; 4];
+    check(raw::raw_getrusage(who, usage.as_mut_ptr() as *mut u8))?;
+    let duration = |seconds: u64, microseconds: u64| {
+        Duration::from_nanos(seconds.saturating_mul(1_000_000_000).saturating_add(microseconds.saturating_mul(1_000)))
+    };
+    Ok(CpuTimes { user: duration(usage[0], usage[1]), system: duration(usage[2], usage[3]) })
 }

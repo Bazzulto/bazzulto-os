@@ -11,11 +11,13 @@
  * vDSO syscall interface
  *
  * The Bazzulto vDSO page at VA 0x1000 contains one slot per syscall:
- *   slot[N] = svc #N; ret   (8 bytes each)
+ *   slot[N] = svc #N; ret   (8 bytes each, kernel/src/vdso/mod.rs)
  *
  * To invoke syscall N: branch to 0x1000 + N * 8 with args in x0-x5.
  * Return value in x0.
  * --------------------------------------------------------------------------- */
+
+#include <bazzulto/diagnostics.h>
 
 #define VDSO_BASE  0x1000UL
 #define VDSO_SLOT  8UL
@@ -82,10 +84,8 @@ void bzl_print_error(const char *message) {
     vdso_syscall3(SYS_WRITE, 2, (long)"\n", 1);
 }
 
-static const char bsl_version_string[] = "0.6.1";
-
 const char *bzl_version(void) {
-    return bsl_version_string;
+    return BZL_VERSION;
 }
 
 /* ---------------------------------------------------------------------------

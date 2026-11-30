@@ -23,15 +23,11 @@
 //! let dst  = tz.is_dst_at(unix_ts);
 //! ```
 //!
-//! # Caching
-//!
-//! `resolve_timezone()` caches the result day-granularly (the cached value is
-//! refreshed at most once per calendar day).  This is sufficient for all
-//! `date`-command and log-timestamp use cases.
+//! Thread safety: `Timezone` is a plain value; every function is safe to
+//! call from any thread.
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::raw;
 
@@ -43,6 +39,8 @@ use crate::raw;
 ///
 /// This is either a table-driven IANA zone (loaded from a TZif binary) or a
 /// POSIX rule string.  UTC is represented as a fixed-offset zone with offset 0.
+///
+/// Stability: stable.
 #[derive(Clone)]
 pub struct Timezone {
     inner: TimezoneInner,
@@ -83,7 +81,7 @@ struct TtInfo {
 
 /// A POSIX TZ rule string (e.g. `EST5EDT,M3.2.0,M11.1.0`).
 #[derive(Clone)]
-pub struct PosixRule {
+struct PosixRule {
     std_name:   String,
     std_offset: i32,           // seconds east of UTC (note: POSIX sign is inverted; stored corrected)
     dst_name:   String,
@@ -114,7 +112,7 @@ enum TransitionKind {
 // ---------------------------------------------------------------------------
 
 impl Timezone {
-    /// UTC timezone (zero offset, no DST).
+    /// UTC timezone (zero offset, no DST). Stability: stable.
     pub fn utc() -> Timezone {
         Timezone {
             inner: TimezoneInner::Fixed {
@@ -125,6 +123,7 @@ impl Timezone {
     }
 
     /// UTC offset at a given Unix timestamp (seconds east of UTC).
+    /// Stability: stable.
     pub fn utc_offset_at(&self, unix_seconds: i64) -> i32 {
         match &self.inner {
             TimezoneInner::Fixed { offset_seconds, .. } => *offset_seconds,
@@ -133,7 +132,7 @@ impl Timezone {
         }
     }
 
-    /// Whether DST is active at the given Unix timestamp.
+    /// Whether DST is active at the given Unix timestamp. Stability: stable.
     pub fn is_dst_at(&self, unix_seconds: i64) -> bool {
         match &self.inner {
             TimezoneInner::Fixed { .. } => false,
@@ -142,7 +141,8 @@ impl Timezone {
         }
     }
 
-    /// Abbreviated timezone name at the given Unix timestamp (e.g. `"EST"`, `"EDT"`).
+    /// Abbreviated timezone name at the given Unix timestamp (e.g. `"EST"`,
+    /// `"EDT"`). Stability: stable.
     pub fn abbreviation_at(&self, unix_seconds: i64) -> &str {
         match &self.inner {
             TimezoneInner::Fixed { abbreviation, .. } => abbreviation.as_str(),
@@ -152,6 +152,7 @@ impl Timezone {
     }
 
     /// Format the UTC offset as `+HHMM` or `-HHMM` (POSIX `%z`).
+    /// Stability: stable.
     pub fn format_offset(&self, unix_seconds: i64) -> String {
         let off = self.utc_offset_at(unix_seconds);
         let (sign, abs) = if off >= 0 { ('+', off) } else { ('-', -off) };
@@ -163,65 +164,31 @@ impl Timezone {
         push_u8_2(&mut s, mm as u8);
         s
     }
+
+    /// Zone described by a POSIX TZ rule such as `EST5EDT,M3.2.0,M11.1.0`;
+    /// `None` if the string does not parse. Stability: stable.
+    pub fn from_posix_rule(rule: &str) -> Option<Timezone> {
+        parse_posix_tz_str(rule).map(|rule| Timezone { inner: TimezoneInner::Posix(rule) })
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Global cache — refreshed at most once per calendar day
-// ---------------------------------------------------------------------------
-
-/// Cached timezone, stored as a raw pointer to a heap-allocated `Timezone`.
-///
-/// `0` means "not cached yet".  We only set this once (or when the day changes).
-static CACHED_TZ_PTR:  AtomicU64 = AtomicU64::new(0);
-/// Unix timestamp of the start of the cached day (midnight UTC, seconds).
-static CACHED_DAY_UTC: AtomicU64 = AtomicU64::new(0);
-
-/// Resolve the current process timezone from the environment, with caching.
+/// The process timezone.
 ///
 /// Resolution order:
-/// 1. `$TZ` environment variable (IANA name, POSIX rule, or `UTC`).
-/// 2. `/etc/localtime` TZif binary.
-/// 3. UTC fallback.
+/// 1. `$TZ` (IANA name, POSIX rule, `UTC`, or empty for UTC).
+/// 2. `/etc/localtime` as a TZif file.
+/// 3. UTC.
+///
+/// Reads files on every call; keep the result rather than calling it per
+/// timestamp. Stability: stable.
 pub fn resolve_timezone() -> Timezone {
-    let now_secs = {
-        let mut buf = [0u64; 2];
-        raw::raw_clock_gettime(0 /* CLOCK_REALTIME */, buf.as_mut_ptr());
-        buf[0]
-    };
-    let today_start = (now_secs / 86400) * 86400;
-    let cached_day  = CACHED_DAY_UTC.load(Ordering::Relaxed);
-
-    if cached_day == today_start {
-        let ptr = CACHED_TZ_PTR.load(Ordering::Relaxed);
-        if ptr != 0 {
-            // Safety: we wrote a valid `Box<Timezone>` into this pointer and
-            // never free it while the process is alive.
-            let tz_ref: &Timezone = unsafe { &*(ptr as *const Timezone) };
-            return tz_ref.clone();
-        }
-    }
-
-    let tz = resolve_timezone_uncached();
-
-    // Leak a Box<Timezone> so the pointer stays valid.
-    let boxed = alloc::boxed::Box::new(tz.clone());
-    let ptr = alloc::boxed::Box::into_raw(boxed) as u64;
-
-    // Free previous allocation if day rolled over.
-    let old_ptr = CACHED_TZ_PTR.swap(ptr, Ordering::Relaxed);
-    if old_ptr != 0 {
-        // Safety: we allocated this pointer ourselves above.
-        drop(unsafe { alloc::boxed::Box::from_raw(old_ptr as *mut Timezone) });
-    }
-    CACHED_DAY_UTC.store(today_start, Ordering::Relaxed);
-
-    tz
+    resolve_timezone_uncached()
 }
 
 /// Resolve without the cache.
 fn resolve_timezone_uncached() -> Timezone {
     // 1. Try $TZ.
-    if let Some(tz_str) = get_env_tz() {
+    if let Some(tz_str) = crate::environment::Environment::get("TZ") {
         if tz_str.is_empty() || tz_str == "UTC" || tz_str == "UTC0" {
             return Timezone::utc();
         }
@@ -251,36 +218,6 @@ fn resolve_timezone_uncached() -> Timezone {
     Timezone::utc()
 }
 
-/// Read the `$TZ` environment variable using the process envp.
-fn get_env_tz() -> Option<String> {
-    let envp = crate::envp_raw();
-    if envp.is_null() {
-        return None;
-    }
-    let mut index = 0usize;
-    loop {
-        let ptr = unsafe { *envp.add(index) };
-        if ptr.is_null() {
-            break;
-        }
-        // Read NUL-terminated string.
-        let mut len = 0usize;
-        loop {
-            if unsafe { *ptr.add(len) } == 0 { break; }
-            len += 1;
-            if len > 4096 { break; }
-        }
-        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
-        if let Ok(s) = core::str::from_utf8(bytes) {
-            if let Some(val) = s.strip_prefix("TZ=") {
-                return Some(String::from(val));
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
 /// Return true if `s` looks like an IANA timezone name (`Region/City` form
 /// or a single-component name known to be in the zoneinfo database).
 fn is_likely_iana_name(s: &str) -> bool {
@@ -308,12 +245,13 @@ fn load_tzif_by_name(name: &str) -> Option<Timezone> {
 /// Maximum size we are willing to read for a TZif file.
 const MAX_TZIF_SIZE: usize = 128 * 1024;
 
-/// Read a TZif file and parse it into a `Timezone`.
+/// Read the TZif file (RFC 8536, v1 to v3) at `path`.
+///
+/// `None` if it cannot be read or parsed, or is larger than 128 KiB.
+/// Stability: stable.
 pub fn load_tzif_file(path: &str) -> Option<Timezone> {
-    let mut path_buf = [0u8; 512];
-    let path_len = path.len().min(511);
-    path_buf[..path_len].copy_from_slice(&path.as_bytes()[..path_len]);
-    let fd = raw::raw_open(path_buf.as_ptr(), 0 /* O_RDONLY */, 0);
+    let path = crate::c_string(path).ok()?;
+    let fd = raw::raw_open(path.as_ptr(), 0 /* O_RDONLY */, 0);
     if fd < 0 { return None; }
     let fd = fd as i32;
 
@@ -524,7 +462,7 @@ impl TzTable {
 // We store them as seconds EAST internally.
 
 /// Parse a POSIX TZ rule string into a `PosixRule`.
-pub fn parse_posix_tz_str(s: &str) -> Option<PosixRule> {
+fn parse_posix_tz_str(s: &str) -> Option<PosixRule> {
     let bytes = s.as_bytes();
     let mut pos = 0usize;
 

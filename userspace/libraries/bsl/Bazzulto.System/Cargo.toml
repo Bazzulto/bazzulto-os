@@ -1,6 +1,6 @@
 [package]
 name = "bazzulto-system"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 
 # Bazzulto.System — the OS API layer for Bazzulto userspace.
@@ -15,11 +15,3 @@ edition = "2021"
 
 [lib]
 name = "bazzulto_system"
-
-[profile.release]
-panic = "abort"
-opt-level = "s"
-lto = true
-
-[profile.dev]
-panic = "abort"

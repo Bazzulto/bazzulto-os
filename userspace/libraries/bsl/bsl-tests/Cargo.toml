@@ -1,0 +1,11 @@
+[package]
+name    = "bsl-tests"
+version = "1.0.0"
+edition = "2021"
+
+# Host unit tests for the pure parts of the BSL; the modules are included
+# with #[path], so this crate has no dependencies.
+
+[[test]]
+name = "pure"
+path = "tests/pure.rs"

@@ -1,0 +1,12 @@
+[package]
+name = "bazzulto-concurrency"
+version = "1.0.0"
+edition = "2021"
+
+# Bazzulto.Concurrency — Mutex, Condvar and RwLock on futexes.
+
+[lib]
+name = "bazzulto_concurrency"
+
+[dependencies]
+bazzulto-system = { path = "../Bazzulto.System" }

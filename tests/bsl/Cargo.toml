@@ -1,0 +1,39 @@
+[package]
+name      = "bsl-integration-tests"
+version   = "1.0.0"
+edition   = "2021"
+workspace = "../../userspace"
+
+# One program per frozen BSL module. Each exercises the module's main API
+# inside Bazzulto, prints "PASS <name>" and exits 0, or prints what failed
+# and exits 1. Run by `make test` / `make test-bsl` (tests/run_qemu.py).
+
+[lib]
+name = "bsl_test_support"
+path = "src/lib.rs"
+
+[dependencies]
+bazzulto-system      = { path = "../../userspace/libraries/bsl/Bazzulto.System" }
+bazzulto-io          = { path = "../../userspace/libraries/bsl/Bazzulto.IO" }
+bazzulto-display     = { path = "../../userspace/libraries/bsl/Bazzulto.Display" }
+bazzulto-concurrency = { path = "../../userspace/libraries/bsl/Bazzulto.Concurrency" }
+
+[[bin]]
+name = "bsl_system"
+path = "src/bin/bsl_system.rs"
+
+[[bin]]
+name = "bsl_io"
+path = "src/bin/bsl_io.rs"
+
+[[bin]]
+name = "bsl_display"
+path = "src/bin/bsl_display.rs"
+
+[[bin]]
+name = "bsl_concurrency"
+path = "src/bin/bsl_concurrency.rs"
+
+[[bin]]
+name = "bsl_diagnostics"
+path = "src/bin/bsl_diagnostics.rs"

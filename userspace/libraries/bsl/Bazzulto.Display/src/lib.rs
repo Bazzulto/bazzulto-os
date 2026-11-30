@@ -1,22 +1,22 @@
 //! Bazzulto.Display — drawing API for applications.
 //!
-//! This crate is the public drawing interface for Bazzulto apps.
-//! Apps draw into a `Surface` (their private canvas); the display server
-//! composites it onto the physical framebuffer.
+//! Apps draw into a [`surface::Surface`], an RGBA canvas in their own
+//! memory, with [`color::Color`] and the [`geometry`] types;
+//! [`font_manager::FontManager`] loads and rasterizes TrueType fonts.
 //!
-//! # What is NOT here
+//! The framebuffer belongs to `bzdisplayd` (`FramebufferSurface` and
+//! `TextRenderer` live there). There is no protocol yet for an app to hand a
+//! surface to the display server, so `Surface` is provisional.
 //!
-//! `FramebufferSurface` and `TextRenderer` live inside `bzdisplayd` — they
-//! are implementation details of the display server, not part of the app API.
-//! Apps never touch the framebuffer directly.
+//! Every public item is stable unless its documentation says provisional.
+//! Thread safety: all types are plain values.
 
 #![no_std]
+#![warn(missing_docs)]
 
 extern crate alloc;
 
 pub mod color;
-pub mod ffi;
 pub mod font_manager;
 pub mod geometry;
-pub mod screen;
 pub mod surface;

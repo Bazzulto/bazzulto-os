@@ -1,32 +1,35 @@
-//! Process management — spawn, fork, exec, wait, exit, and high-level builders.
+//! Processes: fork, exec, spawn, wait, signals, pipes.
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::raw;
+use crate::{c_string, check, raw};
 
-// ---------------------------------------------------------------------------
-// Pipe
-// ---------------------------------------------------------------------------
-
-/// A pipe — pair of (read_fd, write_fd).
+/// A pipe: `read_fd` receives what is written to `write_fd`.
+///
+/// Dropping a `Pipe` closes both ends; take them with [`Pipe::into_raw`] to
+/// keep them open.
+///
+/// Thread safety: `Send`. Stability: stable.
 pub struct Pipe {
-    pub read_fd:  i32,
+    /// Read end.
+    pub read_fd: i32,
+    /// Write end.
     pub write_fd: i32,
 }
 
 impl Pipe {
-    /// Create a new pipe. Returns `Ok(Pipe)` or `Err(errno)`.
+    /// Create a pipe.
+    ///
+    /// Errors: `-EMFILE`/`-ENOMEM` from the kernel. Stability: stable.
     pub fn new() -> Result<Pipe, i32> {
         let mut fd_pair = [0i32; 2];
-        let result = raw::raw_pipe(fd_pair.as_mut_ptr());
-        if result < 0 {
-            Err(result as i32)
-        } else {
-            Ok(Pipe { read_fd: fd_pair[0], write_fd: fd_pair[1] })
-        }
+        check(raw::raw_pipe(fd_pair.as_mut_ptr()))?;
+        Ok(Pipe { read_fd: fd_pair[0], write_fd: fd_pair[1] })
     }
 
-    /// Consume the pipe without closing the fds.
+    /// Give up ownership of both ends without closing them: `(read, write)`.
+    ///
+    /// Stability: stable.
     pub fn into_raw(self) -> (i32, i32) {
         let pair = (self.read_fd, self.write_fd);
         core::mem::forget(self);
@@ -41,274 +44,273 @@ impl Drop for Pipe {
     }
 }
 
-// ---------------------------------------------------------------------------
-// ProcessBuilder
-// ---------------------------------------------------------------------------
-
-/// Builder for spawning a child process.
+/// Builder for a child process: program, arguments, environment, standard
+/// descriptors. Created by [`Process::spawn`].
+///
+/// The child inherits the current environment (including changes made with
+/// `Environment::set`) plus the variables given to [`ProcessBuilder::env`].
+///
+/// Thread safety: `Send`. Stability: stable.
 pub struct ProcessBuilder {
-    path:     String,
+    path: String,
+    arguments: Vec<String>,
+    environment_overrides: Vec<(String, String)>,
     stdin_fd: Option<i32>,
     stdout_fd: Option<i32>,
     stderr_fd: Option<i32>,
-    envs: Vec<(String, String)>,
 }
 
 impl ProcessBuilder {
-    fn new(path: &str) -> ProcessBuilder {
-        ProcessBuilder {
-            path:      String::from(path),
-            stdin_fd:  None,
-            stdout_fd: None,
-            stderr_fd: None,
-            envs:      Vec::new(),
-        }
+    /// Add an argument after the ones already given. Stability: stable.
+    pub fn arg(mut self, argument: &str) -> Self {
+        self.arguments.push(String::from(argument));
+        self
     }
 
+    /// Set `key=value` in the child's environment. Stability: stable.
     pub fn env(mut self, key: &str, value: &str) -> Self {
-        self.envs.push((String::from(key), String::from(value)));
+        self.environment_overrides.push((String::from(key), String::from(value)));
         self
     }
 
-    /// Use `pipe.read_fd` as the child's stdin.
-    pub fn stdin(mut self, pipe: Pipe) -> Self {
-        let (read_fd, _write_fd) = pipe.into_raw();
-        self.stdin_fd = Some(read_fd);
+    /// Make `fd` the child's standard input. The builder takes ownership:
+    /// `run` closes `fd` in the parent. Stability: stable.
+    pub fn stdin(mut self, fd: i32) -> Self {
+        self.stdin_fd = Some(fd);
         self
     }
 
-    /// Use `pipe.write_fd` as the child's stdout.
-    pub fn stdout(mut self, pipe: Pipe) -> Self {
-        let (_read_fd, write_fd) = pipe.into_raw();
-        self.stdout_fd = Some(write_fd);
+    /// Make `fd` the child's standard output; ownership as for
+    /// [`ProcessBuilder::stdin`]. Stability: stable.
+    pub fn stdout(mut self, fd: i32) -> Self {
+        self.stdout_fd = Some(fd);
         self
     }
 
-    /// Use `pipe.write_fd` as the child's stderr.
-    pub fn stderr(mut self, pipe: Pipe) -> Self {
-        let (_read_fd, write_fd) = pipe.into_raw();
-        self.stderr_fd = Some(write_fd);
+    /// Make `fd` the child's standard error; ownership as for
+    /// [`ProcessBuilder::stdin`]. Stability: stable.
+    pub fn stderr(mut self, fd: i32) -> Self {
+        self.stderr_fd = Some(fd);
         self
     }
 
-    /// Fork + dup2 + exec. Returns `SpawnedProcess` on success.
+    /// Fork, redirect the standard descriptors, and exec the program.
+    ///
+    /// A child that cannot exec exits with status 127.
+    ///
+    /// Errors: `-EINVAL` for a NUL inside the path, an argument or a
+    /// variable; fork errors from the kernel.
+    /// Thread safety: call from a single-threaded process (fork copies only
+    /// the calling thread). Stability: stable.
     pub fn run(self) -> Result<SpawnedProcess, i32> {
-        let pid = match fork() {
-            Ok(p) => p,
-            Err(e) => return Err(e),
-        };
+        let mut environment = crate::environment::Environment::all();
+        for (key, value) in &self.environment_overrides {
+            environment.insert(key.clone(), value.clone());
+        }
+        let image = ExecImage::new(&self.path, &self.arguments, environment.iter())?;
 
+        let pid = fork()?;
         if pid == 0 {
-            // Child: set up fds, then exec.
-            if let Some(fd) = self.stdin_fd {
-                raw::raw_dup2(fd, 0);
-                raw::raw_close(fd);
+            for (fd, target) in [(self.stdin_fd, 0), (self.stdout_fd, 1), (self.stderr_fd, 2)] {
+                if let Some(fd) = fd {
+                    if fd != target {
+                        raw::raw_dup2(fd, target);
+                        raw::raw_close(fd);
+                    }
+                }
             }
-            if let Some(fd) = self.stdout_fd {
-                raw::raw_dup2(fd, 1);
-                raw::raw_close(fd);
-            }
-            if let Some(fd) = self.stderr_fd {
-                raw::raw_dup2(fd, 2);
-                raw::raw_close(fd);
-            }
-            let _ = exec(&self.path);
-            // exec failed — exit child.
-            raw::raw_exit(1);
+            image.exec();
+            raw::raw_exit(127);
         }
-
-        // Parent: close child-end fds.
-        if let Some(fd) = self.stdin_fd {
+        for fd in [self.stdin_fd, self.stdout_fd, self.stderr_fd].into_iter().flatten() {
             raw::raw_close(fd);
         }
-        if let Some(fd) = self.stdout_fd {
-            raw::raw_close(fd);
-        }
-        if let Some(fd) = self.stderr_fd {
-            raw::raw_close(fd);
-        }
-
         Ok(SpawnedProcess { pid })
     }
 }
 
-// ---------------------------------------------------------------------------
-// SpawnedProcess
-// ---------------------------------------------------------------------------
+/// NUL-terminated program path, argv and envp, ready for `execve`.
+struct ExecImage {
+    path: Vec<u8>,
+    strings: Vec<Vec<u8>>,
+    argument_count: usize,
+}
 
-/// A spawned child process.
+impl ExecImage {
+    fn new<'a>(
+        path: &str,
+        arguments: &[String],
+        environment: impl Iterator<Item = (&'a String, &'a String)>,
+    ) -> Result<ExecImage, i32> {
+        let mut strings = Vec::new();
+        strings.push(c_string(path)?);
+        for argument in arguments {
+            strings.push(c_string(argument)?);
+        }
+        let argument_count = strings.len();
+        for (key, value) in environment {
+            let mut entry = String::from(key.as_str());
+            entry.push('=');
+            entry.push_str(value);
+            strings.push(c_string(&entry)?);
+        }
+        Ok(ExecImage { path: c_string(path)?, strings, argument_count })
+    }
+
+    /// Returns the kernel error; on success it does not return.
+    fn exec(&self) -> i32 {
+        let mut argv: Vec<*const u8> = self.strings[..self.argument_count].iter().map(|s| s.as_ptr()).collect();
+        argv.push(core::ptr::null());
+        let mut envp: Vec<*const u8> = self.strings[self.argument_count..].iter().map(|s| s.as_ptr()).collect();
+        envp.push(core::ptr::null());
+        raw::raw_exec(self.path.as_ptr(), argv.as_ptr(), envp.as_ptr()) as i32
+    }
+}
+
+/// A child process started by [`ProcessBuilder::run`].
+///
+/// Thread safety: `Send`. Stability: stable.
 pub struct SpawnedProcess {
+    /// Process ID of the child.
     pub pid: i32,
 }
 
 impl SpawnedProcess {
+    /// Process ID of the child. Stability: stable.
     pub fn pid(&self) -> i32 {
         self.pid
     }
 
-    /// Wait for this process to exit. Returns the exit status.
+    /// Wait for the child to exit and return its POSIX-encoded wait status
+    /// (decode with [`exit_code`] and [`termination_signal`]).
+    ///
+    /// Errors: `-ECHILD` if it was already waited for, `-EINTR`.
+    /// Stability: stable.
     pub fn wait(&self) -> Result<i32, i32> {
-        let mut status: i32 = 0;
-        let result = raw::raw_wait(self.pid, &mut status as *mut i32, 0);
-        if result < 0 {
-            Err(result as i32)
-        } else {
-            Ok(status)
-        }
+        wait(self.pid).map(|(_, status)| status)
     }
 
-    /// Send a signal to this process.
-    pub fn kill(&self, sig: i32) -> Result<(), i32> {
-        let result = raw::raw_kill(self.pid, sig);
-        if result < 0 {
-            Err(result as i32)
-        } else {
-            Ok(())
-        }
+    /// Send signal `signal_number` to the child. Stability: stable.
+    pub fn kill(&self, signal_number: i32) -> Result<(), i32> {
+        kill(self.pid, signal_number)
     }
 }
 
-// ---------------------------------------------------------------------------
-// CurrentProcess
-// ---------------------------------------------------------------------------
-
-/// Handle to the current process.
-pub struct CurrentProcess;
-
-impl CurrentProcess {
-    pub fn pid(&self) -> i32 {
-        raw::raw_getpid() as i32
-    }
-
-    pub fn ppid(&self) -> i32 {
-        raw::raw_getppid() as i32
-    }
-
-    /// Deferred — requires kernel sysinfo syscall (see docs/tech-debt/bzinit-v1.md).
-    pub fn name(&self) -> Option<&'static str> {
-        None
-    }
-
-    /// Deferred — requires kernel sysinfo syscall (see docs/tech-debt/bzinit-v1.md).
-    pub fn memory_usage(&self) -> Option<u64> {
-        None
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Process
-// ---------------------------------------------------------------------------
-
-/// Process management facade.
+/// Process operations.
+///
+/// Stability: stable.
 pub struct Process;
 
 impl Process {
-    /// Create a `ProcessBuilder` for the given binary path.
-    pub fn spawn(path: &str, _args: &[&str]) -> ProcessBuilder {
-        ProcessBuilder::new(path)
+    /// Start building a child that runs the program at `path` with
+    /// `arguments` (not including `argv[0]`, which is `path`).
+    ///
+    /// Stability: stable.
+    pub fn spawn(path: &str, arguments: &[&str]) -> ProcessBuilder {
+        ProcessBuilder {
+            path: String::from(path),
+            arguments: arguments.iter().map(|argument| String::from(*argument)).collect(),
+            environment_overrides: Vec::new(),
+            stdin_fd: None,
+            stdout_fd: None,
+            stderr_fd: None,
+        }
     }
 
-    /// Handle to the current process.
-    pub fn current() -> CurrentProcess {
-        CurrentProcess
+    /// Process ID of the caller. Stability: stable.
+    pub fn id() -> i32 {
+        getpid()
     }
 
-    /// Terminate the current process. Never returns.
+    /// Process ID of the caller's parent. Stability: stable.
+    pub fn parent_id() -> i32 {
+        getppid()
+    }
+
+    /// End the process with `code` (low 8 bits reach the parent). Never
+    /// returns. Stability: stable.
     pub fn exit(code: i32) -> ! {
-        raw::raw_exit(code)
-    }
-
-    /// Deferred — requires kernel process lookup syscall (ENOSYS).
-    pub fn find(_pid: i32) -> Result<SpawnedProcess, i32> {
-        Err(-38) // ENOSYS
-    }
-
-    /// Deferred — requires kernel process list syscall (ENOSYS).
-    pub fn list() -> Result<Vec<i32>, i32> {
-        Err(-38) // ENOSYS
+        exit(code)
     }
 }
 
-// ---------------------------------------------------------------------------
-// Low-level helpers (kept for internal use and legacy callers)
-// ---------------------------------------------------------------------------
-
-/// Terminate the current process with the given exit code. Never returns.
+/// End the calling thread with `code`; from the main thread, the process.
+///
+/// Stability: stable.
 #[inline]
 pub fn exit(code: i32) -> ! {
     raw::raw_exit(code)
 }
 
-/// Return the current process ID.
+/// Process ID of the caller. Stability: stable.
 #[inline]
 pub fn getpid() -> i32 {
     raw::raw_getpid() as i32
 }
 
-/// Return the parent process ID.
+/// Process ID of the caller's parent. Stability: stable.
 #[inline]
 pub fn getppid() -> i32 {
     raw::raw_getppid() as i32
 }
 
-/// Fork the current process. Returns `Ok(0)` in child, `Ok(child_pid)` in parent.
+/// Fork the process: `Ok(0)` in the child, `Ok(child_pid)` in the parent.
+///
+/// Errors: `-ENOMEM`. Thread safety: only the calling thread is copied.
+/// Stability: stable.
 #[inline]
 pub fn fork() -> Result<i32, i32> {
-    let result = raw::raw_fork();
-    if result < 0 {
-        Err(result as i32)
-    } else {
-        Ok(result as i32)
-    }
+    check(raw::raw_fork()).map(|pid| pid as i32)
 }
 
-/// Replace the current process image with a ramfs binary.
-/// Passes no arguments and no environment.
-#[inline]
-pub fn exec(path: &str) -> Result<!, i32> {
-    let mut buf = [0u8; 512];
-    let len = path.len().min(511);
-    buf[..len].copy_from_slice(&path.as_bytes()[..len]);
-    // argv: [path_ptr, null]  envp: [null]
-    let argv: [*const u8; 2] = [buf.as_ptr(), core::ptr::null()];
-    let envp: [*const u8; 1] = [core::ptr::null()];
-    let result = raw::raw_exec(buf.as_ptr(), argv.as_ptr(), envp.as_ptr());
-    Err(result as i32)
+/// Replace the process image with the program at `path`, passing `path` and
+/// `arguments` as argv and the current environment.
+///
+/// Errors (it returns only on failure): `-ENOENT`, `-EACCES`, `-EINVAL` for
+/// a NUL inside a string. Stability: stable.
+pub fn exec(path: &str, arguments: &[&str]) -> Result<!, i32> {
+    let arguments: Vec<String> = arguments.iter().map(|argument| String::from(*argument)).collect();
+    let environment = crate::environment::Environment::all();
+    let image = ExecImage::new(path, &arguments, environment.iter())?;
+    Err(image.exec())
 }
 
-/// Spawn a child process from a ramfs path. Returns child PID on success.
-#[inline]
+/// Start the program at `path` as a child with no arguments, through the
+/// kernel's `spawn` call (no fork). Returns the child PID.
+///
+/// Errors: `-ENOENT`, `-EACCES`, `-EINVAL`. Stability: stable.
 pub fn spawn(path: &str) -> Result<i32, i32> {
-    let mut buf = [0u8; 512];
-    let len = path.len().min(511);
-    buf[..len].copy_from_slice(&path.as_bytes()[..len]);
-    let result = raw::raw_spawn(buf.as_ptr());
-    if result < 0 {
-        Err(result as i32)
-    } else {
-        Ok(result as i32)
-    }
+    let path = c_string(path)?;
+    check(raw::raw_spawn(path.as_ptr())).map(|pid| pid as i32)
 }
 
-/// Wait for a child process (blocking).
-#[inline]
+/// Wait for child `pid` (-1: any child) to exit: `(pid, wait_status)`.
+///
+/// Errors: `-ECHILD`, `-EINTR`. Stability: stable.
 pub fn wait(pid: i32) -> Result<(i32, i32), i32> {
     let mut status: i32 = 0;
-    let result = raw::raw_wait(pid, &mut status as *mut i32, 0);
-    if result < 0 {
-        Err(result as i32)
-    } else {
-        Ok((result as i32, status))
-    }
+    let result = check(raw::raw_wait(pid, &mut status, 0))?;
+    Ok((result as i32, status))
 }
 
-/// Send a signal to a process.
-#[inline]
+/// Send signal `signal_number` to process `pid`.
+///
+/// Errors: `-ESRCH`, `-EPERM`, `-EINVAL`. Stability: stable.
 pub fn kill(pid: i32, signal_number: i32) -> Result<(), i32> {
-    let result = raw::raw_kill(pid, signal_number);
-    if result < 0 {
-        Err(result as i32)
-    } else {
-        Ok(())
-    }
+    check(raw::raw_kill(pid, signal_number)).map(|_| ())
+}
+
+/// Exit code of a wait status, or `None` if the process died by a signal.
+///
+/// Stability: stable.
+pub fn exit_code(status: i32) -> Option<i32> {
+    if status & 0x7f == 0 { Some((status >> 8) & 0xff) } else { None }
+}
+
+/// Signal that ended the process, or `None` if it exited normally.
+///
+/// Stability: stable.
+pub fn termination_signal(status: i32) -> Option<i32> {
+    let signal = status & 0x7f;
+    if signal != 0 && signal != 0x7f { Some(signal) } else { None }
 }

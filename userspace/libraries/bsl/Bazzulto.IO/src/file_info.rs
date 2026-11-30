@@ -1,194 +1,112 @@
-//! File metadata and convenience read/write operations by path.
-//!
-//! Corresponds to `System.IO.FileInfo` in the .NET BCL.
-//! Because the Bazzulto kernel does not yet expose `fstat`, metadata fields
-//! such as file size, creation time, and permissions cannot be queried.
-//! Those are documented as `TODO(fstat)` below.
-
-extern crate alloc;
+//! Path-based file operations (`System.IO.FileInfo` in .NET terms).
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use bazzulto_system::raw;
-use crate::file::File;
+use crate::file::{self, File, Metadata, O_APPEND, O_CREAT, O_WRONLY};
+use crate::path::Path;
 
-// ---------------------------------------------------------------------------
-// FileInfo
-// ---------------------------------------------------------------------------
-
-/// Encapsulates path-based operations on a single file.
+/// A file named by its path. Holds no descriptor: each method opens and
+/// closes what it needs.
 ///
-/// A `FileInfo` instance does not hold an open file descriptor; it stores only
-/// the path string.  Methods that perform I/O open, operate, and close in a
-/// single call.
+/// Thread safety: plain value. Stability: stable.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileInfo {
     path: String,
 }
 
 impl FileInfo {
-    /// Create a `FileInfo` referring to the file at `path`.
-    ///
-    /// No I/O is performed at construction time.
+    /// Refer to the file at `path` (no I/O). Stability: stable.
     pub fn new(path: &str) -> Self {
         FileInfo { path: String::from(path) }
     }
 
-    /// Return the full path stored in this `FileInfo`.
+    /// The path. Stability: stable.
     pub fn path(&self) -> &str {
         &self.path
     }
 
-    /// Test whether the file exists by attempting to open and immediately close it.
-    ///
-    /// Returns `true` if the kernel returns a valid file descriptor.
+    /// Whether something exists at the path. Stability: stable.
     pub fn exists(&self) -> bool {
-        let mut buf = [0u8; 512];
-        let len = self.path.len().min(511);
-        buf[..len].copy_from_slice(&self.path.as_bytes()[..len]);
-        let result = raw::raw_open(buf.as_ptr(), 0 /* O_RDONLY */, 0);
-        if result >= 0 {
-            raw::raw_close(result as i32);
-            true
-        } else {
-            false
-        }
+        file::metadata(&self.path).is_ok()
     }
 
-    /// Return the file name component: the substring after the last `/`.
-    ///
-    /// If there is no `/`, the whole path is returned.
+    /// Last path component. Stability: stable.
     pub fn name(&self) -> &str {
-        match self.path.rfind('/') {
-            Some(position) => &self.path[position + 1..],
-            None           => &self.path,
-        }
+        Path::file_name_of(&self.path)
     }
 
-    /// Return the extension: the substring after the last `.` in the file name.
-    ///
-    /// Returns `None` for dotfiles (`.config`) and names without a dot.
+    /// Text after the last `.` of the name; `None` for dotfiles and names
+    /// without a dot. Stability: stable.
     pub fn extension(&self) -> Option<&str> {
-        let name = self.name();
-        let dot_position = name.rfind('.')?;
-        if dot_position == 0 {
-            None // dotfile — no extension
-        } else {
-            Some(&name[dot_position + 1..])
-        }
+        Path::extension_of(self.name())
     }
 
-    /// Return the parent directory path, or `None` if the path has no `/`.
+    /// Parent directory path, or `None` without a `/`. Stability: stable.
     pub fn parent_directory(&self) -> Option<String> {
-        let trimmed = self.path.trim_end_matches('/');
-        let last_slash = trimmed.rfind('/')?;
-        if last_slash == 0 {
-            Some(String::from("/"))
-        } else {
-            Some(String::from(&trimmed[..last_slash]))
-        }
+        Path::new(&self.path).parent().map(|parent| String::from(parent.as_str()))
     }
 
-    // -----------------------------------------------------------------------
-    // File handle constructors
-    // -----------------------------------------------------------------------
-
-    /// Open the file for reading. Returns `Err(errno)` on failure.
+    /// Open for reading. Errors: as for `File::open`. Stability: stable.
     pub fn open_read(&self) -> Result<File, i32> {
         File::open(&self.path)
     }
 
-    /// Create or truncate the file and open it for writing.
+    /// Create or truncate, open for writing. Errors: as for `File::create`.
     ///
-    /// Equivalent to `File::create`.
+    /// Stability: stable.
     pub fn open_write(&self) -> Result<File, i32> {
         File::create(&self.path)
     }
 
-    /// Open the file for appending (create if it does not exist, no truncation).
+    /// Open for appending, creating the file (mode 0666 minus the umask) if
+    /// needed. Errors: as for `File::open_with`. Stability: stable.
     pub fn open_append(&self) -> Result<File, i32> {
-        // O_WRONLY=1 | O_CREAT=0x40 | O_APPEND=0x400
-        let flags: i32 = 1 | 0x40 | 0x400;
-        let mut buf = [0u8; 512];
-        let len = self.path.len().min(511);
-        buf[..len].copy_from_slice(&self.path.as_bytes()[..len]);
-        let result = raw::raw_open(buf.as_ptr(), flags, 0o666);
-        if result < 0 {
-            Err(result as i32)
-        } else {
-            // SAFETY: result is a valid fd returned by the kernel.
-            Ok(unsafe { File::from_raw_fd(result as i32) })
-        }
+        File::open_with(&self.path, O_WRONLY | O_CREAT | O_APPEND, 0o666)
     }
 
-    // -----------------------------------------------------------------------
-    // Delete
-    // -----------------------------------------------------------------------
-
-    /// Delete the file. Returns `Err(errno)` on failure.
+    /// Delete the file. Errors: as for `file::unlink`. Stability: stable.
     pub fn delete(&self) -> Result<(), i32> {
-        let mut buf = [0u8; 512];
-        let len = self.path.len().min(511);
-        buf[..len].copy_from_slice(&self.path.as_bytes()[..len]);
-        let result = raw::raw_unlink(buf.as_ptr());
-        if result < 0 { Err(result as i32) } else { Ok(()) }
+        file::unlink(&self.path)
     }
 
-    // -----------------------------------------------------------------------
-    // Bulk read / write helpers
-    // -----------------------------------------------------------------------
-
-    /// Read the entire file contents into a `Vec<u8>`.
-    pub fn read_all_bytes(&self) -> Result<Vec<u8>, i32> {
-        let file = self.open_read()?;
-        file.read_to_end()
-    }
-
-    /// Read the entire file as a UTF-8 string.
+    /// The whole content. Errors: as for `File::read_to_end`.
     ///
-    /// Returns `Err(-1)` if the file contents are not valid UTF-8.
+    /// Stability: stable.
+    pub fn read_all_bytes(&self) -> Result<Vec<u8>, i32> {
+        self.open_read()?.read_to_end()
+    }
+
+    /// The whole content as UTF-8. Errors: `-EILSEQ` if it is not UTF-8.
+    ///
+    /// Stability: stable.
     pub fn read_all_text(&self) -> Result<String, i32> {
-        let file = self.open_read()?;
-        file.read_to_string()
+        self.open_read()?.read_to_string()
     }
 
-    /// Create or truncate the file and write `data` to it.
+    /// Replace the content with `data`. Stability: stable.
     pub fn write_all_bytes(&self, data: &[u8]) -> Result<(), i32> {
-        let file = self.open_write()?;
-        file.write_all(data)
+        self.open_write()?.write_all(data)
     }
 
-    /// Create or truncate the file and write the UTF-8 bytes of `text` to it.
+    /// Replace the content with `text`. Stability: stable.
     pub fn write_all_text(&self, text: &str) -> Result<(), i32> {
         self.write_all_bytes(text.as_bytes())
     }
 
-    // -----------------------------------------------------------------------
-    // Metadata via fstat (fd-based)
-    // -----------------------------------------------------------------------
-
-    /// Return the file size in bytes, or `Err(errno)` on failure.
-    pub fn length_in_bytes(&self) -> Result<u64, i32> {
-        let file = self.open_read()?;
-        let mut stat_buf = [0u8; 128];
-        let result = raw::raw_fstat(file.as_raw_fd(), stat_buf.as_mut_ptr());
-        if result < 0 {
-            return Err(result as i32);
-        }
-        // st_size is at offset 40 in the Linux stat64 struct (AArch64).
-        let size = u64::from_le_bytes(stat_buf[40..48].try_into().unwrap_or([0u8; 8]));
-        Ok(size)
+    /// Metadata, following a final symbolic link.
+    ///
+    /// Errors: as for `file::metadata`. Stability: stable.
+    pub fn metadata(&self) -> Result<Metadata, i32> {
+        file::metadata(&self.path)
     }
 
-    /// Return the Unix mode bits (file type + permissions), or `Err(errno)`.
+    /// Size in bytes. Stability: stable.
+    pub fn length_in_bytes(&self) -> Result<u64, i32> {
+        Ok(self.metadata()?.size)
+    }
+
+    /// Mode bits (file type and permissions, `st_mode`). Stability: stable.
     pub fn permissions(&self) -> Result<u32, i32> {
-        let file = self.open_read()?;
-        let mut stat_buf = [0u8; 128];
-        let result = raw::raw_fstat(file.as_raw_fd(), stat_buf.as_mut_ptr());
-        if result < 0 {
-            return Err(result as i32);
-        }
-        // st_mode is at offset 16 (u32).
-        let mode = u32::from_le_bytes(stat_buf[16..20].try_into().unwrap_or([0u8; 4]));
-        Ok(mode)
+        Ok(self.metadata()?.mode)
     }
 }

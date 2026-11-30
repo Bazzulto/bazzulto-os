@@ -1,17 +1,16 @@
-//! Process environment — access and mutation of `KEY=VALUE` variables.
+//! Process environment: `KEY=VALUE` variables, arguments, well-known paths.
 //!
 //! The kernel writes the environment onto the initial stack page as a
 //! NULL-terminated array of pointers (envp[], x2 on AArch64 SysV ABI entry).
 //! `_start` stores that pointer via `init_with_args_envp()`.
 //!
 //! Design:
-//!   - `get` / `contains_key` read directly from the kernel-supplied envp[]
-//!     array (zero allocation, zero copy).
+//!   - `get` / `contains_key` read the kernel-supplied envp[] array.
 //!   - `set` / `delete` maintain a per-process overlay stored in a heap-
 //!     allocated `BTreeMap`.  Reads check the overlay first, then fall back to
 //!     the kernel array.  This matches the POSIX `setenv(3)` / `getenv(3)` model
-//!     where modifications are visible to the current process but not inherited
-//!     by children unless passed explicitly in `execve`.
+//!     where modifications are visible to the current process; children see
+//!     them only through an environment built from `all()`.
 //!   - `all()` merges the overlay with the kernel array and returns a snapshot.
 //!
 //! Reference: POSIX.1-2017 §8.1 (Environment Variables), getenv(3), setenv(3).
@@ -22,6 +21,8 @@ use alloc::string::String;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+use crate::futex::RawLock;
+use crate::name_bytes::{decode_name_bytes, encode_name_text};
 
 // ---------------------------------------------------------------------------
 // Well-known system directories (Bazzulto Path Model)
@@ -35,6 +36,8 @@ use core::cell::UnsafeCell;
 /// Well-known system directories.
 ///
 /// Use `Environment::get_special_folder()` to resolve to a path string.
+///
+/// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecialFolder {
     /// `/system` — system root (binaries, libraries, config, fonts).
@@ -67,7 +70,7 @@ pub enum SpecialFolder {
 }
 
 impl SpecialFolder {
-    /// Return the absolute path for this folder.
+    /// Return the absolute path for this folder. Stability: stable.
     pub const fn path(self) -> &'static str {
         match self {
             SpecialFolder::SystemRoot     => "/system",
@@ -90,6 +93,8 @@ impl SpecialFolder {
 /// Well-known system files.
 ///
 /// Use `Environment::get_special_file()` to resolve to a path string.
+///
+/// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpecialFile {
     /// `/system/config/passwd` — user database (name, uid, gid, shell).
@@ -105,7 +110,7 @@ pub enum SpecialFile {
 }
 
 impl SpecialFile {
-    /// Return the absolute path for this file.
+    /// Return the absolute path for this file. Stability: stable.
     pub const fn path(self) -> &'static str {
         match self {
             SpecialFile::Passwd     => "/system/config/passwd",
@@ -118,108 +123,48 @@ impl SpecialFile {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal SpinLock for single-threaded userspace use
+// Overlay: changes made by this process (set / delete)
 // ---------------------------------------------------------------------------
 //
-// Bazzulto userspace processes are currently single-threaded.  This lock
-// provides the correct API without spinning — it is purely a safe-access
-// wrapper around UnsafeCell.
+// `Some(value)` overrides the kernel array, `None` hides the variable.
 
-struct SpinLock<T>(UnsafeCell<T>);
-
-// SAFETY: single-threaded userspace process; no concurrent access possible.
-unsafe impl<T: Send> Send for SpinLock<T> {}
-unsafe impl<T: Send> Sync for SpinLock<T> {}
-
-struct SpinLockGuard<'a, T>(&'a UnsafeCell<T>);
-
-impl<T> SpinLock<T> {
-    const fn new(value: T) -> Self { Self(UnsafeCell::new(value)) }
-    fn lock(&self) -> SpinLockGuard<'_, T> { SpinLockGuard(&self.0) }
+struct Overlay {
+    lock: RawLock,
+    map: UnsafeCell<Option<BTreeMap<String, Option<String>>>>,
 }
 
-impl<T> core::ops::Deref for SpinLockGuard<'_, T> {
-    type Target = T;
-    fn deref(&self) -> &T { unsafe { &*self.0.get() } }
-}
+// Safety: `map` is only touched with `lock` held.
+unsafe impl Sync for Overlay {}
 
-impl<T> core::ops::DerefMut for SpinLockGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.0.get() } }
-}
-
-// ---------------------------------------------------------------------------
-// Overlay — heap-resident mutations (set / delete)
-// ---------------------------------------------------------------------------
-//
-// `Option<String>` values:
-//   Some(value) — variable is set to `value` (overrides the kernel array)
-//   None        — variable has been explicitly deleted (shadows kernel array)
-
-static ENV_OVERLAY: SpinLock<Option<BTreeMap<String, Option<String>>>> =
-    SpinLock::new(None);
+static OVERLAY: Overlay = Overlay { lock: RawLock::new(), map: UnsafeCell::new(None) };
 
 fn with_overlay<R>(f: impl FnOnce(&mut BTreeMap<String, Option<String>>) -> R) -> R {
-    let mut guard = ENV_OVERLAY.lock();
-    if guard.is_none() {
-        *guard = Some(BTreeMap::new());
-    }
-    f(guard.as_mut().unwrap())
+    OVERLAY.lock.lock();
+    // Safety: the lock is held.
+    let result = f(unsafe { (*OVERLAY.map.get()).get_or_insert_with(BTreeMap::new) });
+    unsafe { OVERLAY.lock.unlock() };
+    result
 }
 
-// ---------------------------------------------------------------------------
-// Helper: iterate the kernel envp[] array
-// ---------------------------------------------------------------------------
-
-/// Call `f(key, value)` for each `KEY=VALUE` entry in the kernel-supplied
-/// NULL-terminated envp[] array.  Entries not in UTF-8 or without `=` are
-/// silently skipped.
-///
-/// # Safety
-/// Requires that `PROCESS_ENVP` was stored from a valid kernel envp[].
-fn for_each_kernel_env(mut f: impl FnMut(&str, &str)) {
+/// Call `f(key, value)` for each `KEY=VALUE` entry of the kernel envp array.
+/// Entries without `=` are skipped; bytes that are not UTF-8 are decoded with
+/// `name_bytes`, so nothing is lost.
+fn for_each_kernel_env(mut f: impl FnMut(String, String)) {
     let envp = crate::envp_raw();
     if envp.is_null() {
         return;
     }
     let mut index = 0usize;
     loop {
-        // Safety: envp[] is NULL-terminated; the kernel guarantees each
-        // pointer is valid until the process exits.
-        let entry_ptr = unsafe { *envp.add(index) };
-        if entry_ptr.is_null() {
+        // Safety: envp[] is NULL-terminated and lives as long as the process.
+        let entry = unsafe { *envp.add(index) };
+        if entry.is_null() {
             break;
         }
         index += 1;
-        if index > 4096 {
-            break; // safety cap: no sane process has more than 4096 env vars
-        }
-
-        // Measure the NUL-terminated string length.
-        let mut len = 0usize;
-        loop {
-            if unsafe { *entry_ptr.add(len) } == 0 { break; }
-            len += 1;
-            if len > 65536 { break; } // safety cap: no env entry this long
-        }
-
-        let bytes = unsafe { core::slice::from_raw_parts(entry_ptr, len) };
-
-        // Find the first `=` byte; entries without one are ignored.
-        // We scan raw bytes rather than parsing as UTF-8 first, because POSIX
-        // §8.1 allows arbitrary non-NUL bytes in values.  Only the key must
-        // be valid ASCII (§8.1: names consist of [A-Za-z0-9_]).
-        let Some(eq_pos) = bytes.iter().position(|&b| b == b'=') else { continue };
-        let key_bytes   = &bytes[..eq_pos];
-        let value_bytes = &bytes[eq_pos + 1..];
-
-        // Keys must be valid UTF-8 names; skip entries with non-UTF-8 keys.
-        let Ok(key) = core::str::from_utf8(key_bytes) else { continue };
-
-        // Values: convert to UTF-8 lossily so non-UTF-8 bytes are preserved
-        // as U+FFFD replacement characters rather than silently dropped.
-        // Most values in practice are ASCII; this only fires on unusual envs.
-        let value_owned = alloc::string::String::from_utf8_lossy(value_bytes);
-        f(key, &value_owned);
+        let bytes = unsafe { core::slice::from_raw_parts(entry, crate::c_string_length(entry)) };
+        let Some(equals) = bytes.iter().position(|&byte| byte == b'=') else { continue };
+        f(decode_name_bytes(&bytes[..equals]), decode_name_bytes(&bytes[equals + 1..]));
     }
 }
 
@@ -227,214 +172,138 @@ fn for_each_kernel_env(mut f: impl FnMut(&str, &str)) {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Access and mutation of the process environment variables.
+/// The process environment and arguments.
+///
+/// Reads see the environment the process started with plus the changes made
+/// through this type. Changes are not passed to children by `raw_exec`; they
+/// are by `process::exec` and `process::ProcessBuilder`, which use
+/// [`Environment::all`].
+///
+/// Names and values that are not UTF-8 are decoded losslessly with
+/// `name_bytes`; [`Environment::get_bytes`] returns the raw bytes.
+///
+/// Thread safety: every method is safe to call from any thread.
+/// Stability: stable.
 pub struct Environment;
 
 impl Environment {
-    /// Look up the value of environment variable `key`.
+    /// Value of variable `key`, or `None` if it is not set (POSIX getenv).
     ///
-    /// Checks the in-process overlay first (populated by `set()` / `delete()`),
-    /// then falls back to the kernel-supplied envp array.
-    ///
-    /// Returns `None` if the variable is not set or has been deleted.
-    ///
-    /// Reference: POSIX.1-2017 getenv(3).
+    /// Stability: stable.
     pub fn get(key: &str) -> Option<String> {
-        // Check the overlay first.
-        {
-            let guard = ENV_OVERLAY.lock();
-            if let Some(ref map) = *guard {
-                if let Some(entry) = map.get(key) {
-                    // `None` in the overlay means the variable was explicitly deleted.
-                    return entry.clone();
-                }
-            }
+        if let Some(entry) = with_overlay(|map| map.get(key).cloned()) {
+            return entry;
         }
-        // Fall back to the kernel-supplied envp array.
         let mut result = None;
-        for_each_kernel_env(|k, v| {
-            if k == key {
-                result = Some(String::from(v));
+        for_each_kernel_env(|name, value| {
+            if name == key {
+                result = Some(value);
             }
         });
         result
     }
 
-    /// Return `true` if `key` is currently set.
+    /// Value of variable `key` as raw bytes, or `None` if it is not set.
+    ///
+    /// Stability: stable.
+    pub fn get_bytes(key: &str) -> Option<Vec<u8>> {
+        Self::get(key).map(|value| encode_name_text(&value))
+    }
+
+    /// Whether variable `key` is set. Stability: stable.
     pub fn contains_key(key: &str) -> bool {
         Self::get(key).is_some()
     }
 
-    /// Set `key` to `value`, overwriting any existing value.
+    /// Set `key` to `value`, replacing any previous value (POSIX setenv).
     ///
-    /// The new value is immediately visible to `get()` and `all()`.
-    /// It is NOT automatically propagated to child processes via `execve`;
-    /// callers that exec a child must build and pass the new envp explicitly.
-    ///
-    /// Reference: POSIX.1-2017 setenv(3).
+    /// Stability: stable.
     pub fn set(key: &str, value: &str) {
         with_overlay(|map| {
             map.insert(String::from(key), Some(String::from(value)));
         });
     }
 
-    /// Remove `key` from the environment.
-    ///
-    /// After this call `get(key)` returns `None` even if the variable was
-    /// present in the kernel-supplied envp.
-    ///
-    /// Reference: POSIX.1-2017 unsetenv(3).
+    /// Remove variable `key` (POSIX unsetenv). Stability: stable.
     pub fn delete(key: &str) {
         with_overlay(|map| {
             map.insert(String::from(key), None);
         });
     }
 
-    /// Set an environment variable from a `KEY=VALUE` string.
-    ///
-    /// Parses the string at the first `=`.  If there is no `=`, the entire
-    /// string is treated as a key with an empty value (matching glibc behaviour).
-    ///
-    /// Reference: POSIX.1-2017 putenv(3).
+    /// Set a variable from a `KEY=VALUE` string; without `=` the whole string
+    /// is the key and the value is empty. Stability: stable.
     pub fn putenv(entry: &str) {
         match entry.find('=') {
-            Some(eq) => Self::set(&entry[..eq], &entry[eq + 1..]),
-            None     => Self::set(entry, ""),
+            Some(equals) => Self::set(&entry[..equals], &entry[equals + 1..]),
+            None => Self::set(entry, ""),
         }
     }
 
-    /// Remove all environment variables.
-    ///
-    /// Clears the in-process overlay and zeros the stored kernel envp pointer
-    /// so that subsequent `get()` / `all()` calls see an empty environment.
-    ///
-    /// Reference: POSIX.1-2017 clearenv(3).
+    /// Remove every variable (POSIX clearenv). [`crate::envp_raw`] is null
+    /// afterwards. Stability: stable.
     pub fn clearenv() {
-        with_overlay(|map| { map.clear(); });
-        // Zero the envp pointer so for_each_kernel_env returns immediately.
-        // This is safe: PROCESS_ENVP is our own static; no other code holds
-        // a reference to the pointer at this level.
-        crate::PROCESS_ENVP.store(
-            core::ptr::null_mut(),
-            core::sync::atomic::Ordering::Relaxed,
-        );
+        with_overlay(|map| {
+            map.clear();
+            crate::PROCESS_ENVP.store(core::ptr::null_mut(), core::sync::atomic::Ordering::Relaxed);
+        });
     }
 
-    /// Return a snapshot of all currently set environment variables.
-    ///
-    /// Merges the kernel-supplied envp array with in-process modifications.
-    /// Variables deleted via `delete()` are excluded.
-    ///
-    /// Reference: POSIX.1-2017 environ(7).
+    /// Snapshot of every variable, sorted by name. Stability: stable.
     pub fn all() -> BTreeMap<String, String> {
-        // Start with the kernel-supplied entries.
-        let mut result: BTreeMap<String, String> = BTreeMap::new();
-        for_each_kernel_env(|k, v| {
-            result.insert(String::from(k), String::from(v));
+        let mut result = BTreeMap::new();
+        for_each_kernel_env(|key, value| {
+            result.insert(key, value);
         });
-
-        // Apply overlay: Some(v) overwrites, None deletes.
-        let guard = ENV_OVERLAY.lock();
-        if let Some(ref map) = *guard {
-            for (key, val) in map.iter() {
-                match val {
-                    Some(v) => { result.insert(key.clone(), v.clone()); }
-                    None    => { result.remove(key.as_str()); }
+        with_overlay(|map| {
+            for (key, value) in map.iter() {
+                match value {
+                    Some(value) => { result.insert(key.clone(), value.clone()); }
+                    None => { result.remove(key); }
                 }
             }
-        }
-
+        });
         result
     }
 
-    /// Return the process arguments as owned `String` values.
+    /// The process arguments, `argv[0]` first (see [`crate::args`]).
+    ///
+    /// Stability: stable.
     pub fn args() -> Vec<String> {
-        crate::args().map(|s| {
-            let mut owned = String::new();
-            owned.push_str(s);
-            owned
-        }).collect()
+        crate::args().map(String::from).collect()
     }
 
-    // --- Well-known system paths (Bazzulto Path Model) ---
-    //
-    // All system paths are centralised here.  Coreutils and services should
-    // NEVER hardcode paths like "/system/config/passwd" — use these methods.
-
-    /// Resolve a well-known system directory.
+    /// The process arguments as raw bytes (see [`crate::args_bytes`]).
     ///
-    /// ```ignore
-    /// let config = Environment::get_special_folder(SpecialFolder::SystemConfig);
-    /// // → "/system/config"
-    /// ```
+    /// Stability: stable.
+    pub fn args_bytes() -> Vec<Vec<u8>> {
+        crate::args_bytes().map(Vec::from).collect()
+    }
+
+    /// Path of a well-known system directory. Stability: stable.
     pub fn get_special_folder(folder: SpecialFolder) -> &'static str {
         folder.path()
     }
 
-    /// Resolve a well-known system file.
-    ///
-    /// ```ignore
-    /// let passwd = Environment::get_special_file(SpecialFile::Passwd);
-    /// // → "/system/config/passwd"
-    /// ```
+    /// Path of a well-known system file. Stability: stable.
     pub fn get_special_file(file: SpecialFile) -> &'static str {
         file.path()
     }
 
-    // --- Static properties (no syscall required) ---
-
-    /// Canonical temporary directory path.
-    pub fn temp_dir() -> &'static str { "/tmp" }
-
-    /// Return the home directory.
+    /// Directory for temporary files: `$TMPDIR`, or `/tmp` (a tmpfs).
     ///
-    /// Returns the value of the `HOME` environment variable when set.
-    /// Falls back to `/home/user` if `HOME` is not in the environment.
-    ///
-    /// Note: returns a `&'static str` only for the fallback; callers that need
-    /// the dynamic value should use `Environment::get("HOME")` directly.
-    pub fn home_dir() -> &'static str {
-        // `get` returns an owned String from the heap; we cannot return a
-        // reference into it from this function.  The static fallback covers
-        // the case where HOME is not set; callers needing the dynamic value
-        // should call `Environment::get("HOME")`.
-        "/home/user"
+    /// Stability: stable.
+    pub fn temp_dir() -> String {
+        Self::get("TMPDIR").unwrap_or_else(|| String::from("/tmp"))
     }
 
-    /// Return the home directory path, checking `$HOME` first.
-    ///
-    /// Unlike `home_dir()`, this returns an owned `String` so that the
-    /// dynamic `$HOME` value can be returned without a lifetime issue.
-    pub fn home_dir_owned() -> String {
-        Self::get("HOME").unwrap_or_else(|| String::from("/home/user"))
+    /// Home directory: `$HOME`, or `/home/user`. Stability: stable.
+    pub fn home_dir() -> String {
+        Self::get("HOME").unwrap_or_else(|| String::from(SpecialFolder::UserHome.path()))
     }
 
-    /// Operating system version string — sourced from the kernel via `sys_uname`.
-    pub fn os_version() -> &'static str { crate::info::Info::os_version() }
-
-    /// CPU architecture — sourced from the kernel via `sys_uname`.
-    pub fn arch() -> &'static str { crate::info::Info::arch() }
-
-    /// Return the hostname from the `HOSTNAME` environment variable.
-    pub fn hostname() -> Option<String> {
-        Self::get("HOSTNAME")
-    }
-
-    /// Return the current username from the `USER` environment variable.
+    /// Login name from `$USER`, if set. Stability: stable.
     pub fn username() -> Option<String> {
         Self::get("USER")
-    }
-
-    /// Return the number of online CPUs.
-    pub fn cpu_count() -> Option<u32> { crate::info::Info::cpu_count() }
-
-    /// Return total physical memory in bytes — sourced from `sys_sysinfo`.
-    pub fn memory_total() -> Option<u64> { crate::info::Info::memory_total() }
-
-    /// Return available (free) physical memory in bytes — sourced from `sys_sysinfo`.
-    pub fn memory_available() -> Option<u64> {
-        let mut buf = [0u64; 4];
-        let result = crate::raw::raw_sysinfo(buf.as_mut_ptr());
-        if result == 0 && buf[2] > 0 { Some(buf[2]) } else { None }
     }
 }
