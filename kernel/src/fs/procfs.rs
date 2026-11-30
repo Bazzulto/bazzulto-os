@@ -43,6 +43,7 @@ pub fn procfs_open(path: &str) -> Option<ProcSnapshot> {
         "meminfo" => return procfs_meminfo(),
         "cpuinfo" => return procfs_cpuinfo(),
         "uptime"  => return procfs_uptime(),
+        "kstack"  => return procfs_kstack(),
         _ => {}
     }
 
@@ -86,9 +87,11 @@ fn procfs_process_status(pid_index: u16) -> Option<ProcSnapshot> {
             .map(|p| p.index as u64)
             .unwrap_or(0);
 
+        let name_len = process.name.iter().position(|&b| b == 0)
+            .unwrap_or(process.name.len());
         let text = format!(
             "Name:\t{}\nPid:\t{}\nPPid:\t{}\nState:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n",
-            process.pid.index, // Name: use pid as placeholder until comm is implemented
+            core::str::from_utf8(&process.name[..name_len]).unwrap_or("?"),
             process.pid.index,
             parent_index,
             state_name,
@@ -221,6 +224,30 @@ fn procfs_uptime() -> Option<ProcSnapshot> {
     Some(ProcSnapshot { data: text.into_bytes(), position: 0 })
 }
 
+/// Kernel stack high-water marks: the boot stack, and the deepest use of any
+/// process kernel stack, live or freed.
+fn procfs_kstack() -> Option<ProcSnapshot> {
+    use crate::process::{kernel_stack_used_bytes, FREED_KERNEL_STACK_HIGH_WATER, KERNEL_STACK_SIZE};
+    extern "C" {
+        static stack_bottom: u8;
+        static stack_top: u8;
+    }
+    let boot = unsafe {
+        kernel_stack_used_bytes(&stack_bottom as *const u8 as u64, &stack_top as *const u8 as u64)
+    };
+    let live = unsafe {
+        crate::scheduler::with_scheduler(|scheduler| {
+            scheduler.processes().map(|process| process.kernel_stack.used_bytes()).max().unwrap_or(0)
+        })
+    };
+    let process = live.max(FREED_KERNEL_STACK_HIGH_WATER.load(core::sync::atomic::Ordering::Relaxed));
+    let text = format!(
+        "boot_stack_used {}\nprocess_stack_used {}\nstack_size {}\n",
+        boot, process, KERNEL_STACK_SIZE,
+    );
+    Some(ProcSnapshot { data: text.into_bytes(), position: 0 })
+}
+
 // ---------------------------------------------------------------------------
 // ProcSnapshot::read
 // ---------------------------------------------------------------------------
@@ -302,6 +329,7 @@ impl Inode for ProcfsRootInode {
             "meminfo" => procfs_meminfo(),
             "cpuinfo" => procfs_cpuinfo(),
             "uptime"  => procfs_uptime(),
+            "kstack"  => procfs_kstack(),
             _ => None,
         };
         if let Some(snap) = snapshot {

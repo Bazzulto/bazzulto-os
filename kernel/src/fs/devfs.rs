@@ -165,11 +165,14 @@ impl DevTty {
 
 impl Inode for DevTty {
     fn inode_type(&self) -> InodeType { InodeType::CharDevice }
+    fn is_terminal(&self) -> bool { true }
     fn stat(&self) -> InodeStat { InodeStat::char_device(self.inode_number) }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let bytes_read = unsafe { crate::drivers::tty::tty_read_bytes(buf) };
-        Ok(bytes_read)
+        // ponytail: FsError has no "interrupted" variant, so a read of
+        // /dev/tty cut short by a signal reports 0 bytes instead of EINTR.
+        Ok(bytes_read.max(0) as usize)
     }
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
         for &byte in buf {
