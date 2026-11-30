@@ -58,7 +58,8 @@ pub enum Redirect {
     DupIn(Option<u32>, String),
     /// `[n]<> filename` — open file read/write (§2.7.7). Default fd 0.
     ReadWrite(Option<u32>, String),
-    /// `[n]<< word` — here-document (§2.7.4). `strip_tabs` = `<<-`. Default fd 0.
+    /// `[n]<< word` — here-document (§2.7.4). The string is the body as a
+    /// word (lexer.rs `heredoc_body_word`). `strip_tabs` = `<<-`. Default fd 0.
     HereDoc(Option<u32>, bool, String),
 }
 
@@ -280,14 +281,8 @@ fn parse_list(parser: &mut Parser, ctx: ListContext) -> Result<CompoundList, Par
         // After `;` / `&` / newline / end we end the current item and loop for the next.
         match separator {
             Separator::And | Separator::Or => { /* loop — next pipeline is part of this AND/OR chain */ }
-            Separator::Semi | Separator::Amp | Separator::End => {
-                // End of this list item; check if there are more.
-                // If context expects more (DoDone / Subshell / Group) loop again.
-                match ctx {
-                    ListContext::TopLevel => break, // one statement per REPL line
-                    _ => { /* loop */ }
-                }
-            }
+            // End of this list item; loop for the next one (`a; b` on one line).
+            Separator::Semi | Separator::Amp | Separator::End => {}
         }
     }
 
@@ -371,19 +366,24 @@ fn parse_pipeline(parser: &mut Parser) -> Result<Pipeline, ParseError> {
 /// The executor deserializes them back.  This keeps the type system unchanged
 /// while supporting the full compound-command grammar.
 fn parse_simple_or_compound(parser: &mut Parser) -> Result<SimpleCommand, ParseError> {
-    match parser.peek() {
-        Some(Token::LParen) => parse_subshell(parser),
-        Some(Token::Word(w)) if w.as_str() == "{"     => parse_group(parser),
-        Some(Token::Word(w)) if w.as_str() == "for"   => parse_for(parser),
-        Some(Token::Word(w)) if w.as_str() == "if"    => parse_if(parser),
-        Some(Token::Word(w)) if w.as_str() == "while" => parse_while(parser, false),
-        Some(Token::Word(w)) if w.as_str() == "until" => parse_while(parser, true),
-        Some(Token::Word(w)) if w.as_str() == "case"  => parse_case(parser),
+    let mut command = match parser.peek() {
+        Some(Token::LParen) => parse_subshell(parser)?,
+        Some(Token::Word(w)) if w.as_str() == "{"     => parse_group(parser)?,
+        Some(Token::Word(w)) if w.as_str() == "for"   => parse_for(parser)?,
+        Some(Token::Word(w)) if w.as_str() == "if"    => parse_if(parser)?,
+        Some(Token::Word(w)) if w.as_str() == "while" => parse_while(parser, false)?,
+        Some(Token::Word(w)) if w.as_str() == "until" => parse_while(parser, true)?,
+        Some(Token::Word(w)) if w.as_str() == "case"  => parse_case(parser)?,
         // §2.9.5 function definition: fname ( ) compound-command
         // Detect: Token::Word (valid name) followed by `(` `)`.
-        Some(Token::Word(_)) if is_funcdef(parser)    => parse_funcdef(parser),
-        _ => parse_simple_command(parser),
+        Some(Token::Word(_)) if is_funcdef(parser)    => return parse_funcdef(parser),
+        _ => return parse_simple_command(parser),
+    };
+    // §2.9.4: a compound command may be followed by redirections.
+    while parser.peek().map_or(false, Token::is_redirect_op) {
+        command.redirects.push(parse_redirect(parser)?);
     }
+    Ok(command)
 }
 
 /// Peek ahead two tokens to detect the `name ( )` function definition prefix.
@@ -802,6 +802,17 @@ fn parse_funcdef(parser: &mut Parser) -> Result<SimpleCommand, ParseError> {
         | Some(Token::Word(_)) => parse_simple_or_compound(parser)?,
         None => return Err(ParseError::NeedMore),
         _ => return Err(ParseError::Syntax("expected compound command as function body")),
+    };
+
+    // §2.9.5: redirections after the body apply to every call. Only words are
+    // stored for a function, so such a body is kept inside a group.
+    let body_cmd = if body_cmd.redirects.is_empty() {
+        body_cmd
+    } else {
+        make_compound_simple("group", &alloc::vec![AndOrItem {
+            pipeline: Pipeline { negate: false, commands: alloc::vec![body_cmd] },
+            separator: Separator::End,
+        }])
     };
 
     // Build serialized words: TAG_FUNCDEF name body_cmd_words...

@@ -5,9 +5,11 @@
 
 extern crate alloc;
 
-// Shim: vars.rs doesn't call write_err directly, but lexer.rs (included by
-// parser tests) does. Added here for completeness if vars is included standalone.
-pub fn write_err(_s: &str) {}
+// vars.rs keeps non-UTF-8 bytes in the text form of the BSL.
+#[path = "../../../../kernel/src/fs/name_bytes.rs"]
+mod name_bytes;
+#[allow(unused_imports)]
+use name_bytes::{decode_name_bytes, encode_name_text};
 
 // Minimal ShellState that satisfies vars::expand_special's requirements.
 pub struct ShellState {
@@ -18,7 +20,7 @@ pub struct ShellState {
     pub positional_params:  Vec<String>,
 }
 
-#[path = "../sh/src/vars.rs"]
+#[path = "../../sh/src/vars.rs"]
 mod vars;
 
 use vars::{VarStore, is_valid_name, parse_assignment, format_u32};
@@ -203,4 +205,66 @@ fn format_u32_values() {
     assert_eq!(format_u32(42), "42");
     assert_eq!(format_u32(1000000), "1000000");
     assert_eq!(format_u32(u32::MAX), "4294967295");
+}
+
+// ---------------------------------------------------------------------------
+// `local` scopes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn local_shadows_and_is_dropped_on_return() {
+    let mut store = VarStore::new();
+    store.set("x", "global").unwrap();
+    store.declare_local("x", Some("inner"), 1).unwrap();
+    assert_eq!(store.get("x"), Some("inner"));
+    store.set("x", "changed").unwrap();
+    assert_eq!(store.get("x"), Some("changed"));
+    store.leave_scope(1);
+    assert_eq!(store.get("x"), Some("global"));
+}
+
+#[test]
+fn local_of_unset_name_disappears_on_return() {
+    let mut store = VarStore::new();
+    store.declare_local("temporary", Some("1"), 1).unwrap();
+    store.set("created_inside", "kept").unwrap();
+    store.leave_scope(1);
+    assert_eq!(store.get("temporary"), None);
+    assert_eq!(store.get("created_inside"), Some("kept"));
+}
+
+#[test]
+fn nested_locals_are_independent() {
+    let mut store = VarStore::new();
+    store.declare_local("x", Some("outer"), 1).unwrap();
+    store.declare_local("x", Some("inner"), 2).unwrap();
+    assert_eq!(store.get("x"), Some("inner"));
+    store.leave_scope(2);
+    assert_eq!(store.get("x"), Some("outer"));
+    // Declaring twice in the same call reuses the entry.
+    store.declare_local("x", Some("again"), 1).unwrap();
+    store.leave_scope(1);
+    assert_eq!(store.get("x"), None);
+}
+
+#[test]
+fn local_without_value_inherits_and_shadowed_export_appears_once() {
+    let mut store = VarStore::new();
+    store.set_exported("PATH", "/system/bin");
+    store.declare_local("PATH", None, 1).unwrap();
+    assert_eq!(store.get("PATH"), Some("/system/bin"));
+    store.set("PATH", "/tmp").unwrap();
+    let (flat, offsets) = store.build_envp();
+    assert_eq!(offsets.len(), 1);
+    assert_eq!(&flat[..], b"PATH=/tmp\0");
+}
+
+#[test]
+fn parse_integer_bases() {
+    assert_eq!(vars::parse_integer("42"), Some(42));
+    assert_eq!(vars::parse_integer("-7"), Some(-7));
+    assert_eq!(vars::parse_integer("0x1f"), Some(31));
+    assert_eq!(vars::parse_integer("017"), Some(15));
+    assert_eq!(vars::parse_integer("abc"), None);
+    assert_eq!(vars::parse_integer(""), None);
 }
