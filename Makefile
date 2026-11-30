@@ -4,11 +4,12 @@
 # Toolchain
 # ---------------------------------------------------------------------------
 
-CARGO        := ~/.cargo/bin/cargo
+CARGO        ?= cargo
 QEMU         := qemu-system-aarch64
 XORRISO      := xorriso
 UEFI_FW      := /opt/homebrew/share/qemu/edk2-aarch64-code.fd
 ISO          := bazzulto.iso
+RELEASE      := bazzulto.qcow2
 
 # ---------------------------------------------------------------------------
 # Targets (BSL = Rust userspace workspace)
@@ -32,9 +33,11 @@ BSL_FONT_DIR := userspace/assets/fonts
 # Auto-discover all userspace binaries — any executable file in BSL_BIN_DIR
 # that is not a .d file and has no extension is a binary to install.
 #
-# Exclusions: fontmanager (internal tool, not a shell command).
+# Exclusions: fontmanager (internal tool, not a shell command) and the BSL
+# test programs, which go to /data/test.
 # ---------------------------------------------------------------------------
-BSL_BIN_EXCLUDE := fontmanager echo pwd
+BSL_TEST_PROGRAMS := bsl_system bsl_io bsl_display bsl_concurrency bsl_diagnostics
+BSL_BIN_EXCLUDE := fontmanager $(BSL_TEST_PROGRAMS)
 
 _BSL_ALL_BINS := $(filter-out \
     $(addprefix $(BSL_BIN_DIR)/,$(BSL_BIN_EXCLUDE)), \
@@ -69,6 +72,7 @@ BSL_DIRS := \
 # All file mappings for the disk image: host_path:target_path
 DISK_FILES := \
 	$(_BSL_BIN_MAPPINGS) \
+	$(BSL_BIN_DIR)/test:/system/bin/[ \
 	$(BSL_FONT_DIR)/JetBrainsMono/JetBrainsMono-Regular.ttf:/system/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf \
 	userspace/config/ld-musl-aarch64.path:/system/etc/ld-musl-aarch64.path \
 	userspace/config/disk-mounts:/system/config/disk-mounts \
@@ -79,6 +83,7 @@ DISK_FILES := \
 	userspace/config/test_files/root_secret.txt:/data/test/root_secret.txt \
 	userspace/config/test_files/public.txt:/data/test/public.txt \
 	userspace/config/test_files/script.sh:/data/test/script.sh \
+	userspace/config/test_files/pax.tar:/data/test/pax.tar \
 	userspace/target/aarch64-unknown-none/release/hello:/data/test/hello \
 	userspace/target/aarch64-unknown-none/release/readhome:/data/test/readhome \
 	tests/libc/test_hello:/data/test/test_hello \
@@ -87,9 +92,26 @@ DISK_FILES := \
 	tests/libc/test_signal:/data/test/test_signal \
 	tests/libc/test_time:/data/test/test_time \
 	tests/libc/test_pthread:/data/test/test_pthread \
+	tests/libc/test_fpstate:/data/test/test_fpstate \
+	tests/libc/test_file:/data/test/test_file \
+	tests/libc/test_mprotect:/data/test/test_mprotect \
+	tests/libc/test_jobctl:/data/test/test_jobctl \
+	tests/libc/test_utimensat:/data/test/test_utimensat \
+	tests/libc/test_fchdir:/data/test/test_fchdir \
+	tests/libc/test_rawsvc:/data/test/test_rawsvc \
+	tests/libc/test_usercopy:/data/test/test_usercopy \
+	tests/libc/test_fpleak:/data/test/test_fpleak \
+	tests/libc/test_process:/data/test/test_process \
+	tests/libc/test_memory:/data/test/test_memory \
+	tests/libc/test_jitcache:/data/test/test_jitcache \
+	tests/libc/test_ipcintr:/data/test/test_ipcintr \
+	tests/libc/test_bpmnotty:/data/test/test_bpmnotty \
+	tests/libc/test_special:/data/test/test_special \
 	tests/dynlink/test_dynamic:/data/test/test_dynamic \
+	tests/dynlink/test_dynprocess:/data/test/test_dynprocess \
 	tests/dynlink/test_bsl:/data/test/test_bsl \
-	tests/dynlink/test_bsl_minimal:/data/test/test_bsl_minimal
+	tests/dynlink/test_bsl_minimal:/data/test/test_bsl_minimal \
+	$(foreach program,$(BSL_TEST_PROGRAMS),$(BSL_BIN_DIR)/$(program):/data/test/$(program))
 
 # ---------------------------------------------------------------------------
 # Default: build everything (kernel + disk image)
@@ -235,14 +257,47 @@ LIBBSL_SRC   := userspace/libraries/libbsl/libbsl.c
 LIBBSL_OUT   := userspace/libraries/libbsl/libbsl.so.1
 BSL_HEADERS  := include/bazzulto
 
-$(LIBBSL_OUT): $(LIBBSL_SRC)
-	aarch64-elf-gcc -shared -fPIC -nostdlib \
+$(LIBBSL_OUT): $(LIBBSL_SRC) $(BSL_HEADERS)/diagnostics.h
+	aarch64-elf-gcc -shared -fPIC -nostdlib -I$(dir $(BSL_HEADERS)) \
 	    -Wl,-soname,libbsl.so.1 \
 	    -Wl,-z,max-page-size=0x1000 \
 	    -o $(LIBBSL_OUT) $(LIBBSL_SRC)
 
 .PHONY: libbsl
 libbsl: $(LIBBSL_OUT)
+
+# ---------------------------------------------------------------------------
+# C test programs — built against the musl sysroot (run `make musl` first).
+# tests/libc are static (linked at the bsl.ld base); tests/dynlink use the
+# dynamic linker installed as /system/lib/ld-bazzulto.so.1.
+# ---------------------------------------------------------------------------
+
+TEST_CC      := aarch64-elf-gcc -O1 -nostdlib -isystem $(MUSL_SYSROOT)/include -Iinclude \
+                -Wl,-z,max-page-size=0x1000
+TEST_LIBGCC  := $(shell aarch64-elf-gcc -print-libgcc-file-name 2>/dev/null)
+TEST_CRT_PRE := $(MUSL_SYSROOT)/lib/crt1.o $(MUSL_SYSROOT)/lib/crti.o
+TEST_CRT_END := $(MUSL_SYSROOT)/lib/crtn.o
+LIBC_TESTS   := $(patsubst %.c,%,$(wildcard tests/libc/*.c))
+DYN_TESTS    := $(patsubst %.c,%,$(wildcard tests/dynlink/*.c))
+
+# A fresh clone has no sysroot yet: build musl on demand.
+$(MUSL_SYSROOT)/lib/libc.a:
+	$(MAKE) musl
+$(MUSL_SYSROOT)/lib/libc.so: $(MUSL_SYSROOT)/lib/libc.a
+
+tests/libc/%: tests/libc/%.c $(MUSL_SYSROOT)/lib/libc.a userspace/bsl.ld
+	$(TEST_CC) -static -T userspace/bsl.ld -o $@ $(TEST_CRT_PRE) $< \
+	    $(MUSL_SYSROOT)/lib/libc.a $(TEST_LIBGCC) $(TEST_CRT_END)
+
+tests/dynlink/%: tests/dynlink/%.c $(MUSL_SYSROOT)/lib/libc.so $(LIBBSL_OUT)
+	$(TEST_CC) -Wl,-dynamic-linker,/system/lib/ld-bazzulto.so.1 -Wl,-rpath,/system/lib \
+	    -o $@ $(TEST_CRT_PRE) $< -L$(MUSL_SYSROOT)/lib -lc \
+	    -Luserspace/libraries/libbsl -lbsl $(TEST_LIBGCC) $(TEST_CRT_END)
+
+tests/dynlink/test_dynprocess: tests/libc/test_process.c
+
+.PHONY: tests
+tests: $(LIBC_TESTS) $(DYN_TESTS)
 
 # ---------------------------------------------------------------------------
 # Disk image — built with the host Rust toolchain, no external tools needed.
@@ -262,8 +317,14 @@ $(MKBTRFS_BIN): $(MKBTRFS)/src/main.rs $(MKBTRFS)/Cargo.toml
 
 # Root disk — 1 GiB Btrfs volume containing the entire system.
 # Btrfs is the default root filesystem from v1.0 onward.
+# _BSL_ALL_BINS is expanded when the Makefile is parsed, so the image is
+# written by a sub-make that starts after the binaries exist.
 .PHONY: disk
-disk: bsl libbsl zoneinfo $(MKBTRFS_BIN)
+disk: bsl libbsl zoneinfo tests $(MKBTRFS_BIN)
+	$(MAKE) disk-image
+
+.PHONY: disk-image
+disk-image:
 	$(MKBTRFS_BIN) disk.img 1024 --label BAZZULTO $(DISK_FILES) $(BSL_DIRS) \
 	  TREE:$(BSL_SVC_DIR):/system/config/services \
 	  TREE:$(ZONEINFO_OUTDIR):/system/share/zoneinfo \
@@ -279,7 +340,7 @@ disk: bsl libbsl zoneinfo $(MKBTRFS_BIN)
 # Second disk — 2 GiB Btrfs volume, mounted at /home/user by the kernel.
 .PHONY: disk2
 disk2: $(MKBTRFS_BIN)
-	$(MKBTRFS_BIN) disk2.img 2048 --label BZZUTHOME DIR:/home DIR:/home/user
+	$(MKBTRFS_BIN) disk2.img 2048 --label BZZUTHOME --owner 1000
 
 # Legacy FAT32 disk targets — retained for ESP and backwards compatibility.
 .PHONY: disk-fat32
@@ -291,51 +352,79 @@ disk-fat32: bsl zoneinfo $(MKFATIMG_BIN)
 # ---------------------------------------------------------------------------
 # ISO image — UEFI bootable via xorriso (cross-platform: Linux/macOS/Windows)
 #
-# Structure inside the ISO mirrors esp/:
-#   EFI/BOOT/BOOTAA64.EFI   ← Limine UEFI binary
-#   limine.conf
-#   bazzulto.elf
-#   boot-wallpaper.jpg
+# UEFI firmware boots a CD through an El Torito entry that must be a FAT
+# filesystem image, so the contents of esp/ (Limine, limine.conf, the kernel,
+# the wallpaper) are packed into one with mkfatimg. The same files also go on
+# the ISO filesystem itself, which is where Limine looks for limine.conf and
+# the kernel once the firmware has started it. No BIOS/legacy boot.
 #
-# El Torito UEFI boot: no emulation, EFI/BOOT/BOOTAA64.EFI is the boot image.
-# No BIOS/legacy boot — Bazzulto targets UEFI-only hardware and QEMU virt.
+# The ISO carries the bootloader and kernel only: the root filesystem is
+# still disk.img, which must be attached to the machine. The kernel has no
+# virtio-scsi driver, so the root cannot live on the CD: `make release`
+# builds the self-contained disk instead.
 # ---------------------------------------------------------------------------
+
+ISO_STAGING   := build/iso
+ISO_EFI_IMAGE := $(ISO_STAGING)/efi.img
 
 .PHONY: iso
 iso: kernel
 	cp $(KERNEL_ELF) esp/bazzulto.elf
-	# startup.nsh: UEFI Shell auto-executes this when El Torito auto-boot
-	# does not trigger.  Placed temporarily in esp/ for xorriso, then removed.
-	printf '\EFI\BOOT\BOOTAA64.EFI\n' > esp/startup.nsh
-	$(XORRISO) -as mkisofs \
-	    -V 'BAZZULTO' \
-	    --efi-boot EFI/BOOT/BOOTAA64.EFI \
-	    -no-emul-boot \
-	    -efi-boot-part \
-	    --efi-boot-image \
-	    -o $(ISO) \
-	    esp/ ; \
-	rm -f esp/startup.nsh
+	$(MAKE) iso-image
+
+.PHONY: iso-release
+iso-release: kernel-release
+	cp $(KERNEL_ELF_R) esp/bazzulto.elf
+	$(MAKE) iso-image
+
+.PHONY: iso-image
+iso-image: $(MKFATIMG_BIN)
+	rm -rf $(ISO_STAGING) && mkdir -p $(ISO_STAGING)
+	$(MKFATIMG_BIN) $(ISO_EFI_IMAGE) 64 --label BAZZULTO TREE:esp:/
+	$(XORRISO) -as mkisofs -V 'BAZZULTO' -e efi.img -no-emul-boot -o $(ISO) $(ISO_STAGING) esp
+
+# ---------------------------------------------------------------------------
+# Release image — one GPT disk that boots on its own: an EFI System Partition
+# (Limine, limine.conf, release kernel, wallpaper), then disk.img (Btrfs root,
+# label BAZZULTO) and disk2.img (Btrfs home, label BZZUTHOME) as partitions.
+# The kernel already reads GPT and mounts Btrfs at a partition offset, so a
+# single virtio-blk drive is enough; it is shipped as compressed qcow2.
+# See docs/releases/1.0.md, "Installing and running".
+# ---------------------------------------------------------------------------
+
+RELEASE_STAGING := build/release
+
+.PHONY: release
+release: kernel-release disk disk2 $(MKFATIMG_BIN)
+	cp $(KERNEL_ELF_R) esp/bazzulto.elf
+	rm -rf $(RELEASE_STAGING) && mkdir -p $(RELEASE_STAGING)
+	$(MKFATIMG_BIN) $(RELEASE_STAGING)/esp.img 64 --label BAZZULTO TREE:esp:/
+	python3 tools/make_gpt_image.py $(RELEASE_STAGING)/bazzulto.img \
+	  $(RELEASE_STAGING)/esp.img disk.img disk2.img
+	qemu-img convert -c -O qcow2 $(RELEASE_STAGING)/bazzulto.img $(RELEASE)
+	shasum -a 256 $(RELEASE) > $(RELEASE).sha256
 
 # ---------------------------------------------------------------------------
 # Run in QEMU
 # ---------------------------------------------------------------------------
 
 # Shared QEMU flags — peripherals common to all run targets.
-QEMU_COMMON := \
+QEMU_MACHINE := \
 	    -machine virt \
 	    -cpu cortex-a72 \
 	    -m 2G \
 	    -bios $(UEFI_FW) \
 	    -device ramfb \
 	    -device virtio-keyboard-device,bus=virtio-mmio-bus.0 \
-	    -drive file=disk.img,format=raw,if=none,id=disk0,snapshot=on \
-	    -device virtio-blk-device,drive=disk0 \
-	    -drive file=disk2.img,format=raw,if=none,id=disk1,snapshot=on \
-	    -device virtio-blk-device,drive=disk1 \
 	    -monitor none \
 	    -serial stdio \
 	    -parallel none
+
+QEMU_COMMON := $(QEMU_MACHINE) \
+	    -drive file=disk.img,format=raw,if=none,id=disk0,snapshot=on \
+	    -device virtio-blk-device,drive=disk0 \
+	    -drive file=disk2.img,format=raw,if=none,id=disk1,snapshot=on \
+	    -device virtio-blk-device,drive=disk1
 
 # The ESP drive is attached after the data disks so it gets a higher virtio-mmio
 # slot and does not shift disk.img / disk2.img away from diska / diskb.
@@ -343,10 +432,13 @@ QEMU_COMMON := \
 QEMU_BOOT_ESP := -drive file=fat:rw:esp,format=raw,if=none,id=esp \
 	    -device virtio-blk-device,drive=esp
 
+# The release image as the only drive.
+QEMU_BOOT_RELEASE := \
+	    -drive file=$(RELEASE),format=qcow2,if=none,id=disk0,snapshot=on \
+	    -device virtio-blk-device,drive=disk0
+
 # ISO boot via virtio-scsi (for run-iso / distribution testing).
-# edk2 on -machine virt mounts the El Torito FAT as FS0 but does not
-# auto-execute \EFI\BOOT\BOOTAA64.EFI from it reliably — use run-iso
-# only when testing the distributable ISO, not for daily development.
+# Boot the distributable ISO from a virtio-scsi CD-ROM.
 QEMU_BOOT_ISO := \
 	    -device virtio-scsi-device,id=scsi0 \
 	    -drive file=$(ISO),format=raw,if=none,media=cdrom,id=cdrom0 \
@@ -360,6 +452,31 @@ QEMU_BOOT_ISO := \
 run: kernel disk disk2
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	$(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP) -display cocoa
+
+# Boot headless and run the regression suite (shell, libc, dynamic linker).
+# The Rust shell and coreutils unit tests run on the host first.
+.PHONY: test
+test: kernel disk disk2
+	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p bsl-tests
+	cp $(KERNEL_ELF) esp/bazzulto.elf
+	python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
+
+# Only the BSL tests: the host unit tests, then the tests/bsl programs in QEMU.
+.PHONY: test-bsl
+test-bsl: kernel disk disk2
+	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p bsl-tests
+	cp $(KERNEL_ELF) esp/bazzulto.elf
+	CASE_PREFIX=bsl: python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
+
+# The same regression suite, booted from the distributable ISO.
+.PHONY: test-iso
+test-iso: iso
+	python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ISO)
+
+# The same regression suite, booted from the release image alone.
+.PHONY: test-release
+test-release: release
+	python3 tests/run_qemu.py $(QEMU) $(QEMU_MACHINE) $(QEMU_BOOT_RELEASE)
 
 .PHONY: debug-run
 debug-run: kernel disk disk2
@@ -388,20 +505,6 @@ run-iso: iso disk
 debug-run-iso: iso disk
 	$(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ISO) -display none
 
-.PHONY: iso-release
-iso-release: kernel-release
-	cp $(KERNEL_ELF_R) esp/bazzulto.elf
-	printf '\EFI\BOOT\BOOTAA64.EFI\n' > esp/startup.nsh
-	$(XORRISO) -as mkisofs \
-	    -V 'BAZZULTO' \
-	    --efi-boot EFI/BOOT/BOOTAA64.EFI \
-	    -no-emul-boot \
-	    -efi-boot-part \
-	    --efi-boot-image \
-	    -o $(ISO) \
-	    esp/ ; \
-	rm -f esp/startup.nsh
-
 # ---------------------------------------------------------------------------
 # Clean
 # ---------------------------------------------------------------------------
@@ -412,4 +515,5 @@ clean:
 	$(CARGO) clean --manifest-path $(BSL_MANIFEST)
 	$(CARGO) clean --manifest-path $(MKFATIMG)/Cargo.toml
 	$(CARGO) clean --manifest-path $(MKBTRFS)/Cargo.toml
-	rm -f esp/bazzulto.elf disk.img disk2.img $(ISO)
+	rm -rf esp/bazzulto.elf disk.img disk2.img $(ISO) $(RELEASE) $(RELEASE).sha256 build
+	rm -f $(LIBC_TESTS) $(DYN_TESTS) $(LIBBSL_OUT)
