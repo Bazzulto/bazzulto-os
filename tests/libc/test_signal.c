@@ -1,4 +1,5 @@
-/* test_signal.c — sigaction, raise, sigprocmask */
+/* test_signal.c — sigaction, raise, sigprocmask, sigpending */
+#include <errno.h>
 #include <stdio.h>
 #include <signal.h>
 #include <string.h>
@@ -34,10 +35,26 @@ int main(void) {
 
     raise(SIGUSR1);
     if (handler_called) { puts("FAIL sigprocmask — signal delivered while blocked"); pass = 0; }
+    sigset_t pending;
+    sigemptyset(&pending);
+    if (sigpending(&pending) != 0 || !sigismember(&pending, SIGUSR1)) { puts("FAIL sigpending — SIGUSR1 not pending"); pass = 0; }
 
     /* Unblock — signal should be delivered now */
     sigprocmask(SIG_SETMASK, &oldmask, NULL);
     if (!handler_called) { puts("FAIL sigprocmask — signal not delivered after unblock"); pass = 0; }
+
+    /* SIGKILL and SIGSTOP cannot be caught or ignored (EINVAL); SIG_DFL is fine. */
+    errno = 0;
+    if (sigaction(SIGKILL, &sa, NULL) != -1 || errno != EINVAL) { puts("FAIL sigaction SIGKILL handler accepted"); pass = 0; }
+    struct sigaction ignore;
+    memset(&ignore, 0, sizeof(ignore));
+    ignore.sa_handler = SIG_IGN;
+    errno = 0;
+    if (sigaction(SIGSTOP, &ignore, NULL) != -1 || errno != EINVAL) { puts("FAIL sigaction SIGSTOP ignore accepted"); pass = 0; }
+    struct sigaction deflt;
+    memset(&deflt, 0, sizeof(deflt));
+    deflt.sa_handler = SIG_DFL;
+    if (sigaction(SIGKILL, &deflt, NULL) != 0) { puts("FAIL sigaction SIGKILL SIG_DFL refused"); pass = 0; }
 
     if (pass) puts("PASS test_signal");
     return pass ? 0 : 1;

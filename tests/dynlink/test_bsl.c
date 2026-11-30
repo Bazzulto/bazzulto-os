@@ -4,6 +4,7 @@
  * Exercises: printf (libc), bzl_print_info (libbsl), bzl_version (libbsl).
  */
 #include <stdio.h>
+#include <string.h>
 #include <bazzulto/diagnostics.h>
 
 int main(void) {
@@ -12,6 +13,10 @@ int main(void) {
 
     const char *ver = bzl_version();
     printf("BSL version: %s\n", ver);
+    if (strcmp(ver, BZL_VERSION) != 0) {
+        puts("FAIL test_bsl: version mismatch");
+        return 1;
+    }
 
     puts("PASS test_bsl");
     return 0;
