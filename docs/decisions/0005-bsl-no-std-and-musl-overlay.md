@@ -44,4 +44,4 @@ musl stays an unmodified git submodule; every change lives in `userspace/librari
 
 ## More information
 
-BSL stability: [`docs/specs/bsl-stability.md`](../specs/bsl-stability.md). Freezing the BSL API is bz-xj2.
+BSL stability: [`docs/specs/bsl-stability.md`](../specs/bsl-stability.md). The BSL 1.0 API is frozen (bz-xj2).

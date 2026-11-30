@@ -502,6 +502,8 @@ live, so they are enforced instead of documented.
 
 ### 3.8 Version and ABI compatibility rules
 
+Adopted for BSL 1.0; the binding text, with the rules this section left open, is [`docs/specs/bsl-stability.md`](../specs/bsl-stability.md).
+
 The rules follow from how a Bazzulto program is built: BSL and musl are
 **linked statically into the app**, so the only thing an installed binary
 shares with the OS at run time is the kernel interface.
