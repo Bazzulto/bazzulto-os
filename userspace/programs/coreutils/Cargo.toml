@@ -122,3 +122,131 @@ path = "src/bin/diff.rs"
 [[bin]]
 name = "clear"
 path = "src/bin/clear.rs"
+
+[[bin]]
+name = "ln"
+path = "src/bin/ln.rs"
+
+[[bin]]
+name = "rmdir"
+path = "src/bin/rmdir.rs"
+
+[[bin]]
+name = "stat"
+path = "src/bin/stat.rs"
+
+[[bin]]
+name = "chmod"
+path = "src/bin/chmod.rs"
+
+[[bin]]
+name = "chown"
+path = "src/bin/chown.rs"
+
+[[bin]]
+name = "find"
+path = "src/bin/find.rs"
+
+[[bin]]
+name = "xargs"
+path = "src/bin/xargs.rs"
+
+[[bin]]
+name = "sed"
+path = "src/bin/sed.rs"
+
+[[bin]]
+name = "dd"
+path = "src/bin/dd.rs"
+
+[[bin]]
+name = "tar"
+path = "src/bin/tar.rs"
+
+[[bin]]
+name = "od"
+path = "src/bin/od.rs"
+
+[[bin]]
+name = "strings"
+path = "src/bin/strings.rs"
+
+[[bin]]
+name = "tty"
+path = "src/bin/tty.rs"
+
+[[bin]]
+name = "stty"
+path = "src/bin/stty.rs"
+
+[[bin]]
+name = "uname"
+path = "src/bin/uname.rs"
+
+[[bin]]
+name = "hostname"
+path = "src/bin/hostname.rs"
+
+[[bin]]
+name = "uptime"
+path = "src/bin/uptime.rs"
+
+[[bin]]
+name = "which"
+path = "src/bin/which.rs"
+
+[[bin]]
+name = "sync"
+path = "src/bin/sync.rs"
+
+[[bin]]
+name = "more"
+path = "src/bin/more.rs"
+
+[[bin]]
+name = "less"
+path = "src/bin/less.rs"
+
+[[bin]]
+name = "du"
+path = "src/bin/du.rs"
+
+[[bin]]
+name = "mktemp"
+path = "src/bin/mktemp.rs"
+
+[[bin]]
+name = "seq"
+path = "src/bin/seq.rs"
+
+[[bin]]
+name = "expr"
+path = "src/bin/expr.rs"
+
+[[bin]]
+name = "readlink"
+path = "src/bin/readlink.rs"
+
+[[bin]]
+name = "realpath"
+path = "src/bin/realpath.rs"
+
+[[bin]]
+name = "comm"
+path = "src/bin/comm.rs"
+
+[[bin]]
+name = "paste"
+path = "src/bin/paste.rs"
+
+[[bin]]
+name = "nl"
+path = "src/bin/nl.rs"
+
+[[bin]]
+name = "yes"
+path = "src/bin/yes.rs"
+
+[[bin]]
+name = "test"
+path = "src/bin/test.rs"

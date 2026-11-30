@@ -23,7 +23,7 @@ extern crate alloc;
 extern crate coreutils;
 
 use bazzulto_system::raw;
-use coreutils::{args, write_stderr};
+use coreutils::{args, c_path, target_status, write_error, write_stderr};
 
 // ---------------------------------------------------------------------------
 // Symbolic mode parsing  (chmod mode operand — POSIX §chmod DESCRIPTION)
@@ -142,55 +142,16 @@ fn parse_mode(mode_str: &str) -> Option<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// errno helpers
-// ---------------------------------------------------------------------------
-
-const EEXIST: i64 = -17;
-const ENOENT: i64 = -2;
-
-fn write_errno_message(prefix: &str, path: &str, errno: i64) {
-    write_stderr(prefix);
-    write_stderr(path);
-    write_stderr(": ");
-    let msg = match errno {
-        -1  => "Operation not permitted",
-        -2  => "No such file or directory",
-        -13 => "Permission denied",
-        -17 => "File exists",
-        -20 => "Not a directory",
-        -22 => "Invalid argument",
-        -28 => "No space left on device",
-        -36 => "File name too long",
-        _   => "Error",
-    };
-    write_stderr(msg);
-    write_stderr("\n");
-}
-
-// ---------------------------------------------------------------------------
 // Directory creation helpers
 // ---------------------------------------------------------------------------
 
-/// Check whether `path` already names an existing directory.
-/// Opens the path, calls fd-based fstat, checks S_IFDIR in the mode field.
-fn is_existing_directory(path: &str) -> bool {
-    let mut path_buf = [0u8; 512];
-    let path_len = path.len().min(511);
-    path_buf[..path_len].copy_from_slice(&path.as_bytes()[..path_len]);
-    let fd = raw::raw_open(path_buf.as_ptr(), 0, 0);
-    if fd < 0 {
-        return false;
+/// mkdir(2), then chmod(2) when -m asked for a mode the umask must not trim.
+fn make_directory(path: &str, mode: u32, exact_mode: bool) -> i64 {
+    let result = raw::raw_mkdir(c_path(path).as_ptr(), mode);
+    if result == 0 && exact_mode {
+        return raw::raw_chmod(c_path(path).as_ptr(), mode);
     }
-    // 128-byte Linux stat64 struct: mode at offset 16 (u32).
-    let mut stat_buf = [0u8; 128];
-    let ret = raw::raw_fstat(fd as i32, stat_buf.as_mut_ptr());
-    raw::raw_close(fd as i32);
-    if ret < 0 {
-        return false;
-    }
-    let mode = u32::from_le_bytes(stat_buf[16..20].try_into().unwrap_or([0; 4]));
-    // S_IFDIR = 0x4000 (POSIX / Linux stat.h).
-    (mode & 0xF000) == 0x4000
+    result
 }
 
 /// Create all missing intermediate components of `path`, then create `path`
@@ -198,7 +159,7 @@ fn is_existing_directory(path: &str) -> bool {
 /// `(S_IWUSR | S_IXUSR | ~umask) & 0777` per POSIX.
 ///
 /// Returns true on success (or if `path` already exists as a directory).
-fn make_with_parents(path: &str, final_mode: u32) -> bool {
+fn make_with_parents(path: &str, final_mode: u32, exact_mode: bool) -> bool {
     // Get the current umask so we can compute intermediate mode.
     // raw_umask(mask) sets the mask and returns the previous one.
     // Set to itself by reading, then restoring — standard trick.
@@ -228,32 +189,19 @@ fn make_with_parents(path: &str, final_mode: u32) -> bool {
             }
         };
 
-        let mut component_buf = [0u8; 512];
-        let component_len = component.len().min(511);
-        component_buf[..component_len].copy_from_slice(&component.as_bytes()[..component_len]);
         let ret = if is_final {
-            raw::raw_mkdir(component_buf.as_ptr(), final_mode)
+            make_directory(component, final_mode, exact_mode)
         } else {
-            raw::raw_mkdir(component_buf.as_ptr(), inter_mode)
+            raw::raw_mkdir(c_path(component).as_ptr(), inter_mode)
         };
 
-        if ret < 0 && ret != EEXIST {
-            // For intermediate components, ENOENT means a non-directory
-            // component is in the path — that's a real error.
-            write_errno_message("mkdir: cannot create directory '", component, ret);
+        // An existing directory is fine, whatever errno its parent gave
+        // (EEXIST, or EACCES when the parent is not writable).
+        if ret < 0 && !target_status(component).map_or(false, |status| status.is_directory()) {
+            write_error("mkdir", component, ret);
             return false;
         }
-
         if is_final {
-            // If final component already existed as a dir, POSIX -p says
-            // silently ignore it.
-            if ret == EEXIST && is_existing_directory(component) {
-                return true;
-            }
-            if ret == EEXIST {
-                write_errno_message("mkdir: cannot create directory '", path, ret);
-                return false;
-            }
             return true;
         }
 
@@ -356,16 +304,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
 
     for &dir in &operands {
         if create_parents {
-            if !make_with_parents(dir, mode) {
+            if !make_with_parents(dir, mode, mode_set) {
                 any_error = true;
             }
         } else {
-            let mut dir_buf = [0u8; 512];
-            let dir_len = dir.len().min(511);
-            dir_buf[..dir_len].copy_from_slice(&dir.as_bytes()[..dir_len]);
-            let ret = raw::raw_mkdir(dir_buf.as_ptr(), mode);
+            let ret = make_directory(dir, mode, mode_set);
             if ret < 0 {
-                write_errno_message("mkdir: cannot create directory '", dir, ret);
+                write_error("mkdir", dir, ret);
                 any_error = true;
             }
         }

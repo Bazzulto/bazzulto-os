@@ -21,9 +21,9 @@
 extern crate alloc;
 extern crate coreutils;
 
-use alloc::string::String;
+use alloc::format;
 use bazzulto_system::raw;
-use coreutils::{args, open_file, read_fd_to_end, read_stdin_to_end, write_stdout, write_stderr};
+use coreutils::{args, parse_options, read_file, read_input, write_error, write_stdout};
 
 // ---------------------------------------------------------------------------
 // CRC table — reproduced verbatim from POSIX.1-2024 §cksum normative model.
@@ -119,45 +119,6 @@ fn compute_posix_crc32(data: &[u8]) -> u32 {
 }
 
 // ---------------------------------------------------------------------------
-// Output helpers
-// ---------------------------------------------------------------------------
-
-/// Format a u64 as decimal into a stack buffer and return a &str.
-fn format_u64(value: u64, buffer: &mut [u8; 24]) -> &str {
-    if value == 0 {
-        buffer[23] = b'0';
-        return core::str::from_utf8(&buffer[23..]).unwrap_or("0");
-    }
-    let mut position = 24usize;
-    let mut remaining = value;
-    while remaining > 0 {
-        position -= 1;
-        buffer[position] = b'0' + (remaining % 10) as u8;
-        remaining /= 10;
-    }
-    core::str::from_utf8(&buffer[position..]).unwrap_or("0")
-}
-
-/// Print one cksum result line.
-///
-/// Format with pathname:  "%u %d %s\n"
-/// Format without pathname (stdin): "%u %d\n"
-fn print_cksum_result(checksum: u32, octet_count: usize, pathname: Option<&str>) {
-    let mut checksum_buffer = [0u8; 24];
-    let mut count_buffer = [0u8; 24];
-
-    write_stdout(format_u64(checksum as u64, &mut checksum_buffer));
-    write_stdout(" ");
-    write_stdout(format_u64(octet_count as u64, &mut count_buffer));
-
-    if let Some(name) = pathname {
-        write_stdout(" ");
-        write_stdout(name);
-    }
-    write_stdout("\n");
-}
-
-// ---------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------
 
@@ -165,38 +126,28 @@ fn print_cksum_result(checksum: u32, octet_count: usize, pathname: Option<&str>)
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
     let arguments = args();
-    let file_operands: alloc::vec::Vec<&str> =
-        arguments[1..].iter().map(|s| s.as_str()).collect();
-
-    let mut all_succeeded = true;
-
-    if file_operands.is_empty() {
-        // No file operands: read stdin, omit pathname from output.
-        let data = read_stdin_to_end();
-        let checksum = compute_posix_crc32(&data);
-        print_cksum_result(checksum, data.len(), None);
-    } else {
-        for &path in &file_operands {
-            match open_file(path) {
-                Ok(fd) => {
-                    let data = read_fd_to_end(fd);
-                    raw::raw_close(fd);
-                    let checksum = compute_posix_crc32(&data);
-                    print_cksum_result(checksum, data.len(), Some(path));
-                }
-                Err(errno) => {
-                    write_stderr("cksum: ");
-                    write_stderr(path);
-                    write_stderr(": ");
-                    write_stderr(coreutils::strerror(errno));
-                    write_stderr("\n");
-                    all_succeeded = false;
-                }
+    let (_, operands) = parse_options("cksum", &arguments, "", "usage: cksum [file...]", 1);
+    let mut exit_code = 0;
+    if operands.is_empty() {
+        // Standard input: the pathname and its leading space are omitted.
+        match read_input("-") {
+            Ok(data) => write_stdout(&format!("{} {}\n", compute_posix_crc32(&data), data.len())),
+            Err(errno) => {
+                write_error("cksum", "standard input", errno);
+                exit_code = 1;
             }
         }
     }
-
-    raw::raw_exit(if all_succeeded { 0 } else { 1 })
+    for path in operands {
+        match read_file(path) {
+            Ok(data) => write_stdout(&format!("{} {} {}\n", compute_posix_crc32(&data), data.len(), path)),
+            Err(errno) => {
+                write_error("cksum", path, errno);
+                exit_code = 1;
+            }
+        }
+    }
+    raw::raw_exit(exit_code)
 }
 
 #[panic_handler]

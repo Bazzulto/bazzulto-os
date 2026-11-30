@@ -1,80 +1,51 @@
+// POSIX — tee [-a] [file...]
+//
+// Copy standard input to standard output and to each file; -a appends.
+
 #![no_std]
 #![no_main]
 extern crate alloc;
 extern crate coreutils;
 
+use alloc::vec::Vec;
 use bazzulto_system::raw;
-use coreutils::{args, write_stderr};
+use coreutils::{args, c_path, parse_options, read_chunks, write_all, write_error, O_APPEND, O_CREAT, O_TRUNC, O_WRONLY};
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
-    let _ = argc;
-
     let arguments = args();
+    let (options, operands) = parse_options("tee", &arguments, "a", "usage: tee [-a] [file...]", 1);
+    let flags = O_WRONLY | O_CREAT | if options.is_empty() { O_TRUNC } else { O_APPEND };
 
-    // Parse: tee [-a] [file...]
-    let mut append = false;
-    let mut file_start = 1usize;
-    if arguments.get(1).map(|s| s.as_str()) == Some("-a") {
-        append = true;
-        file_start = 2;
-    }
-
-    // Open output files.
-    let mut file_fds: [i32; 16] = [-1; 16];
-    let mut file_count = 0usize;
-
-    for file_path in &arguments[file_start..] {
-        if file_count >= 16 {
-            write_stderr("tee: too many files (max 16)\n");
-            break;
-        }
-        let mut file_path_buf = [0u8; 512];
-        let file_path_len = file_path.len().min(511);
-        file_path_buf[..file_path_len].copy_from_slice(&file_path.as_bytes()[..file_path_len]);
-        let fd = if append {
-            // O_WRONLY|O_CREAT|O_APPEND = 1|0x40|0x400
-            raw::raw_open(file_path_buf.as_ptr(), 1 | 0x40 | 0x400, 0o666)
-        } else {
-            raw::raw_creat(file_path_buf.as_ptr(), 0o666)
-        };
+    let mut exit_code = 0;
+    let mut outputs: Vec<(i32, &str)> = alloc::vec![(1, "standard output")];
+    for path in operands {
+        let fd = raw::raw_open(c_path(path).as_ptr(), flags, 0o666);
         if fd < 0 {
-            write_stderr("tee: cannot open: ");
-            write_stderr(file_path.as_str());
-            write_stderr("\n");
+            write_error("tee", path, fd);
+            exit_code = 1;
         } else {
-            file_fds[file_count] = fd as i32;
-            file_count += 1;
+            outputs.push((fd as i32, path));
         }
     }
-
-    // Read stdin, write to stdout and all files.
-    let mut buffer = [0u8; 4096];
-    loop {
-        let bytes_read = raw::raw_read(0, buffer.as_mut_ptr(), buffer.len());
-        if bytes_read <= 0 {
-            break;
-        }
-        let count = bytes_read as usize;
-        // Write to stdout.
-        raw::raw_write(1, buffer.as_ptr(), count);
-        // Write to each file.
-        for i in 0..file_count {
-            if file_fds[i] >= 0 {
-                raw::raw_write(file_fds[i], buffer.as_ptr(), count);
+    let read_result = read_chunks(0, |chunk| {
+        // An output that fails is reported once and dropped.
+        outputs.retain(|&(fd, name)| match write_all(fd, chunk) {
+            Ok(()) => true,
+            Err(errno) => {
+                write_error("tee", name, errno);
+                exit_code = 1;
+                false
             }
-        }
+        });
+        true
+    });
+    if let Err(errno) = read_result {
+        write_error("tee", "standard input", errno);
+        exit_code = 1;
     }
-
-    // Close all output files.
-    for i in 0..file_count {
-        if file_fds[i] >= 0 {
-            raw::raw_close(file_fds[i]);
-        }
-    }
-
-    raw::raw_exit(0)
+    raw::raw_exit(exit_code)
 }
 
 #[panic_handler]

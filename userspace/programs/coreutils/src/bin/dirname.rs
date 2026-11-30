@@ -1,29 +1,40 @@
+// POSIX — dirname string
+//
+// Print the directory portion of a pathname.
+
 #![no_std]
 #![no_main]
 extern crate alloc;
 extern crate coreutils;
 
 use bazzulto_system::raw;
-use coreutils::{args, write_stdout, die};
+use coreutils::{args, die, parse_options, write_stdout};
+
+const USAGE: &str = "usage: dirname string";
+
+fn dirname(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return if path.is_empty() { "." } else { "/" };
+    }
+    match trimmed.rfind('/') {
+        None => ".",
+        Some(index) => match trimmed[..index].trim_end_matches('/') {
+            "" => "/",
+            parent => parent,
+        },
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
     let arguments = args();
-    if arguments.len() < 2 {
-        die("usage: dirname <path>");
+    let (_, operands) = parse_options("dirname", &arguments, "", USAGE, 1);
+    if operands.len() != 1 {
+        die(USAGE);
     }
-    let path = &arguments[1];
-    let result = if let Some(slash_pos) = path.rfind('/') {
-        if slash_pos == 0 {
-            "/"
-        } else {
-            &path[..slash_pos]
-        }
-    } else {
-        "."
-    };
-    write_stdout(result);
+    write_stdout(dirname(operands[0]));
     write_stdout("\n");
     raw::raw_exit(0)
 }

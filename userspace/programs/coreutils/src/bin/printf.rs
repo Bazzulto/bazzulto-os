@@ -40,7 +40,7 @@ extern crate coreutils;
 use alloc::string::String;
 use alloc::vec::Vec;
 use bazzulto_system::raw;
-use coreutils::{args, write_stdout, write_stderr};
+use coreutils::{args, write_stderr, write_stdout};
 
 // ---------------------------------------------------------------------------
 // Backslash-escape processing (format string escapes and %b argument escapes)
@@ -66,7 +66,7 @@ fn process_escape(bytes: &[u8], pos: usize, allow_c: bool) -> (u32, usize) {
         b'v'  => (0x0B, 1),
         b'c'  => {
             if allow_c { (0x100, 1) } // '\c' stop sentinel
-            else       { (0x101, 1) } // unknown in format string context
+            else       { (0x101, 0) } // unknown in format string context
         }
         b'0' if allow_c => {
             // \0ddd — zero followed by up to three octal digits.
@@ -106,42 +106,14 @@ fn process_escape(bytes: &[u8], pos: usize, allow_c: bool) -> (u32, usize) {
     }
 }
 
-/// Expand backslash escapes in a format string into `out`.
-/// Returns false if a '\c' sentinel was encountered (stop printing).
-fn expand_format_escapes(s: &str, out: &mut String) -> bool {
-    let bytes = s.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        if bytes[pos] != b'\\' {
-            out.push(bytes[pos] as char);
-            pos += 1;
-            continue;
-        }
-        pos += 1; // past '\'
-        let (value, consumed) = process_escape(bytes, pos, false);
-        pos += consumed;
-        if value == 0x101 {
-            // Unknown escape: output '\' then the char literally.
-            out.push('\\');
-            if consumed == 0 && pos < bytes.len() {
-                out.push(bytes[pos] as char);
-                pos += 1;
-            }
-        } else {
-            out.push(value as u8 as char);
-        }
-    }
-    true
-}
-
 /// Expand %b argument: like format escapes but '\c' is supported and causes
 /// printing to stop. Returns false if '\c' was encountered.
-fn expand_b_escapes(s: &str, out: &mut String) -> bool {
+fn expand_b_escapes(s: &str, out: &mut Vec<u8>) -> bool {
     let bytes = s.as_bytes();
     let mut pos = 0usize;
     while pos < bytes.len() {
         if bytes[pos] != b'\\' {
-            out.push(bytes[pos] as char);
+            out.push(bytes[pos]);
             pos += 1;
             continue;
         }
@@ -151,13 +123,13 @@ fn expand_b_escapes(s: &str, out: &mut String) -> bool {
         match value {
             0x100 => return false, // '\c' — stop
             0x101 => {
-                out.push('\\');
+                out.push(b'\\');
                 if consumed == 0 && pos < bytes.len() {
-                    out.push(bytes[pos] as char);
+                    out.push(bytes[pos]);
                     pos += 1;
                 }
             }
-            v => out.push(v as u8 as char),
+            v => out.push(v as u8),
         }
     }
     true
@@ -288,19 +260,19 @@ fn format_uint_into(mut value: u64, base: u64, upper: bool, buf: &mut [u8; 66]) 
 // ---------------------------------------------------------------------------
 
 fn push_padded(
-    out: &mut String,
-    s: &str,
+    out: &mut Vec<u8>,
+    s: &[u8],
     width: usize,
     left_align: bool,
-    pad_char: char,
+    pad_char: u8,
 ) {
     let len = s.len();
     if !left_align && len < width {
         for _ in 0..(width - len) { out.push(pad_char); }
     }
-    out.push_str(s);
+    out.extend_from_slice(s);
     if left_align && len < width {
-        for _ in 0..(width - len) { out.push(' '); }
+        for _ in 0..(width - len) { out.push(b' '); }
     }
 }
 
@@ -398,7 +370,7 @@ fn format_once(
     format: &str,
     format_args: &[String],
     sequential_arg: &mut usize,
-    out: &mut String,
+    out: &mut Vec<u8>,
     had_error: &mut bool,
 ) -> bool {
     let bytes = format.as_bytes();
@@ -410,19 +382,19 @@ fn format_once(
             let (value, consumed) = process_escape(bytes, pos, false);
             pos += consumed;
             if value == 0x101 {
-                out.push('\\');
+                out.push(b'\\');
                 if consumed == 0 && pos < bytes.len() {
-                    out.push(bytes[pos] as char);
+                    out.push(bytes[pos]);
                     pos += 1;
                 }
             } else {
-                out.push(value as u8 as char);
+                out.push(value as u8);
             }
             continue;
         }
 
         if bytes[pos] != b'%' {
-            out.push(bytes[pos] as char);
+            out.push(bytes[pos]);
             pos += 1;
             continue;
         }
@@ -430,7 +402,7 @@ fn format_once(
 
         // Handle '%%' immediately.
         if pos < bytes.len() && bytes[pos] == b'%' {
-            out.push('%');
+            out.push(b'%');
             pos += 1;
             continue;
         }
@@ -440,7 +412,7 @@ fn format_once(
             Some(s) => s,
             None => {
                 // Invalid — output '%' literally and continue.
-                out.push('%');
+                out.push(b'%');
                 continue;
             }
         };
@@ -457,47 +429,33 @@ fn format_once(
             idx
         };
 
-        // Get the argument string (or empty/zero placeholder if missing).
-        let arg_str: &str = format_args.get(arg_idx).map(|s| s.as_str()).unwrap_or("");
+        // POSIX: a missing argument is the empty string or zero.
+        let argument = format_args.get(arg_idx).map(|s| s.as_str());
+        let arg_str: &str = argument.unwrap_or("");
+        let integer = || match argument {
+            Some(text) => parse_integer(text),
+            None => (0, false),
+        };
 
         match spec.specifier {
             b's' => {
-                let s = if let Some(prec) = spec.precision {
-                    // Precision limits the number of bytes written.
-                    let end = arg_str.len().min(prec);
-                    // Snap to a valid char boundary.
-                    let end = (0..=end).rev()
-                        .find(|&i| arg_str.is_char_boundary(i))
-                        .unwrap_or(0);
-                    &arg_str[..end]
-                } else {
-                    arg_str
-                };
-                push_padded(out, s, spec.width, spec.left_align, ' ');
+                // Precision limits the number of bytes written.
+                let end = arg_str.len().min(spec.precision.unwrap_or(usize::MAX));
+                push_padded(out, &arg_str.as_bytes()[..end], spec.width, spec.left_align, b' ');
             }
             b'b' => {
-                let mut expanded = String::new();
+                let mut expanded: Vec<u8> = Vec::new();
                 let stop = !expand_b_escapes(arg_str, &mut expanded);
-                let s = if let Some(prec) = spec.precision {
-                    let end = expanded.len().min(prec);
-                    let end = (0..=end).rev()
-                        .find(|&i| expanded.is_char_boundary(i))
-                        .unwrap_or(0);
-                    String::from(&expanded[..end])
-                } else {
-                    expanded.clone()
-                };
-                push_padded(out, &s, spec.width, spec.left_align, ' ');
+                let end = expanded.len().min(spec.precision.unwrap_or(usize::MAX));
+                push_padded(out, &expanded[..end], spec.width, spec.left_align, b' ');
                 if stop { return true; }
             }
             b'c' => {
-                let ch = arg_str.bytes().next().unwrap_or(0);
-                let ch_buf = [ch];
-                let s = core::str::from_utf8(&ch_buf).unwrap_or("");
-                push_padded(out, s, spec.width, spec.left_align, ' ');
+                let end = arg_str.len().min(1);
+                push_padded(out, &arg_str.as_bytes()[..end], spec.width, spec.left_align, b' ');
             }
             b'd' | b'i' => {
-                let (value, error) = parse_integer(arg_str);
+                let (value, error) = integer();
                 if error { *had_error = true; }
                 let mut buf = [0u8; 66];
                 let abs_val = if value < 0 {
@@ -518,11 +476,11 @@ fn format_once(
                 if let Some(s) = sign { num_str.push(s); }
                 for _ in digits.len()..min_digits { num_str.push('0'); }
                 num_str.push_str(digits);
-                let pad = if spec.zero_pad && spec.precision.is_none() { '0' } else { ' ' };
-                push_padded(out, &num_str, spec.width, spec.left_align, pad);
+                let pad = if spec.zero_pad && spec.precision.is_none() { b'0' } else { b' ' };
+                push_padded(out, num_str.as_bytes(), spec.width, spec.left_align, pad);
             }
             b'u' => {
-                let (value, error) = parse_integer(arg_str);
+                let (value, error) = integer();
                 if error { *had_error = true; }
                 let uval = value as u64;
                 let mut buf = [0u8; 66];
@@ -532,11 +490,11 @@ fn format_once(
                 let mut num_str = String::new();
                 for _ in digits.len()..min_digits { num_str.push('0'); }
                 num_str.push_str(digits);
-                let pad = if spec.zero_pad && spec.precision.is_none() { '0' } else { ' ' };
-                push_padded(out, &num_str, spec.width, spec.left_align, pad);
+                let pad = if spec.zero_pad && spec.precision.is_none() { b'0' } else { b' ' };
+                push_padded(out, num_str.as_bytes(), spec.width, spec.left_align, pad);
             }
             b'o' => {
-                let (value, error) = parse_integer(arg_str);
+                let (value, error) = integer();
                 if error { *had_error = true; }
                 let uval = value as u64;
                 let mut buf = [0u8; 66];
@@ -546,12 +504,12 @@ fn format_once(
                 let mut num_str = String::new();
                 for _ in digits.len()..min_digits { num_str.push('0'); }
                 num_str.push_str(digits);
-                let pad = if spec.zero_pad && spec.precision.is_none() { '0' } else { ' ' };
-                push_padded(out, &num_str, spec.width, spec.left_align, pad);
+                let pad = if spec.zero_pad && spec.precision.is_none() { b'0' } else { b' ' };
+                push_padded(out, num_str.as_bytes(), spec.width, spec.left_align, pad);
             }
             b'x' | b'X' => {
                 let upper = spec.specifier == b'X';
-                let (value, error) = parse_integer(arg_str);
+                let (value, error) = integer();
                 if error { *had_error = true; }
                 let uval = value as u64;
                 let mut buf = [0u8; 66];
@@ -561,13 +519,13 @@ fn format_once(
                 let mut num_str = String::new();
                 for _ in digits.len()..min_digits { num_str.push('0'); }
                 num_str.push_str(digits);
-                let pad = if spec.zero_pad && spec.precision.is_none() { '0' } else { ' ' };
-                push_padded(out, &num_str, spec.width, spec.left_align, pad);
+                let pad = if spec.zero_pad && spec.precision.is_none() { b'0' } else { b' ' };
+                push_padded(out, num_str.as_bytes(), spec.width, spec.left_align, pad);
             }
             _ => {
                 // Unknown specifier — output '%' + the char.
-                out.push('%');
-                out.push(spec.specifier as char);
+                out.push(b'%');
+                out.push(spec.specifier);
             }
         }
     }
@@ -597,30 +555,25 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
         .collect();
 
     let mut had_error = false;
-    let mut output = String::new();
+    let mut output: Vec<u8> = Vec::new();
 
-    if format_args.is_empty() {
-        // No arguments: process format once (escape sequences only).
-        expand_format_escapes(format, &mut output);
-    } else {
-        // Reuse format until all arguments are consumed.
-        let mut sequential_arg = 0usize;
-        loop {
-            let stop = format_once(
-                format,
-                &format_args,
-                &mut sequential_arg,
-                &mut output,
-                &mut had_error,
-            );
-            if stop { break; }
-            // Stop reusing when all sequential arguments have been consumed
-            // and there are no numbered-argument specs that could consume more.
-            if sequential_arg >= format_args.len() { break; }
-        }
+    // Reuse the format until all arguments are consumed.
+    let mut sequential_arg = 0usize;
+    loop {
+        let consumed_before = sequential_arg;
+        let stop = format_once(
+            format,
+            &format_args,
+            &mut sequential_arg,
+            &mut output,
+            &mut had_error,
+        );
+        // A format that consumes no argument would repeat forever.
+        if stop || sequential_arg >= format_args.len() || sequential_arg == consumed_before { break; }
     }
 
-    write_stdout(&output);
+    // Arguments hold non-UTF-8 bytes in their text form; turn them back into bytes.
+    write_stdout(&bazzulto_system::name_bytes::decode_name_bytes(&output));
     raw::raw_exit(if had_error { 1 } else { 0 });
 }
 

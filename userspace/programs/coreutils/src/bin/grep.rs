@@ -1,67 +1,114 @@
+// POSIX — grep [-EFcHhilnqsvwx] [-e pattern]... [pattern] [file...]
+//
+// Print the lines that match any of the patterns (basic regular expressions
+// unless -E or -F; a pattern with newlines is one pattern per line).
+//   -E  extended regex    -F  fixed strings     -i  ignore case
+//   -v  non-matching      -w  whole words       -x  whole lines
+//   -c  count lines       -l  file names only   -n  line numbers
+//   -q  no output         -s  no file errors    -H/-h  force/omit file names
+// Exit status: 0 a line was selected, 1 none was, 2 an error occurred.
+
 #![no_std]
 #![no_main]
 extern crate alloc;
 extern crate coreutils;
 
+use alloc::format;
+use alloc::vec::Vec;
 use bazzulto_system::raw;
-use coreutils::{args, read_file_or_stdin, lines_from_bytes, write_stdout, die};
-use alloc::string::String;
+use coreutils::regex::{Options, Regex};
+use coreutils::{args, parse_options, read_input, split_lines, write_bytes_stdout, write_error, write_stderr};
+
+const USAGE: &str = "usage: grep [-EFcHhilnqsvwx] [-e pattern]... [pattern] [file...]";
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
     let arguments = args();
-
-    let mut invert = false;
-    let mut case_insensitive = false;
-    let mut remaining: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
-
-    for arg in &arguments[1..] {
-        match arg.as_str() {
-            "-v" => invert = true,
-            "-i" => case_insensitive = true,
-            "-vi" | "-iv" => { invert = true; case_insensitive = true; }
-            other => remaining.push(other),
+    let (options, mut operands) = parse_options("grep", &arguments, "EFcHhilnqsvwxe:", USAGE, 2);
+    let has = |flag: char| options.iter().any(|(option, _)| *option == flag);
+    let mut patterns: Vec<&[u8]> = options.iter().filter(|(flag, _)| *flag == 'e').map(|(_, value)| value.as_bytes()).collect();
+    if patterns.is_empty() {
+        if operands.is_empty() {
+            write_stderr(&format!("{}\n", USAGE));
+            raw::raw_exit(2);
         }
+        patterns.push(operands.remove(0).as_bytes());
     }
-
-    if remaining.is_empty() {
-        die("usage: grep [-v] [-i] <pattern> [file]");
-    }
-    let pattern = remaining[0];
-    let path = remaining.get(1).copied();
-
-    let pattern_lower: String = if case_insensitive {
-        pattern.chars().flat_map(|c| c.to_lowercase()).collect()
-    } else {
-        String::new()
+    let patterns: Vec<&[u8]> = patterns.iter().flat_map(|pattern| pattern.split(|&byte| byte == b'\n')).collect();
+    let regex_options = Options {
+        extended: has('E'),
+        fixed: has('F'),
+        ignore_case: has('i'),
+        whole_word: has('w'),
+        whole_line: has('x'),
     };
-    let effective_pattern = if case_insensitive { pattern_lower.as_str() } else { pattern };
-
-    let data = read_file_or_stdin(path).unwrap_or_default();
-    let lines = lines_from_bytes(&data);
-    let mut matched = false;
-
-    for line in &lines {
-        let haystack: String = if case_insensitive {
-            line.chars().flat_map(|c| c.to_lowercase()).collect()
-        } else {
-            String::new()
-        };
-        let effective_line = if case_insensitive { haystack.as_str() } else { line };
-        let contains = effective_line.contains(effective_pattern);
-        let print = if invert { !contains } else { contains };
-        if print {
-            write_stdout(line);
-            write_stdout("\n");
-            matched = true;
-        }
+    let regex = Regex::compile_with(&patterns, regex_options).unwrap_or_else(|message| {
+        write_stderr(&format!("grep: {}\n", message));
+        raw::raw_exit(2)
+    });
+    let (invert, count_only, names_only, quiet, numbered) = (has('v'), has('c'), has('l'), has('q'), has('n'));
+    if operands.is_empty() {
+        operands.push("-");
     }
+    // The last of -H and -h wins; by default only several files get a prefix.
+    let show_names = match options.iter().rev().find(|(flag, _)| *flag == 'H' || *flag == 'h') {
+        Some(('H', _)) => true,
+        Some(_) => false,
+        None => operands.len() > 1,
+    };
 
-    raw::raw_exit(if matched { 0 } else { 1 })
+    let mut selected_any = false;
+    let mut failed = false;
+    for path in &operands {
+        let data = match read_input(path) {
+            Ok(data) => data,
+            Err(errno) => {
+                if !has('s') {
+                    write_error("grep", path, errno);
+                }
+                failed = true;
+                continue;
+            }
+        };
+        let name = if *path == "-" { "(standard input)" } else { path };
+        let mut output: Vec<u8> = Vec::new();
+        let mut count = 0;
+        for (index, line) in split_lines(&data).iter().enumerate() {
+            if regex.find_at(line, 0).is_some() == invert {
+                continue;
+            }
+            count += 1;
+            if quiet {
+                raw::raw_exit(0);
+            }
+            if names_only {
+                break;
+            }
+            if count_only {
+                continue;
+            }
+            if show_names {
+                output.extend_from_slice(format!("{}:", name).as_bytes());
+            }
+            if numbered {
+                output.extend_from_slice(format!("{}:", index + 1).as_bytes());
+            }
+            output.extend_from_slice(line);
+            output.push(b'\n');
+        }
+        if names_only && count > 0 {
+            output.extend_from_slice(format!("{}\n", name).as_bytes());
+        } else if count_only {
+            output.extend_from_slice(if show_names { format!("{}:{}\n", name, count) } else { format!("{}\n", count) }.as_bytes());
+        }
+        selected_any |= count > 0;
+        write_bytes_stdout(&output);
+    }
+    raw::raw_exit(if failed { 2 } else if selected_any { 0 } else { 1 })
 }
 
 #[panic_handler]
 fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
-    raw::raw_exit(1)
+    raw::raw_exit(2)
 }

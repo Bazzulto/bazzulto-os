@@ -25,7 +25,7 @@ extern crate coreutils;
 
 use bazzulto_system::raw;
 use bazzulto_io::getmounts;
-use coreutils::{args, write_stdout, write_stderr};
+use coreutils::{args, die, write_stdout, write_stderr};
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
@@ -71,7 +71,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
         raw::raw_exit(1);
     }
 
-    let mounts = getmounts();
+    let mounts = getmounts().unwrap_or_else(|_| die("df: cannot read the mount table"));
 
     if mounts.is_empty() {
         write_stderr("df: no mounted filesystems reported by kernel\n");

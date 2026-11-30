@@ -5,6 +5,8 @@
 //
 // Synopsis:
 //   basename string [suffix]
+//   basename -a [-s suffix] string...      (GNU: every operand is a string)
+//   basename -s suffix string...
 //
 // Algorithm (POSIX §steps 1–6):
 //   1. Null string → unspecified; we return '.'.
@@ -21,25 +23,39 @@ extern crate coreutils;
 
 use alloc::string::String;
 use bazzulto_system::raw;
-use coreutils::{args, write_stderr, write_stdout};
+use coreutils::{args, parse_options, write_stderr, write_stdout};
+
+const USAGE: &str = "usage: basename string [suffix] | basename [-a] [-s suffix] string...";
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
     let arguments = args();
-
-    if arguments.len() < 2 {
-        write_stderr("basename: missing operand\n");
-        write_stderr("usage: basename string [suffix]\n");
+    let (options, operands) = parse_options("basename", &arguments, "as:", USAGE, 1);
+    let mut suffix: Option<&str> = None;
+    let mut every_operand = false;
+    for (flag, value) in options {
+        if flag == 's' {
+            suffix = Some(value);
+        }
+        every_operand = true;
+    }
+    if operands.is_empty() || (!every_operand && operands.len() > 2) {
+        write_stderr(if operands.is_empty() { "basename: missing operand\n" } else { "basename: extra operand\n" });
+        write_stderr(USAGE);
+        write_stderr("\n");
         raw::raw_exit(1);
     }
-
-    let input = arguments[1].as_str();
-    let suffix = arguments.get(2).map(|s| s.as_str());
-
-    let result = basename(input, suffix);
-    write_stdout(&result);
-    write_stdout("\n");
+    let strings = if every_operand {
+        &operands[..]
+    } else {
+        suffix = operands.get(1).copied();
+        &operands[..1]
+    };
+    for input in strings {
+        write_stdout(&basename(input, suffix));
+        write_stdout("\n");
+    }
     raw::raw_exit(0)
 }
 
