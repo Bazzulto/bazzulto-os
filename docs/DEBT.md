@@ -1,319 +1,283 @@
-# Bazzulto OS — Deuda Técnica
+# Bazzulto OS — Deuda técnica
 
-Documento de deuda técnica activa. Documenta únicamente lo pendiente de implementar.
-Lo ya implementado no se registra aquí.
+Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
+`docs/debts/` son históricos y este archivo manda cuando se contradicen.
 
-**Actualizado:** 2026-04-13 (post-v1.0)
-
----
-
-## Bloque 1 — Syscalls y comportamiento parcialmente implementado
-
-### 1a. `chmod` / `chown` / `fchmod` / `fchown` — stubs
-
-Retornan 0 sin hacer nada. Requieren almacenamiento de `owner_uid`/`owner_gid` por
-inode. FAT32 no tiene soporte nativo de permisos POSIX en disco. BAFS puede
-implementarlo como extended attribute.
-
-**Prerequisito:** BAFS como filesystem oficial (post-v1.0), o xattrs en FAT32.
-
-### 1b. `CLOCK_REALTIME` retorna tiempo monotónico
-
-`clock_gettime(CLOCK_REALTIME)` devuelve `CNTPCT_EL0`-derived ticks en lugar del
-tiempo de pared real. El PL031 RTC está inicializado pero su valor no se usa como
-base para `CLOCK_REALTIME`.
-
-**Fix:** Leer el RTC en boot (`pl031_read()`), almacenar `wall_clock_base_seconds`,
-y sumar el offset monotónico en `sys_clock_gettime` para `CLOCK_ID == 0`.
-
-**Archivo:** `syscall/mod.rs` (clock_gettime), `hal/pl031_rtc.rs`.
-
-### 1c. `MAP_SHARED` file-backed — stub
-
-`sys_mmap` con `MAP_SHARED | fd` cae en el path de `MAP_PRIVATE`. Dos procesos
-que mapeen el mismo inode con `MAP_SHARED` no verán escrituras del otro.
-
-**Fix:** Implementar `FileBackedSharedPageRegistry` keyed por `(inode_id, page_index)`.
-En fork, páginas `MAP_SHARED` no se marcan CoW — se reutiliza la misma página física.
-
-**Archivos:** `process/mod.rs` (MmapBacking::SharedFile variant), `memory/mod.rs`
-(page fault handler), `scheduler/mod.rs` (fork).
-
-### 1d. FD table compartida en threads
-
-`clone(CLONE_VM | CLONE_THREAD)` copia la FD table en lugar de compartirla. Un
-`close(fd)` en un thread no afecta a los demás threads del mismo proceso.
-
-**Fix:** Envolver `FdTable` en `Arc<SpinLock<FdTable>>`. `fork()` clona el Arc
-(copia independiente). `clone_thread()` clona el puntero (tabla compartida).
-
-**Archivos:** `process/mod.rs`, `scheduler/mod.rs`, `syscall/mod.rs`.
-
-### 1e. `sendmsg` / `recvmsg` SCM_RIGHTS
-
-`sendmsg`/`recvmsg` manejan datos normales pero no `SCM_RIGHTS` (transferencia de
-file descriptors via control message). Requerido por D-Bus, Wayland, ssh-agent.
-
-**Fix:** Parsear `cmsghdr` con `cmsg_type == SCM_RIGHTS`; duplicar cada fd en la
-FD table del receptor. Validar contra `granted_permissions` del receptor
-(requiere Binary Permission Model Tier 2/3).
-
-**Archivos:** `syscall/mod.rs` (sys_sendmsg, sys_recvmsg).
+**Actualizado:** 2026-11-28
 
 ---
 
-## Bloque 2 — Memoria
+## 1. Kernel
 
-### 2a. VMA sigue siendo `Vec`
+### 1.1 `mprotect`: límites
 
-`mmap_regions: Vec<MmapRegion>` tiene un cap implícito y búsqueda O(n). Bajo carga
-con muchos `mmap` / `munmap` esto degrada el rendimiento.
+- Las regiones que `mprotect` parte nunca se vuelven a fusionar.
+- La memoria que mapea el cargador ELF (segmentos del ejecutable principal)
+  no es una región: `mprotect` solo cambia sus páginas ya presentes.
+- Una página `PROT_NONE` se guarda como página solo-kernel; no está
+  verificado cómo la trata la copia CoW de `fork`.
+- SIGSEGV no se ofrece a un handler (ver 1.3), así que un programa no puede
+  recuperarse de un acceso prohibido.
 
-**Fix:** Reemplazar con `BTreeMap<u64, MmapRegion>` keyed por `start_address`.
-Eliminar el límite de 1024 regiones.
+### 1.2 Control de trabajos: límites
 
-**Archivo:** `process/mod.rs`.
+- Solo se detiene el thread que toma la señal, no todo el grupo de threads.
+- Un proceso bloqueado en un punto que no mira `has_actionable_signal`
+  (escritura en pipe, futex, semáforos, colas de mensajes, sockets, FIFO) no
+  se detiene hasta que despierta por otra causa.
+- Un `nanosleep` detenido y continuado vuelve a dormir el tiempo completo, no
+  el que faltaba.
+- `poll` sin descriptores y con timeout termina antes de tiempo (devuelve 0)
+  si llega una señal que se descarta, como SIGCONT a un trabajo que corre;
+  `nanosleep` ya vuelve a dormir en ese caso.
+- No hay grupos huérfanos: SIGTSTP/SIGTTIN/SIGTTOU detienen igual, y nadie
+  recibe SIGHUP + SIGCONT cuando su grupo queda huérfano.
+- Escribir en el terminal desde segundo plano nunca da SIGTTOU (no hay
+  `TOSTOP`), y `tcsetpgrp` desde segundo plano tampoco.
+- `tcsetpgrp`/`tcgetpgrp` ignoran el descriptor: hay un solo terminal, y es
+  el terminal de control de la sesión que llamó a `tcsetpgrp` por última vez.
 
-### 2b. Buddy allocator
+### 1.3 Señales
 
-El allocator físico usa first-fit O(n). Bajo carga real con allocaciones/
-liberaciones frecuentes, la fragmentación crece.
+- El handler recibe solo `signum`: sin `SA_SIGINFO`, y `sa_mask` se ignora.
+- SIGSEGV por fallo de página termina el proceso sin consultar el handler.
+- Igual SIGSYS por una `svc` fuera de la página del vDSO, y SIGBUS, SIGILL o
+  SIGTRAP por las demás excepciones síncronas de EL0 (PC o SP desalineado,
+  instrucción indefinida, `brk`).
+- `ppoll()` de musl pasa un `timespec` a la syscall 49, que espera
+  milisegundos: solo `poll()` y `pause()` la llaman bien. `wordexp()` sigue
+  ejecutando `/bin/sh`, que no existe.
+- Un read de `/dev/tty` (el inode, no el descriptor del terminal) interrumpido
+  por una señal devuelve 0 bytes en vez de `EINTR`; por eso tampoco se
+  reinicia tras una detención (SIGTTIN incluido) y el programa ve fin de
+  archivo.
+- No hay `SA_RESTART`: una llamada interrumpida por un handler siempre
+  devuelve `EINTR`; ahora también la lectura de un pipe.
 
-**Fix:** Buddy allocator binario (12 órdenes, 4 KB–16 MB). Mantener first-fit
-como fallback para rangos no-alineados.
+### 1.4 Threads
 
-**Archivo:** `memory/physical.rs`.
+- `exit()` del líder termina todo el grupo: `pthread_exit()` desde `main` mata
+  a los demás threads.
+- `fork()` / `exec()` desde un thread que no es el líder no están soportados.
+- `clone` con `CLONE_VM` sin `CLONE_THREAD` (`vfork`, `posix_spawn`) copia el
+  espacio de direcciones como `fork` y no suspende al padre (`CLONE_VFORK`):
+  funciona porque musl reporta los errores del hijo por un pipe, pero el
+  hijo no comparte memoria con el padre.
+- `exit_group()` asume que no hay otro thread del grupo en otra CPU (no hay SMP).
+- Futex: clave = dirección virtual sola, y `FUTEX_WAIT` ignora el timeout.
+- Un thread nuevo hereda el estado FP/SIMD que hubiera en la CPU.
+- `pthread_cancel` no interrumpe un thread bloqueado en una llamada: la `svc`
+  está en el vDSO, fuera de `__cp_begin`..`__cp_end` de `__syscall_cp_asm`
+  (y el handler tampoco recibe el contexto, ver 1.3).
 
-### 2c. ASLR entropy pool
+### 1.5 `stat`
 
-`CNTPCT_EL0` como única fuente de entropía para ASLR es predecible bajo ciertas
-condiciones (boot determinístico en VM).
+- Solo Btrfs guarda tiempos. tmpfs, FAT32, devfs y procfs informan 0 y
+  `utimensat` sobre ellos no hace nada.
+- Leer un archivo no actualiza `st_atime` (como `noatime`).
+- `access()` ignora el modo pedido.
+- Los syscalls `*at` solo aceptan `AT_FDCWD` o rutas absolutas.
 
-**Fix:** Pool mezclado de `CNTPCT_EL0 ^ CNTFRQ_EL0 ^ MIDR_EL1 ^ PA_stack_inicial`.
-LFSR Galois de 64 bits tras cada extracción.
+### 1.6 Memoria
 
-**Archivos:** Nuevo `memory/entropy.rs`; usar en `loader/mod.rs`, `process/mod.rs`.
+- `MAP_SHARED` respaldado por archivo se comporta como `MAP_PRIVATE`.
+- `mmap_regions` es un `Vec` (búsqueda lineal, tope implícito).
+- El allocator físico es first-fit.
 
----
+### 1.7 Syscalls que faltan o están limitados
 
-## Bloque 3 — Filesystem
+- No existe `sync`: `sync` hace `fsync` por montaje.
+- `sendmsg`/`recvmsg` con `SCM_RIGHTS` está implementado para un solo `cmsg`
+  y no tiene test.
+- `chmod`/`chown` son no-op en FAT32, tmpfs de dispositivos y BAFS.
+- El sticky bit de un directorio no restringe quién puede borrar en él.
+- Las rutas se copian a un buffer de 512 bytes y los nombres de más de 255
+  bytes se truncan sin error (`ENAMETOOLONG` no existe).
+- El tiempo de CPU se cuenta por tick (10 ms). Las syscalls corren con las
+  IRQ enmascaradas, así que un tick que vence dentro del kernel se cobra al
+  volver a EL0, como tiempo de usuario: `sys` solo mide las esperas con IRQ
+  habilitadas.
+- `st_dev` sale de la dirección del volumen montado; no es estable entre
+  arranques.
 
-### 3d. BAFS: truncate con extent freeing
+### 1.8 Resolución de rutas
 
-`BafsFileInode::truncate()` retorna `NotSupported`. Truncar un archivo no libera
-los extents que ya no son necesarios.
+`resolve_relative` ignora `..` (las llamadas al sistema normalizan la ruta
+antes, pero el destino relativo de un symlink con `..` no se resuelve).
 
-**Archivo:** `fs/bafs_driver.rs`, y el módulo `bafs` del submodule.
+### 1.9 Pila de kernel
 
-### 3e. BAFS como filesystem por defecto
+El kernel no es expropiable: solo se cambia de proceso en un tick tomado en
+EL0 o cuando una syscall bloquea, así que una syscall larga retiene la CPU.
 
-FAT32 sigue siendo el filesystem del sistema. BAFS está soportado como driver
-opcional pero no es el default. Cambiar esto requiere:
-- Herramienta `bafs-mkfs` en userspace para crear imágenes BAFS.
-- Decisión de migración del rootfs.
-
-**Prerequisito:** userspace tooling, no kernel.
-
----
-
-## Bloque 4 — Seguridad y permisos (post-v1.0)
-
-Estos ítems requieren `permissiond` en userspace o componentes aún no disponibles.
-El lado kernel del Binary Permission Model (Tier 1/4, `granted_permissions`,
-`vfs_open` check, `sys_mount` check) está implementado en v1.0.
-
-### 4a. Tier 2 — policy store
-
-`//sys:policy:{sha256}` en `vfs_open()`: verifica política firmada almacenada
-por `permissiond`. Requiere daemon corriendo y protocolo IPC definido.
-
-### 4b. Tier 3 — ELF section + approval prompt
-
-Binarios con `.bazzulto_permissions` ELF section que declaran sus permisos
-explícitamente. Requiere `permissiond` + UI (terminal o gráfica) para el prompt
-de aprobación del usuario.
-
-### 4c. Ed25519 Tier 1 signature verification
-
-Verificar `.baz_sig` ELF note contra clave pública embedded en kernel. Actualmente
-`//system:/bin/**` recibe full trust por path sin verificación criptográfica.
-
-**Prerequisito:** herramienta de signing en toolchain Bazzulto.
-
-### 4d. `sys_request_cap` — runtime elevation
-
-Syscall para que un proceso pida permisos adicionales en tiempo de ejecución.
-Con rate limiting de 3 denials/60s. Requiere `permissiond`.
-
-### 4e. `sys_powerbox_open` — file picker sin exponer path
-
-File picker que retorna un fd al proceso sin revelar el path. Requiere `permissiond`
-+ UI gráfica o terminal.
-
-### 4f. `sys_restrict_self` — reducción irreversible de privilegios
-
-Para interpreters (Python, Lua, etc.) que quieren ejecutar código no confiable.
-Requiere Tier 2/3 completos.
-
-### 4g. Password re-prompt para acciones Authenticated
-
-`//sys:mount/**`, `//sys:driver/**`, etc. actualmente solo verifican que el
-proceso tenga el `ActionPermission` en `granted_actions`. El re-prompt de
-contraseña real requiere `permissiond` + credenciales.
-
-### 4h. IPC fd re-validation en SCM_RIGHTS
-
-Al recibir un fd via `recvmsg(SCM_RIGHTS)`, verificar que el receptor tiene los
-permisos de acceso correspondientes al inode subyacente. Requiere Binary
-Permission Model Tier 2/3.
-
-### 4i. Saved-set-UID
-
-`setuid()` con semántica POSIX completa requiere tres UIDs: real, effective,
-saved. Actualmente solo se manejan real y effective.
-
-### 4j. `seccomp` filter
-
-Filtrado de syscalls por proceso. Deferred hasta que el modelo de seguridad
-esté estable con Tier 2/3.
-
-### 4k. TPM binding para policy entries
-
-Policy entries firmadas y enlazadas a un TPM específico. Deferred hasta
-hardware real (no QEMU).
-
-### 4l. Merkle root de dependencias dinámicas
-
-Para Tier 1 con dynamic linking: computar Merkle root incluyendo todas las `.so`
-dependencias. Requiere dynamic linker.
+Quedan marcos grandes fuera de los caminos calientes: `btrfs_mount` (11,5 KiB)
+llama a `read_superblock` (9,7 KiB), así que `mount` de un Btrfs usa más de
+21 KiB de los 64 KiB; `sys_mq_receive` y `sys_mq_send` usan 3 y 2 KiB. Deberían
+pasar sus buffers al heap.
 
 ---
 
-## Bloque 5 — IPC avanzado (post-v1.0)
+## 2. Btrfs (`kernel/src/fs/btrfs`)
 
-### 5a. `FUTEX_REQUEUE` / `FUTEX_WAIT_BITSET`
-
-Operaciones futex avanzadas para compatibilidad con glibc condvars. `FUTEX_WAIT`
-y `FUTEX_WAKE` básicos están implementados.
-
-### 5b. `CLONE_SIGHAND` / `CLONE_FS` / `CLONE_NEWNS`
-
-Flags de clone avanzados. `CLONE_VM | CLONE_THREAD` está implementado.
-
-### 5c. `splice()` / `vmsplice()`
-
-Zero-copy transfer entre pipes y fds. No implementado.
-
----
-
-## Bloque 6 — Scheduling (post-v1.0)
-
-### 6a. `Arc<PageTable>` en clone de threads
-
-`clone()` de threads usa raw pointer para compartir el page table en lugar de
-`Arc<PageTable>`. Documentado como TECHNICAL DEBT en el código.
-
-### 6b. Orphan reparenting completo
-
-Cuando un proceso padre muere, sus hijos huérfanos deben ser reparentados a
-PID 1 (bzinit). El mecanismo existe pero no está garantizado para todos los
-escenarios de exit.
+- El árbol de extents en disco no se mantiene: el espacio libre se recalcula
+  al montar recorriendo los árboles vivos. Un `btrfs check` real lo rechazaría.
+- El root tree se asume de una sola hoja (sin subvolúmenes).
+- Borrar un archivo abierto lo elimina de inmediato; las lecturas posteriores
+  por ese descriptor fallan.
+- Cada lectura y escritura lista todos los extents del archivo (lineal en su
+  número de extents).
+- Los nodos nunca se fusionan al vaciarse, y el árbol no reduce su altura.
+- `rename` son dos o tres transacciones (enlazar, desenlazar), no una.
+- Toda operación hace commit del superbloque: no hay caché de escritura.
+- El I/O se hace con el spinlock del volumen tomado.
 
 ---
 
-## Bloque 7 — Red (explícitamente fuera de scope)
+## 3. Binary Permission Model
 
-No hay networking. Deferred indefinidamente.
-
-- VirtIO-net driver (device ID=1, features `VIRTIO_NET_F_MAC`)
-- Ethernet + ARP cache
-- IPv4 + ICMP + UDP + TCP
-- BSD socket API (`AF_INET`)
-- DHCP client
-- DNS stub resolver
-
-Alternativa: integrar `smoltcp` (no_std Rust TCP/IP stack) cuando se retome.
-
----
-
-## Bloque 8 — Userspace / BDL (no es kernel)
-
-Estos ítems son trabajo de userspace, no de kernel. Se documentan aquí porque
-bloquean funcionalidad end-to-end.
-
-### 8a. `permissiond` daemon
-
-Primer binario Tier 1 del sistema. Gestiona el policy store (Tier 2), los prompts
-de aprobación (Tier 3), y los re-prompts de contraseña (Authenticated).
-
-**Prerequisito:** scheduler + IPC estables en kernel (✅ ya disponibles).
-
-### 8b. Dynamic linker / PT_INTERP
-
-`sys_exec` detecta `PT_INTERP` pero no lo ejecuta. El dynamic linker es userspace.
-
-**Prerequisito:** `mmap` file-backed MAP_PRIVATE (✅ implementado en v1.0).
-
-### 8c. `baz` package manager — `grant_permissions()`
-
-El package manager necesita un mecanismo para otorgar permisos a los paquetes
-instalados. Requiere `permissiond`.
-
-### 8d. Text editor (nano-like)
-
-No existe editor de texto en userspace. Todos los prerequisitos de kernel
-(PTY raw mode, `TIOCGWINSZ`, VFS read/write) están disponibles.
-
-### 8e. Bazzulto Standard Library (BSL)
-
-API stable para userspace: I/O, memory, permissions, IPC, crypto. Sin versión
-estable publicada.
-
-### 8f. `bzctl` timeline / dependency graph
-
-`bzctl start/stop` básico funciona. El timeline de arranque y el grafo de
-dependencias de servicios no está implementado en bzinit.
+- El kernel marca toda petición como "con TTY": no hay auto-denegación para
+  binarios lanzados sin terminal.
+- La política guarda solo `allow`/`deny` por hash; no hay permisos por
+  recurso (Tier 3), firma Ed25519 de binarios del sistema, `sys_request_cap`,
+  `sys_powerbox_open`, `sys_restrict_self` ni re-prompt de contraseña.
+- `kernel/src/permission/policy_store.rs` no se usa: la política vive en
+  `permissiond` (`/system/config/policies/<hash>`).
+- El hash cubre los segmentos `PT_LOAD` del binario, no sus bibliotecas
+  dinámicas.
 
 ---
 
-## Bloque 9 — Console / Teclado
+## 4. Servicios (`bzinit`)
 
-### 9a. `console_putc()` no thread-safe
-
-El buffer UTF-8 interno de `console_putc()` no tiene spinlock. Escrituras
-concurrentes desde múltiples cores pueden corromper la secuencia UTF-8.
-
-**Archivo:** `drivers/console/console.c`.
-
-### 9b. Key repeat rate no configurable
-
-La tasa de repetición de teclas no es configurable desde el guest.
-
-**Archivo:** `platform/qemu_virt/keyboard_virtio.c`.
+- `restart = "always"` relanza sin espera ni tope: un servicio que muere al
+  arrancar entra en bucle.
+- No existen `bzlogd` (el log lo escribe `bzinit` directamente en
+  `/data/logs/bazzulto.log` y solo registra arranques y salidas de servicios),
+  `bztimed`, `bztty` (terminales virtuales) ni health checks.
+- `bzctl` tiene `status` y `restart`; faltan `stop` (requiere un canal de
+  control con `bzinit`) y `logs`.
 
 ---
 
-## Notas de diseño activas
+## 5. Pantalla y teclado
 
-### BAFS vs FAT32
+- Tras hacer scroll, la primera fila de texto queda recortada (600 px no es
+  múltiplo de la celda de 16 px).
+- El eco del kernel en modo cooked (`^C`, teclas sin lector) va solo a la UART.
+- stdout y stderr interactivos son pipes hacia `bzdisplayd`: un programa no
+  puede distinguir "terminal" de "pipe" (`more` decide por el teclado).
+  `tcgetattr` da `ENOTTY` en ellos, pero `ioctl(TIOCGWINSZ)` tiene éxito
+  sobre cualquier descriptor, así que `isatty` de musl siempre es verdadero.
+- La tasa de repetición de teclas no es configurable.
 
-FAT32 es el filesystem del sistema para v1.0. BAFS está soportado como driver
-opcional. El cambio a BAFS como default requiere `bafs-mkfs` en userspace y
-una decisión de migración explícita — no es deuda de kernel.
+---
 
-### Binary Permission Model — estado en v1.0
+## 6. Shell (`sh`)
 
-Implementado en kernel: Tier 1 (system binary path → full trust), Tier 4
-(sin `.bazzulto_permissions` section → hereda del padre + warning), checks en
-`vfs_open()`, checks en `sys_mount()`/`sys_umount()`, `INODE_KERNEL_EXEC_ONLY`
-para bzinit, `granted_permissions`/`granted_actions` en Process, herencia en
-fork(), limpieza en exec() con re-asignación por tier.
+- Un pipeline en segundo plano (`a | b &`) aparece en `jobs` como Running
+  aunque una etapa esté detenida, hasta que se detiene el proceso que lo
+  dirige. Los comandos de una sustitución `$(...)` ignoran Ctrl-Z.
+- Las acciones de `trap` corren después del comando en curso y antes de cada
+  prompt, no mientras el shell espera una línea. `EXIT` no corre en la salida
+  por error de `${x:?}`. Los subshells pierden los traps.
+- `((` debe cerrar con `))` en la misma línea.
+- `sh script` sin barra en el nombre falla (`.` solo busca en `PATH`); usar
+  `sh ./script`.
+- Una cadena entre comillas no puede ocupar varias líneas en el prompt
+  interactivo.
+- Un here-document grande sobre un `exec <<EOF` permanente deja un proceso
+  auxiliar sin recoger.
+- El autocompletado no expande `~`.
+- `printf` no tiene `%b`.
 
-Deferred: Tier 2 (policy store), Tier 3 (ELF section + prompt), Ed25519, SCM_RIGHTS
-re-validation, password re-prompt, `sys_request_cap`, `sys_powerbox_open`,
-`sys_restrict_self`.
+---
 
-### Red
+## 7. Coreutils
 
-TCP/IP está explícitamente fuera del scope de v1.0 y post-v1.0 sin fecha definida.
-No es deuda — es una decisión de prioridad documentada.
+- `find -newer/-mtime/-mmin` filtran por `st_mtime`, que solo Btrfs guarda
+  (1.5).
+- `sed`: sin etiquetas ni saltos (`b`, `t`), sin `c`, `l`, `=`, `r`, `w`.
+- El matcher de regex elige la primera alternativa y la repetición más
+  larga en cada paso (como Perl), no la coincidencia más larga de POSIX.
+  Con referencias hacia atrás el tiempo puede ser exponencial.
+- `tar`: escribe solo ustar: nombres de más de 255 bytes, destinos de symlink
+  de más de 100 y archivos de 8 GiB o más no se archivan. Al leer entiende pax
+  (`x`; `g` se ignora) pero no las cabeceras GNU `L`/`K`, que se saltan. Los
+  hard links (tipo `1`) se saltan al extraer. Restaura modo y mtime, no dueño.
+  Un symlink del archivo puede desviar la extracción de miembros posteriores
+  fuera del directorio. Verificado contra bsdtar en el host; GNU tar no se
+  probó.
+- `stty` solo ofrece lo que el kernel implementa: `icanon`, `echo`, tamaño de
+  ventana. El kernel no consulta `ECHO` (el modo canónico siempre hace eco y
+  el raw nunca) ni tiene `ISIG`, `ICRNL`, `ONLCR` ni `c_cc`: las señales de
+  `Ctrl-C`, `Ctrl-Z` y `Ctrl-\` y la conversión de `\r` existen solo en modo
+  canónico (`drivers/tty.rs`).
+- `xargs -I` no interpreta comillas.
+- `cp -r` detecta copiar un directorio dentro de sí mismo solo comparando las
+  rutas como texto (`cp -r a ./a/b` no se detecta).
+- Los nombres, argumentos y destinos de symlink que no son UTF-8 viajan como
+  texto: cada byte inválido es U+10FF00+byte (`kernel/src/fs/name_bytes.rs`)
+  y vuelve a ser ese byte al salir. Un texto que contenga de verdad
+  U+10FF80..U+10FFFF sale como bytes crudos. `tar` escribe esa forma de texto
+  en el encabezado ustar.
+- `diff` cae a "borrar todo, insertar todo" pasadas 1000 ediciones.
+- `less`: muestra varios archivos concatenados (sin `:n`/`:p`), no resalta
+  coincidencias ni tiene búsqueda hacia atrás con `?`; el texto que cabe en
+  una pantalla se copia sin esperar (como `less -F`). Ctrl-C se ignora.
+- `nl` no reconoce las secciones de página lógica (`\:`); `seq` no acepta
+  `-f`; `du` no tiene `-x`, `-H`/`-L` ni `-c`.
+- `su`: el hash de `shadow` es SHA-256 iterado con sal (`$5b$`), no un KDF
+  lento estándar (yescrypt, bcrypt); no hay `passwd` para cambiarlo y las
+  cuentas por defecto se generan a mano.
+
+---
+
+## 8. Editor (`edit`, M10)
+
+- Sin resaltado de sintaxis: `bzdisplayd` solo entiende vídeo inverso,
+  faltan los colores SGR 30–37.
+- Edita byte a byte: con caracteres UTF-8 de varios bytes el cursor y las
+  columnas se desalinean.
+- Un Esc suelto se reconoce al llegar la tecla siguiente (la TTY no tiene
+  `VMIN`/`VTIME` ni `poll`).
+- Guardar sobre un enlace simbólico lo reemplaza por un archivo regular, y
+  el archivo guardado pasa a ser de quien edita (es un temporal renombrado).
+- Siempre termina el archivo en salto de línea. Sin deshacer, sin
+  `SIGWINCH`.
+
+## 9. Bazzulto Standard Library (BSL 1.0)
+
+- `bazzulto_system::raw` (provisional) son funciones seguras que reciben
+  punteros crudos: el llamador responde por su validez como si fueran
+  `unsafe`. Volverlas `unsafe fn` obliga a tocar los ~700 usos de
+  `userspace/`.
+- Como la clave del futex es la dirección virtual sola (1.4), todo despertar
+  de la BSL despierta a todos los que esperan en esa palabra. El
+  `CLONE_CHILD_CLEARTID` del kernel despierta a uno solo: si ese despertar
+  va a un proceso que espera en la misma dirección, `JoinHandle::join` puede
+  quedarse esperando.
+- Las pilas de `Thread::spawn` no tienen página de guarda, y un hilo que no
+  se une (`join`) deja su pila mapeada. Un pánico en un hilo corre el
+  handler del programa.
+- `Surface` (Bazzulto.Display) es provisional: no hay protocolo para
+  entregarla a `bzdisplayd`.
+- `Console::read_char` descarta los bytes que siguen a una secuencia UTF-8
+  mal formada.
+- `DateTime` no representa instantes anteriores a 1970.
+- `getmounts` recorta cada cadena a 255 bytes en el kernel.
+
+## 10. Hitos del roadmap sin empezar
+
+- **M12** boot splash y fuentes configurables.
+- **M13** BSL 1.0: falta que `uname` informe `1.0` como release (13.5, es
+  un cambio del kernel) y la etiqueta `v0.9.1-bsl-freeze`.
+- **M14/M15** `docs/release/v1.0.md`, instrucciones de VirtualBox. La ISO
+  arranca en QEMU y pasa la suite (`make test-iso`), pero necesita `disk.img`
+  y `disk2.img` adjuntos: no incluye el sistema de archivos raíz.
+- De **M8** quedan las partes de terminal: scrollback, colores automáticos
+  para stderr, `tput`.
+
+## 11. Fuera de alcance
+
+Red (VirtIO-net, TCP/IP, sockets `AF_INET`), SMP, compilador en el sistema,
+BAFS como filesystem por defecto.

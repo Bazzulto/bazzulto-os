@@ -1,0 +1,386 @@
+# What happens from power-on to the shell prompt
+
+This walkthrough starts when `make run` launches QEMU and ends when the shell draws `$ ` on the screen.
+On the way, the firmware loads the bootloader, the bootloader loads the kernel, the kernel sets up memory, interrupts and filesystems, and then starts one user program: `bzinit`, process 1 (PID 1).
+`bzinit` starts the display server, the permission daemon and the shell.
+
+The kernel half is one function: [`kernel/src/main.rs`](../../../kernel/src/main.rs) `kernel_main`.
+Read it side by side with steps 4 to 14.
+The userspace half starts at [`userspace/system/bzinit/src/main.rs`](../../../userspace/system/bzinit/src/main.rs) `main`.
+Terms such as EL1, HHDM or vDSO are defined in the [glossary](../../glossary.md).
+
+```mermaid
+sequenceDiagram
+    participant QEMU as QEMU virt + edk2
+    participant Limine as Limine (BOOTAA64.EFI)
+    participant Start as start.S _start
+    participant Main as kernel_main
+    participant Sched as scheduler
+    participant Init as bzinit (PID 1)
+    participant Disp as bzdisplayd
+    participant Perm as permissiond
+    participant Sh as sh
+
+    QEMU->>Limine: run EFI/BOOT/BOOTAA64.EFI from the ESP
+    Limine->>Limine: read limine.conf, load bazzulto.elf, fill .limine_requests
+    Limine->>Start: jump at EL1, MMU on, IRQs masked
+    Start->>Main: bl kernel_main
+    Main->>Main: UART, console, memory_init, platform_init, SMP
+    Main->>Main: scheduler_init, virtio, vfs_init, mount Btrfs root
+    Main->>Sched: spawn_from_vfs("/system/bin/bzinit")
+    Main->>Sched: schedule_next() loop
+    Sched->>Init: process_entry_trampoline_el0, eret to EL0
+    Init->>Init: disk-mounts, hostname, load *.service, topological_order
+    Init->>Disp: spawn (stdin = display pipe)
+    Init->>Perm: spawn (stdout = display pipe)
+    Init->>Sh: fork, setuid(1000), exec /system/bin/sh
+    Sh->>Disp: write "$ " to fd 2 (the display pipe)
+    Disp->>Disp: draw "$ " on the framebuffer
+```
+
+## Step 1: QEMU and the UEFI firmware
+
+Where: [`Makefile`](../../../Makefile) `QEMU_COMMON` and `QEMU_BOOT_ESP`.
+
+What happens:
+QEMU emulates the `virt` board with a Cortex-A72 CPU and 2 GiB of RAM.
+`-bios` loads edk2, an open-source UEFI firmware (`edk2-aarch64-code.fd`).
+`-device ramfb` gives the firmware a simple framebuffer, which later becomes the kernel's screen.
+Three virtio block devices are attached: `disk.img` (the Btrfs root, label `BAZZULTO`), `disk2.img` (Btrfs, label `BZZUTHOME`) and the `esp/` directory, which QEMU exposes as a FAT disk (`fat:rw:esp`).
+edk2 scans the disks, finds the EFI System Partition (ESP) and runs its default loader, `esp/EFI/BOOT/BOOTAA64.EFI`, which is Limine.
+
+Why it is done this way: booting through real UEFI firmware and a real bootloader keeps the boot assumptions the same as on hardware, unlike QEMU's `-kernel` shortcut.
+The ESP disk is attached last so that `disk.img` and `disk2.img` keep the first two virtio-mmio slots and are named `diska` and `diskb`.
+
+Note: the default run has no `-smp` flag, so QEMU starts one CPU. Step 7 matters only with `-smp 2` or more.
+
+## Step 2: Limine loads the kernel
+
+Where: [`esp/limine.conf`](../../../esp/limine.conf); request structures in [`kernel/src/main.rs`](../../../kernel/src/main.rs) (`FRAMEBUFFER_REQUEST`, `HHDM_REQUEST`, `MEMMAP_REQUEST`, `KERNEL_ADDRESS_REQUEST`, `BOOTLOADER_INFO_REQUEST`, `DEVICE_TREE_BLOB_REQUEST`, `SMP_REQUEST`, `KERNEL_FILE_REQUEST`) and their types in [`kernel/src/limine/mod.rs`](../../../kernel/src/limine/mod.rs).
+
+What happens:
+Limine reads `limine.conf`.
+The single entry, `/Bazzulto OS`, uses the Limine protocol and loads `boot():/bazzulto.elf`, with no resolution of its own (the firmware's mode is kept) and the command line `root=UUID=BA27-0001`.
+Limine then scans the kernel's `.limine_requests` section for request structures.
+Each request has a fixed ID; Limine writes a pointer to its answer into the request's `response` field.
+Finally Limine jumps to the ELF entry point, `_start`.
+
+At that moment the CPU is at Exception Level 1 (EL1, kernel privilege), the MMU is on with Limine's own page tables, and all interrupts are masked.
+All physical memory is mapped at a fixed offset, the Higher Half Direct Map (HHDM).
+
+Why it is done this way: the kernel declares what it needs as data (requests) instead of parsing firmware tables itself.
+The requests are `static mut` because Limine writes into them before the kernel runs.
+
+## Step 3: `_start` sets up a stack
+
+Where: [`kernel/src/arch/arm64/boot/start.S`](../../../kernel/src/arch/arm64/boot/start.S) `_start`.
+
+What happens:
+`msr spsel, #1` selects `SP_EL1` as the stack pointer, because exception entry at EL1 always uses it (ARM ARM DDI 0487 §D1.8.2).
+`_start` points `sp` at `stack_top`, a 64 KiB stack in `.bss`.
+It fills the stack with the pattern `0x5afe5afe5afe5afe` so that `/proc/kstack` can later measure the deepest use.
+It clears the frame pointer `x29` so stack traces stop here, and calls `kernel_main`.
+
+Why it is done this way: the stack is 64 KiB because 16 KiB overflowed during Btrfs mount.
+A guard page, `boot_stack_guard`, sits below the stack and stays unmapped (step 5), so an overflow faults instead of corrupting `.bss`.
+
+## Step 4: Phase 1, early output
+
+Where: [`kernel/src/main.rs`](../../../kernel/src/main.rs) `kernel_main` ("Step 0" to "Step 6"); [`kernel/src/drivers/uart.rs`](../../../kernel/src/drivers/uart.rs) `early_init`; [`kernel/src/drivers/console.rs`](../../../kernel/src/drivers/console.rs) `init`; [`kernel/src/display/mod.rs`](../../../kernel/src/display/mod.rs) `store`.
+
+What happens:
+`kernel_main` reads the HHDM offset first, because every device access goes through it.
+`uart::early_init` makes the PL011 serial port usable, and the first line, `Bazzulto OS (Rust) booting...`, goes out on serial.
+`console::init` starts the framebuffer text console, so later fatal errors show on screen too.
+`display::store` saves the framebuffer geometry for `sys_framebuffer_map`, which `bzdisplayd` calls in step 17.
+The kernel prints the bootloader name, the HHDM offset, the usable memory and its own load address.
+
+## Step 5: Phase 2, memory
+
+Where: [`kernel/src/memory/mod.rs`](../../../kernel/src/memory/mod.rs) `memory_init`; `PageTable::activate` in [`kernel/src/memory/virtual_memory.rs`](../../../kernel/src/memory/virtual_memory.rs).
+
+What happens:
+`memory_init` builds the kernel's own memory setup in four steps.
+
+1. `PhysicalAllocator::init` takes the usable regions of the Limine memory map.
+2. A new `PageTable` maps the kernel image: `.text` executable (`PAGE_FLAGS_KERNEL_CODE`), the rest not executable (`PAGE_FLAGS_KERNEL_DATA`), and leaves `boot_stack_guard` unmapped. It maps the whole HHDM (2 MiB blocks where aligned), plus the GIC, the PL011 and the virtio-mmio window, which are not in the Limine memory map.
+3. `PageTable::activate` writes MAIR_EL1, TCR_EL1 and TTBR1_EL1, then flushes the TLB. From here on the kernel runs on its own page table. TTBR0 walks (user space) stay disabled (`EPD0 = 1`).
+4. `KernelHeap::init` creates the heap one guard page above the kernel image. After this, `alloc` types (`Box`, `Vec`) work.
+
+Why it is done this way: the kernel cannot rely on Limine's tables, because it needs its own permissions (code not writable, data not executable) and its own allocator to own the table pages.
+
+## Step 6: Phase 3, interrupts and timer
+
+Where: [`kernel/src/platform/qemu_virt/mod.rs`](../../../kernel/src/platform/qemu_virt/mod.rs) `platform_init`; [`kernel/src/arch/arm64/exceptions/mod.rs`](../../../kernel/src/arch/arm64/exceptions/mod.rs) `exceptions_init`.
+
+```mermaid
+sequenceDiagram
+    participant Main as kernel_main
+    participant P as platform_init
+    participant DTB as dtb::parse_dtb
+    participant V as virtio_mmio::enumerate
+    participant G as GicV2 / GicV3
+    participant T as Timer::init
+    participant R as rtc::Pl031Rtc
+    participant E as exceptions_init
+    Main->>P: platform_init(hhdm_offset, dtb_phys_addr)
+    P->>DTB: find UART, GIC, timer, memory, CPUs
+    P->>V: probe the virtio-mmio slots
+    P->>G: init(), enable INTID 30 (EL1 physical timer)
+    P->>T: arm the generic timer
+    P->>R: read boot wall-clock time
+    R-->>P: seconds (also stored in the vDSO data page)
+    P->>E: VBAR_EL1 = exception_vectors, unmask IRQs
+```
+
+What happens:
+`platform_init` parses the device tree blob (DTB) that Limine passed, or falls back to `DtbInfo::qemu_virt_defaults`.
+It enumerates the virtio-mmio bus so the disk and keyboard can be found in step 9.
+It initialises the Generic Interrupt Controller (GIC), version 2 or 3 depending on the DTB, and enables interrupt ID 30, the EL1 physical timer.
+`Timer::init` arms the timer that drives preemption.
+The PL031 real-time clock gives the wall-clock time at boot; `vdso_set_boot_rtc_seconds` copies it into the vDSO data page so `clock_gettime` can run in user space without a syscall.
+Last, `exceptions_init` writes the vector table address to VBAR_EL1 and clears the IRQ mask (`msr daifclr, #2`).
+
+Why it is done this way: the vector table must be installed before IRQs are unmasked, so that the first timer interrupt has a handler.
+
+## Step 7: Phase 3.5, secondary cores
+
+Where: `kernel_main` ("Phase 3.5"); [`kernel/src/smp/mod.rs`](../../../kernel/src/smp/mod.rs) `per_cpu_init`, `ap_entry`.
+
+What happens:
+`kernel_main` walks the CPUs listed in the Limine SMP response.
+For the boot CPU (the bootstrap processor, BSP) it calls `per_cpu_init(0)`.
+For each other CPU (an application processor, AP) it stores the CPU number in `extra_argument` and then writes `ap_entry` into `goto_address`; Limine's parked core sees the write and jumps there.
+Each AP switches to its own stack, installs per-CPU data and the vector table, enables its GIC CPU interface and timer, increments `AP_ONLINE_COUNT`, and enters the same idle loop as the BSP (step 14).
+The BSP waits, with a timeout, until all APs are online.
+With no SMP response, the kernel runs single-core.
+
+Limitation: `ap_entry` does not load the kernel page table built in step 5 into TTBR1_EL1, so an AP keeps Limine's tables. This is not exercised by the default single-CPU QEMU run. No issue is filed yet.
+
+## Step 8: Phase 4a, scheduler
+
+Where: [`kernel/src/scheduler/mod.rs`](../../../kernel/src/scheduler/mod.rs) `scheduler_init`, `Scheduler::init`.
+
+What happens:
+`scheduler_init` constructs the global `Scheduler` and creates the idle process, `Pid::IDLE` (index 0).
+Every CPU starts "running" the idle process.
+The idle process has no user address space; when nothing else is ready, the CPU waits in `wfe`.
+
+## Step 9: Phase 4b, virtio devices
+
+Where: [`kernel/src/hal/disk.rs`](../../../kernel/src/hal/disk.rs) `init`; [`kernel/src/hal/keyboard.rs`](../../../kernel/src/hal/keyboard.rs) `init`.
+
+What happens:
+`hal::disk::init` sets up a block device for each virtio-blk device that step 6 found.
+`hal::keyboard::init` sets up the virtio keyboard.
+Key presses later reach the terminal driver ([`kernel/src/drivers/tty.rs`](../../../kernel/src/drivers/tty.rs) `tty_receive_char`), which is what the shell reads in step 19.
+
+## Step 10: Phase 4c, the VFS
+
+Where: [`kernel/src/fs/mount.rs`](../../../kernel/src/fs/mount.rs) `vfs_init`.
+
+What happens:
+The virtual file system (VFS) starts with a tmpfs (in-memory filesystem) at `/` holding `tmp`, `mnt`, `bin` and `etc`.
+`devfs` is mounted at `/dev` and `procfs` at `/proc`.
+The random device is seeded from the CPU counter `CNTPCT_EL0`.
+
+Why it is done this way: `/dev` and `/proc` are separate mounts so they survive when the disk replaces the tmpfs at `/` in the next step.
+
+## Step 11: Phase 4d, mount the root disk
+
+Where: `kernel_main` ("4d"); `cmdline_get_value` in the same file; [`kernel/src/fs/partition.rs`](../../../kernel/src/fs/partition.rs) `enumerate_partitions`; [`kernel/src/fs/btrfs/mod.rs`](../../../kernel/src/fs/btrfs/mod.rs) `btrfs_probe`, `btrfs_mount`, `btrfs_label`; `vfs_mount` in [`kernel/src/fs/mount.rs`](../../../kernel/src/fs/mount.rs).
+
+```mermaid
+flowchart TD
+    A["for each partition (enumerate_partitions)"] --> B{"btrfs_probe?"}
+    B -- yes --> C["btrfs_mount, btrfs_label"]
+    C --> D{"label matches root=, or is BAZZULTO?"}
+    D -- yes --> E["vfs_mount('/', ..., 'btrfs')"]
+    D -- no --> F["defer (second pass)"]
+    B -- no --> G{"BAFS or FAT32?"}
+    G -- "FAT32, no root yet" --> H["vfs_mount('/', ..., 'fat32')"]
+    G -- otherwise --> I["mount BAFS under /mnt, or leave FAT32 to bzinit"]
+    F --> J["second pass: first non-root Btrfs at /home/user"]
+```
+
+What happens:
+The kernel reads `root=` from the command line that Limine passed (`KERNEL_FILE_REQUEST`).
+It lists the partitions of every disk and probes each one.
+A Btrfs partition becomes `/` when its label matches `root=`; when `root=` is a `UUID=` value or absent, the label must be `BAZZULTO`.
+With the shipped `limine.conf` (`root=UUID=BA27-0001`), that fallback is what selects `disk.img`.
+A second pass mounts the first other Btrfs volume (`disk2.img`, `BZZUTHOME`) at `/home/user`.
+FAT32 partitions that are not root, such as the ESP, are left for `bzinit`.
+
+Why it is done this way: Btrfs is the root filesystem from v1.0 on; FAT32 root support is kept for older disk images (`make disk-fat32`).
+
+## Step 12: Phase 4e, create PID 1
+
+Where: `kernel_main` ("4e. Spawn bzinit"); [`kernel/src/fs/mount.rs`](../../../kernel/src/fs/mount.rs) `vfs_mark_kernel_exec_only`; [`kernel/src/loader/mod.rs`](../../../kernel/src/loader/mod.rs) `spawn_from_vfs`, `load_elf`; [`kernel/src/vdso/mod.rs`](../../../kernel/src/vdso/mod.rs) `vdso_map_into_process`.
+
+```mermaid
+sequenceDiagram
+    participant Main as kernel_main
+    participant L as spawn_from_vfs
+    participant S as Scheduler
+    participant E as load_elf
+    Main->>Main: vfs_mark_kernel_exec_only("/system/bin/bzinit")
+    Main->>L: spawn_from_vfs(sched, "/system/bin/bzinit")
+    L->>L: vfs_resolve + read_at (whole ELF into a Vec)
+    L->>S: create_process(parent = idle)
+    L->>E: load_elf(argv = ["/system/bin/bzinit"])
+    E-->>L: page table, entry point, stack (vDSO mapped)
+    L->>L: write ExceptionFrame at top of kernel stack
+    L->>S: make_ready(pid)
+    Main->>S: set_init_pid, CAP_ALL, uid/gid 0, cwd "/"
+```
+
+What happens:
+First, `vfs_mark_kernel_exec_only` flags `/system/bin/bzinit` so no user process can ever exec it again (see [Binary Permission Model](../../specs/binary-permission-model.md)).
+`spawn_from_vfs` reads the whole ELF file from the Btrfs root and asks the scheduler for a new process (`create_process`).
+`load_elf` builds a new user address space: it maps the `PT_LOAD` segments, loads a dynamic linker if the file has a `PT_INTERP` header, writes `argc`, `argv`, `envp` and the auxiliary vector onto the user stack, and maps the vDSO code page and data page.
+`spawn_from_vfs` then writes an `ExceptionFrame` at the top of the new process's kernel stack: `elr` is the ELF entry point, `spsr` is 0 (return to EL0), `x0`/`x1` are `argc`/`argv`, and `sp` is the user stack.
+It sets the saved link register to `process_entry_trampoline_el0` and calls `make_ready`.
+Back in `kernel_main`, `set_init_pid` records PID 1 so orphans are re-parented to it, and the process receives every capability (`CAP_ALL`) and user and group ID 0.
+
+Why it is done this way: a new process looks exactly like one that was interrupted in user mode, so the normal "return from exception" path can start it.
+`argv[0]` is always set, because musl's dynamic linker reads it very early.
+
+## Step 13: Phase 4e (second), enable user address spaces
+
+Where: [`kernel/src/memory/virtual_memory.rs`](../../../kernel/src/memory/virtual_memory.rs) `PageTable::enable_user_space`.
+
+What happens:
+`enable_user_space` rewrites TCR_EL1 without the `EPD0` bit, so the MMU walks TTBR0_EL1, the table that holds user addresses (ARM ARM DDI 0487 §D17.2.131).
+This must happen before the first return to EL0.
+
+## Step 14: hand off to the scheduler
+
+Where: `kernel_main` ("4f"); [`kernel/src/scheduler/mod.rs`](../../../kernel/src/scheduler/mod.rs) `schedule_next`, `Scheduler::schedule_on_core`; [`kernel/src/process/context_switch.S`](../../../kernel/src/process/context_switch.S) `context_switch`, `process_entry_trampoline_el0`.
+
+What happens:
+`kernel_main` never returns.
+It loops on `schedule_next()` followed by `wfe`.
+`schedule_on_core` picks `bzinit`, the only ready process, and calls `context_switch`.
+`context_switch` restores the saved registers of `bzinit` and returns to its saved link register, which is `process_entry_trampoline_el0`.
+The trampoline loads ELR_EL1, SPSR_EL1, SP_EL0 and `x0`-`x30` from the `ExceptionFrame` built in step 12 and executes `eret`.
+The CPU drops to EL0 and starts `bzinit` at its `_start`.
+
+From here on, the timer interrupt from step 6 preempts processes, and every syscall enters through the vector table (`vectors.S`) and `systemcalls::dispatch`.
+
+## Step 15: bzinit starts
+
+Where: [`userspace/system/bzinit/src/main.rs`](../../../userspace/system/bzinit/src/main.rs) `_start`, `main`, `process_disk_mounts`, `load_service_files`; [`userspace/system/bzinit/src/dependency.rs`](../../../userspace/system/bzinit/src/dependency.rs) `topological_order`; [`userspace/system/bzinit/src/supervisor.rs`](../../../userspace/system/bzinit/src/supervisor.rs) `DisplayPipe::create`, `boot_services`.
+
+What happens:
+`_start` calls `bazzulto_system::init_with_args_envp` (BSL start-up) and then `main`.
+`bzinit` inherits file descriptors 0, 1 and 2 pointing at the kernel terminal (`FileDescriptorTable::new_with_tty` in [`kernel/src/fs/vfs.rs`](../../../kernel/src/fs/vfs.rs)).
+It then:
+
+1. mounts the extra disks listed in `/system/config/disk-mounts` (none by default: the kernel already mounted `/home/user`);
+2. sets the host name from `/system/config/hostname`;
+3. checks the POSIX compatibility translation targets (`compat::validate_compat_targets`);
+4. parses every `/system/config/services/*.service` file into a `ServiceDefinition`;
+5. orders the services with Kahn's topological sort over their `after` lists;
+6. creates the display pipe (`DisplayPipe::create`), whose read end will feed `bzdisplayd` and whose write end will collect the other services' output;
+7. starts the services in order (`boot_services`).
+
+The three shipped service files, from [`userspace/config/services/`](../../../userspace/config/services/):
+
+| Service | Binary | `after` | Special keys |
+|---|---|---|---|
+| `bzdisplayd` | `/system/bin/bzdisplayd` | none | `is_display_server = "true"`, `capabilities = ["display"]` |
+| `permissiond` | `/system/bin/permissiond` | none | `display_output = "true"`, `capabilities = ["setcap"]` |
+| `shell` | `/system/bin/sh` | `bzdisplayd` | `display_output = "true"`, `user = "user"` |
+
+`bzdisplayd` and `permissiond` have no dependency, so they start first, in the order the directory listing returns them.
+`shell` starts after `bzdisplayd`.
+
+Limitation: `after` orders the start, not readiness. `bzinit` does not wait for `bzdisplayd` to map the framebuffer before it starts the shell; the pipe buffers the shell's output until `bzdisplayd` reads it.
+
+## Step 16: how a service is started
+
+Where: [`userspace/system/bzinit/src/supervisor.rs`](../../../userspace/system/bzinit/src/supervisor.rs) `spawn_with_binary`, `spawn_process`; kernel side [`kernel/src/systemcalls/process.rs`](../../../kernel/src/systemcalls/process.rs) `sys_spawn`.
+
+What happens:
+`spawn_with_binary` temporarily rewires `bzinit`'s own descriptors so the child inherits the right ones.
+For the display server it puts the pipe's read end on fd 0.
+For a service with `display_output` it puts the pipe's write end on fd 1 and fd 2.
+After the child starts, `bzinit` restores its own descriptors.
+
+`spawn_process` then picks one of two paths:
+
+- No `user` key: `raw_spawn_with_capabilities` calls the `spawn` syscall (`sys_spawn`), which loads the binary and gives the child the capability mask from the service file. The child keeps uid 0.
+- With `user`: `bzinit` looks the name up in `/system/config/passwd`, then calls `fork`. The child closes fds 3 to 63, calls `setgid` and `setuid`, and calls `exec` with `PATH=/system/bin`, `HOME=/home/user` and `LD_LIBRARY_PATH=/system/lib`.
+
+Why it is done this way: closing fds 3 to 63 stops the shell from holding extra copies of the display pipe; otherwise a closed copy in a grandchild could make `bzdisplayd` see end-of-file.
+
+## Step 17: bzdisplayd takes the screen
+
+Where: [`userspace/system/bzdisplayd/src/main.rs`](../../../userspace/system/bzdisplayd/src/main.rs) `main`, `publish_window_size`, `render_loop`; [`userspace/system/bzdisplayd/src/framebuffer.rs`](../../../userspace/system/bzdisplayd/src/framebuffer.rs) `FramebufferSurface::open`; kernel side `sys_framebuffer_map` in [`kernel/src/systemcalls/threads.rs`](../../../kernel/src/systemcalls/threads.rs).
+
+What happens:
+`FramebufferSurface::open` calls `sys_framebuffer_map`, which maps the boot framebuffer saved in step 4 into `bzdisplayd`'s address space.
+`bzdisplayd` loads the JetBrainsMono font, clears the screen and reports its text grid size to the terminal with `TIOCSWINSZ` on `/dev/tty`.
+`render_loop` makes fd 0 non-blocking and loops: it reads bytes from the display pipe, decodes UTF-8 and a small set of ANSI escape sequences, and draws glyphs.
+When no data arrives, it blinks the cursor.
+
+If no font is found, it stays resident without drawing (`render_loop_no_font`).
+
+## Step 18: permissiond registers
+
+Where: [`userspace/system/permissiond/src/main.rs`](../../../userspace/system/permissiond/src/main.rs) `_start`; kernel side [`kernel/src/systemcalls/bpm.rs`](../../../kernel/src/systemcalls/bpm.rs) `sys_register_permissiond`, `sys_bpm_read_request`, `sys_bpm_respond`.
+
+What happens:
+`permissiond` registers itself with the kernel as the Binary Permission Model (BPM) daemon (`raw_bpm_register`).
+It then loops: it reads one permission request, decides from the stored policy or by asking the user, and answers.
+When no request is pending it yields the CPU.
+It plays no further part in reaching the prompt, but it must be running before the user starts a program outside `/system/bin`.
+
+## Step 19: the shell prints its prompt
+
+Where: [`userspace/programs/sh/src/main.rs`](../../../userspace/programs/sh/src/main.rs) `_start`, `ShellState::init`, `shell_main`; kernel side [`kernel/src/systemcalls/io.rs`](../../../kernel/src/systemcalls/io.rs) `sys_write`.
+
+```mermaid
+sequenceDiagram
+    participant Sh as sh shell_main
+    participant K as sys_write
+    participant UART as PL011 serial
+    participant Pipe as display pipe
+    participant D as bzdisplayd render_loop
+    Sh->>Sh: setpgid(0,0), tcsetpgrp(0, shell_pid)
+    Sh->>K: write(1, "Bazzulto sh\r\n")
+    Sh->>K: write(2, "$ ")
+    K->>UART: "[stderr] $ " (debug mirror)
+    K->>Pipe: append "$ "
+    D->>Pipe: read
+    D->>D: draw "$ " and the cursor
+```
+
+What happens:
+`_start` sets up BSL, then `ShellState::init` imports the environment and sets `PS1` to `$ ` if it is not already set.
+With no arguments, the shell is interactive and `shell_main` runs.
+It writes the banner `Bazzulto sh` to stdout.
+It sets up job control: it ignores SIGTSTP, SIGTTIN and SIGTTOU, puts itself in its own process group (`setpgid(0, 0)`), and makes that group the terminal's foreground group (`tcsetpgrp` on fd 0).
+Then it enters its loop and writes the prompt `$ ` to stderr (fd 2).
+
+fd 1 and fd 2 are the display pipe (step 16), so `bzdisplayd` draws the banner and the prompt.
+fd 0 is still the kernel terminal, so keystrokes come from the virtio keyboard.
+When the shell reads the terminal, `sys_read` points the terminal echo at the shell's stdout pipe, so typed characters also appear through `bzdisplayd`.
+
+`sys_write` also mirrors every write to fd 1 or fd 2 onto the serial port as `[stdout]` and `[stderr]` lines.
+`tests/run_qemu.py` waits for that `[stderr] $ ` line to know the system has booted.
+
+## Step 20: bzinit supervises
+
+Where: [`userspace/system/bzinit/src/main.rs`](../../../userspace/system/bzinit/src/main.rs) `main` (wait loop); [`userspace/system/bzinit/src/supervisor.rs`](../../../userspace/system/bzinit/src/supervisor.rs) `handle_child_exit`, `write_state`.
+
+What happens:
+`bzinit` writes `/data/logs/services.state` (read by `bzctl`) and loops on `wait`.
+When a service exits, `handle_child_exit` restarts it according to its `restart` policy; all three shipped services use `always`, so typing `exit` in the shell brings a new shell.
+
+## Where to go next
+
+- [ARCHITECTURE.md](../../../ARCHITECTURE.md): the map of all subsystems.
+- [Glossary](../../glossary.md).
+- Planned walkthroughs (not written yet): a syscall from `write()` to the UART, a page fault and copy-on-write, `fork` + `exec`, a timer tick and context switch, signal delivery, opening a file on Btrfs, the Binary Permission Model prompt.
+- READMEs for the code in this walkthrough: [`arch`](../../../kernel/src/arch/README.md), [`memory`](../../../kernel/src/memory/README.md), [`platform`](../../../kernel/src/platform/README.md), [`smp`](../../../kernel/src/smp/README.md), [`scheduler`](../../../kernel/src/scheduler/README.md), [`fs`](../../../kernel/src/fs/README.md), [`loader`](../../../kernel/src/loader/README.md), [`bzinit`](../../../userspace/system/bzinit/README.md), [`bzdisplayd`](../../../userspace/system/bzdisplayd/README.md), [`permissiond`](../../../userspace/system/permissiond/README.md), [`sh`](../../../userspace/programs/sh/README.md).
