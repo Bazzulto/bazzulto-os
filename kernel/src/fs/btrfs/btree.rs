@@ -6,9 +6,7 @@
 //
 // This module implements:
 //   - `search_slot`: find the item (or insertion point) for a given key.
-//   - `search_exact`: find an item with an exact key match.
 //   - `search_first_ge`: find the first item whose key >= the search key.
-//   - `iter_items_from`: iterate leaf items starting from a given slot.
 //
 // All operations work on a `BtrfsVolume` which provides the chunk map and
 // disk I/O.
@@ -29,12 +27,8 @@ pub struct SearchResult {
     /// Raw bytes of the leaf node that contains (or would contain) the key.
     pub leaf: Vec<u8>,
     /// Slot index (0-based) within the leaf.
-    ///
-    /// If `exact` is true, `leaf[slot]` matches the search key exactly.
-    /// If `exact` is false, `slot` is the insertion point (first key > search key).
+    /// Slot of the key, or the insertion point (first key > search key).
     pub slot: usize,
-    /// Whether the key was found exactly.
-    pub exact: bool,
     /// Number of items in this leaf.
     pub nritems: usize,
 }
@@ -83,14 +77,9 @@ pub fn search_slot(
         if current_level == 0 {
             // Leaf node — binary search for the key.
             let slot = binary_search_leaf(&node, nritems, key);
-            let exact = slot < nritems && {
-                let item = get_leaf_item(&node, slot);
-                item.key == *key
-            };
             return Some(SearchResult {
                 leaf: node,
                 slot,
-                exact,
                 nritems,
             });
         } else {
@@ -101,21 +90,6 @@ pub fn search_slot(
             current_level -= 1;
         }
     }
-}
-
-/// Search for exactly the given key.  Returns `None` if not found.
-pub fn search_exact(
-    disk: &dyn BlockDevice,
-    partition_start_lba: u64,
-    chunk_map: &ChunkMap,
-    nodesize: u32,
-    root_logical: u64,
-    root_level: u8,
-    key: &BtrfsKey,
-) -> Option<SearchResult> {
-    let result = search_slot(disk, partition_start_lba, chunk_map, nodesize,
-                             root_logical, root_level, key)?;
-    if result.exact { Some(result) } else { None }
 }
 
 /// Search for the first item whose key >= `key`.
@@ -148,16 +122,6 @@ pub fn get_item_data<'a>(leaf: &'a [u8], slot: usize) -> Option<(BtrfsKey, &'a [
     Some((item.key, &leaf[data_start..data_end]))
 }
 
-/// Iterator over consecutive leaf items starting from `start_slot`.
-///
-/// Yields `(key, data)` for each item.  Does NOT cross to the next leaf —
-/// callers must handle leaf boundaries separately if needed.
-pub fn iter_items_from(leaf: &[u8], start_slot: usize, nritems: usize)
-    -> impl Iterator<Item = (BtrfsKey, &[u8])>
-{
-    (start_slot..nritems).filter_map(move |i| get_item_data(leaf, i))
-}
-
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
@@ -169,7 +133,7 @@ fn get_leaf_item(node: &[u8], index: usize) -> BtrfsItem {
 }
 
 /// Read the `BtrfsKeyPtr` at slot `index` in an internal node.
-fn get_keyptr(node: &[u8], index: usize) -> BtrfsKeyPtr {
+pub fn get_keyptr(node: &[u8], index: usize) -> BtrfsKeyPtr {
     let offset = BtrfsHeader::SIZE + index * BtrfsKeyPtr::SIZE;
     BtrfsKeyPtr::from_bytes(&node[offset..])
 }

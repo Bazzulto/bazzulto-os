@@ -30,6 +30,26 @@ pub use crate::process::MAX_OPEN_FILE_DESCRIPTORS;
 // FileDescriptor
 // ---------------------------------------------------------------------------
 
+/// The offset of an open file. Descriptors that come from the same `open`
+/// (through `dup` or `fork`) share one, so a child's writes advance the
+/// position its parent continues from (POSIX "open file description").
+#[derive(Clone)]
+pub struct FileOffset(alloc::sync::Arc<core::sync::atomic::AtomicU64>);
+
+impl FileOffset {
+    pub fn new(offset: u64) -> Self {
+        FileOffset(alloc::sync::Arc::new(core::sync::atomic::AtomicU64::new(offset)))
+    }
+
+    pub fn get(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set(&self, offset: u64) {
+        self.0.store(offset, core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// A concrete open file.
 pub enum FileDescriptor {
     /// A file in the read-only ramfs.
@@ -52,7 +72,16 @@ pub enum FileDescriptor {
     InoFile {
         inode: Arc<dyn Inode>,
         /// Current read/write position.
-        position: u64,
+        position: FileOffset,
+        /// For a directory opened by path (`sys_open`): its canonical
+        /// absolute path, so `fchdir` can make it the working directory,
+        /// which is a path (`Process::cwd_path`). An inode cannot name
+        /// itself: it has no parent pointer, and the walk that found it
+        /// knew which mounts it crossed. `rename` keeps it up to date when
+        /// the directory or one above it moves
+        /// (`systemcalls::vfs::follow_renamed_directory`), so it follows
+        /// the directory, not its old name. `None` for everything else.
+        directory_path: Option<alloc::string::String>,
     },
 }
 
@@ -80,10 +109,11 @@ impl FileDescriptor {
                     position: snapshot.position,
                 }))
             }
-            FileDescriptor::InoFile { inode, position } => {
+            FileDescriptor::InoFile { inode, position, directory_path } => {
                 Some(FileDescriptor::InoFile {
                     inode: inode.clone(),
-                    position: *position,
+                    position: position.clone(),
+                    directory_path: directory_path.clone(),
                 })
             }
         }
@@ -107,19 +137,19 @@ impl FileDescriptor {
                 if handle.end() != PipeEnd::ReadEnd {
                     return -9; // EBADF — writing end used for read
                 }
-                pipe_read_blocking(handle, destination) as i64
+                pipe_read_blocking(handle, destination)
             }
             FileDescriptor::Tty => {
                 // Read a line from the TTY.
-                crate::drivers::tty::tty_read_bytes(destination) as i64
+                crate::drivers::tty::tty_read_bytes(destination)
             }
             FileDescriptor::ProcFile(snapshot) => {
                 snapshot.read(destination) as i64
             }
-            FileDescriptor::InoFile { inode, position } => {
-                match inode.read_at(*position, destination) {
+            FileDescriptor::InoFile { inode, position, .. } => {
+                match inode.read_at(position.get(), destination) {
                     Ok(n) => {
-                        *position += n as u64;
+                        position.set(position.get() + n as u64);
                         n as i64
                     }
                     Err(error) => error.to_errno(),
@@ -159,10 +189,10 @@ impl FileDescriptor {
             FileDescriptor::ProcFile(_) => {
                 -9 // EBADF — read-only
             }
-            FileDescriptor::InoFile { inode, position } => {
-                match inode.write_at(*position, source) {
+            FileDescriptor::InoFile { inode, position, .. } => {
+                match inode.write_at(position.get(), source) {
                     Ok(n) => {
-                        *position += n as u64;
+                        position.set(position.get() + n as u64);
                         n as i64
                     }
                     Err(error) => error.to_errno(),
@@ -190,18 +220,18 @@ impl FileDescriptor {
                 *position = new_position as usize;
                 new_position as i64
             }
-            FileDescriptor::InoFile { inode, position } => {
+            FileDescriptor::InoFile { inode, position, .. } => {
                 let file_size = inode.stat().size as i64;
                 let new_pos: i64 = match whence {
                     0 => offset,
-                    1 => *position as i64 + offset,
+                    1 => position.get() as i64 + offset,
                     2 => file_size + offset,
                     _ => return -22,
                 };
                 if new_pos < 0 {
                     return -22;
                 }
-                *position = new_pos as u64;
+                position.set(new_pos as u64);
                 new_pos
             }
             _ => -29, // ESPIPE — not seekable
@@ -304,6 +334,16 @@ impl FileDescriptorTable {
     /// Get a shared reference to the descriptor at `fd`, or `None` if closed/out of range.
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
         self.slots.get(fd)?.as_ref()
+    }
+
+    /// Call `update` on the remembered path of every open directory
+    /// (`InoFile::directory_path`); `rename` uses it to keep them current.
+    pub fn for_each_directory_path(&mut self, mut update: impl FnMut(&mut alloc::string::String)) {
+        for slot in self.slots.iter_mut() {
+            if let Some(FileDescriptor::InoFile { directory_path: Some(path), .. }) = slot {
+                update(path);
+            }
+        }
     }
 
     /// Close the file descriptor `fd`, dropping the descriptor.

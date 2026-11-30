@@ -5,10 +5,16 @@
 // Blocking semantics: read blocks if buffer empty and writers exist,
 // write blocks if buffer full and readers exist.
 //
-// The shared buffer lives inside the FifoInode, which is itself held behind
-// an Arc<dyn Inode> in the tmpfs directory.  Every open() call that resolves
-// to this inode gets a clone of the same Arc, so all openers share the same
-// ring buffer.
+// The shared buffer lives inside the FifoInode. In a tmpfs directory the
+// FifoInode itself is the directory entry, so every open() that resolves the
+// path gets a clone of the same Arc and all openers share one ring buffer.
+//
+// A disk file system cannot store a ring buffer. On Btrfs, mkfifo writes an
+// ordinary S_IFIFO inode (owner, mode, times, no data), and a lookup of that
+// inode returns `FifoInode::attached`: the FifoInode registered for that
+// on-disk identity, or a new one. The registry holds weak references, so the
+// buffer lives exactly as long as someone has the FIFO open or resolved, as
+// on Linux; after a reboot the inode is still there and opens a fresh buffer.
 //
 // Reference: POSIX.1-2017 §10 (Pipes and FIFOs).
 
@@ -16,8 +22,9 @@ extern crate alloc;
 
 use core::cell::UnsafeCell;
 
-use super::inode::{alloc_inode_number, DirEntry, FsError, Inode, InodeStat, InodeType};
-use alloc::sync::Arc;
+use super::inode::{alloc_inode_number, DirEntry, FileTime, FsError, Inode, InodeStat, InodeType};
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
 
 // ---------------------------------------------------------------------------
 // Ring buffer capacity
@@ -133,7 +140,17 @@ impl FifoBuffer {
 pub struct FifoInode {
     inode_number: u64,
     inner: UnsafeCell<FifoBuffer>,
+    /// The on-disk inode this FIFO stands for (Btrfs), or `None` for a
+    /// tmpfs FIFO. Metadata (owner, mode, times) is read from and written
+    /// to it, so `ls -l`, `chmod` and `rename` see the real file.
+    backing: Option<Arc<dyn Inode>>,
 }
+
+/// FIFOs attached to on-disk inodes, by `Inode::btrfs_identity`.
+struct AttachedFifos(UnsafeCell<BTreeMap<(usize, u64), Weak<FifoInode>>>);
+// SAFETY: single-core; only touched with IRQs disabled.
+unsafe impl Sync for AttachedFifos {}
+static ATTACHED_FIFOS: AttachedFifos = AttachedFifos(UnsafeCell::new(BTreeMap::new()));
 
 // SAFETY: Bazzulto OS is single-core with IRQs disabled during all kernel
 // operations.  There is never concurrent access from multiple hardware threads.
@@ -146,7 +163,27 @@ impl FifoInode {
         Arc::new(Self {
             inode_number: alloc_inode_number(),
             inner: UnsafeCell::new(FifoBuffer::new()),
+            backing: None,
         })
+    }
+
+    /// The FIFO for the on-disk FIFO inode `backing`: the one already in use
+    /// for that inode, so every opener shares its buffer, or a new one.
+    pub fn attached(backing: Arc<dyn Inode>) -> Arc<dyn Inode> {
+        let Some(identity) = backing.btrfs_identity() else { return backing };
+        // SAFETY: single-core, IRQs disabled during VFS calls.
+        let registry = unsafe { &mut *ATTACHED_FIFOS.0.get() };
+        if let Some(fifo) = registry.get(&identity).and_then(Weak::upgrade) {
+            return fifo;
+        }
+        registry.retain(|_, fifo| fifo.strong_count() > 0);
+        let fifo = Arc::new(Self {
+            inode_number: alloc_inode_number(),
+            inner: UnsafeCell::new(FifoBuffer::new()),
+            backing: Some(backing),
+        });
+        registry.insert(identity, Arc::downgrade(&fifo));
+        fifo
     }
 
     /// Increment the reader open-count.
@@ -224,6 +261,9 @@ impl Inode for FifoInode {
     fn stat(&self) -> InodeStat {
         // SAFETY: single-core, IRQs disabled at callsite.
         let buffer = unsafe { &*self.inner.get() };
+        if let Some(backing) = &self.backing {
+            return InodeStat { size: buffer.byte_count as u64, ..backing.stat() };
+        }
         InodeStat {
             inode_number: self.inode_number,
             size: buffer.byte_count as u64,
@@ -364,5 +404,25 @@ impl Inode for FifoInode {
 
     fn unlink(&self, _name: &str) -> Result<(), FsError> {
         Err(FsError::NotDirectory)
+    }
+
+    fn set_mode(&self, mode: u64) -> Result<(), FsError> {
+        self.backing.as_ref().map_or(Ok(()), |backing| backing.set_mode(mode))
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        self.backing.as_ref().map_or(Ok(()), |backing| backing.set_owner(uid, gid))
+    }
+
+    fn times(&self) -> [FileTime; 3] {
+        self.backing.as_ref().map_or([(0, 0); 3], |backing| backing.times())
+    }
+
+    fn set_times(&self, access: Option<FileTime>, modify: Option<FileTime>) -> Result<(), FsError> {
+        self.backing.as_ref().map_or(Ok(()), |backing| backing.set_times(access, modify))
+    }
+
+    fn btrfs_identity(&self) -> Option<(usize, u64)> {
+        self.backing.as_ref().and_then(|backing| backing.btrfs_identity())
     }
 }

@@ -1,23 +1,16 @@
 // fs/btrfs/mod.rs — Btrfs filesystem driver for the Bazzulto kernel.
 //
-// Implements a single-device, uncompressed Btrfs read-write driver that
-// integrates with the kernel VFS via the `Inode` trait.
+// A single-device, uncompressed Btrfs read-write driver that integrates with
+// the kernel VFS via the `Inode` trait.
 //
-// Supported features:
-//   - Superblock parsing and validation (CRC32C).
-//   - Chunk tree bootstrapping and logical → physical mapping.
-//   - B-tree search and iteration.
-//   - Read: inode metadata, directory listing, file data (inline + regular extents).
-//   - Write: file create, directory create, file write, unlink.
-//   - Copy-on-write leaf mutation with superblock commit.
+//   - `superblock`, `chunk`: mount-time parsing, logical → physical mapping.
+//   - `tree`:  FS tree range queries and copy-on-write transactions.
+//   - `ops`:   files, directories, links and attributes on top of `tree`.
+//   - `write`: block allocator and node serialization.
 //
-// Not supported in v1.0:
-//   - Compression (zlib, lzo, zstd).
-//   - RAID / multi-device.
-//   - Snapshots / subvolumes beyond the default (objectid 5).
-//   - Leaf splitting (fails if a leaf is full — relies on mkfs leaving room).
-//   - Free space tree (uses simple bump allocator per chunk).
-//   - Reflinks / deduplication.
+// Not supported: compression, RAID / multi-device, subvolumes other than the
+// default one, reflinks, timestamps, and the on-disk extent tree (free space
+// is recomputed from the live trees at mount).
 //
 // Reference: btrfs on-disk format, Linux kernel fs/btrfs/.
 
@@ -25,19 +18,21 @@ pub mod btree;
 pub mod chunk;
 pub mod crc32c;
 pub mod ondisk;
-pub mod read;
+mod ops;
 pub mod superblock;
+mod tree;
 pub mod write;
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fs::inode::{
-    alloc_inode_number, DirEntry, FsError, Inode, InodeStat, InodeType,
+    DirEntry, FileTime, FsError, Inode, InodeStat, InodeType,
 };
 use crate::hal::disk::BlockDevice;
 use crate::sync::SpinLock;
@@ -46,9 +41,14 @@ use self::chunk::ChunkMap;
 use self::ondisk::*;
 use self::write::ChunkAllocator;
 
-// ---------------------------------------------------------------------------
-// BtrfsVolume — per-mount state
-// ---------------------------------------------------------------------------
+const MODE_REGULAR_FILE: u32 = 0o100644;
+const MODE_DIRECTORY: u32 = 0o040755;
+const MODE_SYMLINK: u32 = 0o120777;
+const MODE_TYPE_MASK: u32 = 0o170000;
+/// Named pipe and socket: on disk they are bare inodes (owner, mode,
+/// times); what they lead to lives in memory (`fs::fifo`, `ipc::socket`).
+const MODE_FIFO: u32 = 0o010000;
+const MODE_SOCKET: u32 = 0o140000;
 
 /// All mutable state for a mounted Btrfs volume.
 ///
@@ -56,14 +56,25 @@ use self::write::ChunkAllocator;
 pub struct BtrfsVolume {
     disk: Arc<dyn BlockDevice>,
     partition_start_lba: u64,
-    pub superblock: BtrfsSuperblock,
-    pub chunk_map: ChunkMap,
-    pub generation: u64,
-    pub root_tree_root: u64,
-    pub root_tree_level: u8,
-    pub fs_tree_root: u64,
-    pub fs_tree_level: u8,
-    pub allocator: ChunkAllocator,
+    superblock: BtrfsSuperblock,
+    chunk_map: ChunkMap,
+    /// Generation of the transaction being built.
+    generation: u64,
+    root_tree_root: u64,
+    root_tree_level: u8,
+    fs_tree_root: u64,
+    fs_tree_level: u8,
+    allocator: ChunkAllocator,
+    next_objectid: u64,
+    /// Recently used tree nodes by logical address.
+    node_cache: Vec<(u64, Vec<u8>)>,
+    /// Blocks allocated by the running transaction, released if it fails.
+    pending_allocations: Vec<(u64, u64)>,
+    /// Blocks the running transaction stops using, released once it commits.
+    pending_frees: Vec<(u64, u64)>,
+    /// Objects some `BtrfsInode` refers to. Dropping a `BtrfsInode` only
+    /// releases its `Arc`, so a drop never takes the volume lock or does I/O.
+    handles: BTreeMap<u64, Weak<()>>,
 }
 
 impl BtrfsVolume {
@@ -71,190 +82,80 @@ impl BtrfsVolume {
         self.superblock.nodesize
     }
 
-    /// Write a B-tree node using the volume's allocator and disk.
-    fn write_node(&mut self, node_data: &mut Vec<u8>) -> Option<u64> {
-        let nodesize = self.nodesize();
-        write::write_node(
-            &*self.disk, self.partition_start_lba, &self.chunk_map,
-            &mut self.allocator, nodesize, node_data,
-        )
-    }
-
-    /// Create an extent for file data.
-    fn create_extent(&mut self, generation: u64, data: &[u8]) -> Option<Vec<u8>> {
-        let nodesize = self.nodesize();
-        write::create_extent_for_data(
-            &*self.disk, self.partition_start_lba, &self.chunk_map,
-            &mut self.allocator, generation, data, nodesize,
-        )
-    }
-
-    /// Update root tree and commit superblock.
-    fn commit(&mut self, new_fs_root: u64, new_fs_level: u8) {
-        self.fs_tree_root = new_fs_root;
-        let generation = self.generation;
-        let nodesize = self.nodesize();
-        let bytes_used = self.allocator.bytes_used(
-            BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_METADATA,
-        );
-
-        // Update root tree entry for FS tree.
-        if let Some((new_root_tree, new_root_level)) = self.update_root_tree_fs_entry(
-            new_fs_root, new_fs_level, generation,
-        ) {
-            self.root_tree_root = new_root_tree;
-            self.root_tree_level = new_root_level;
+    /// The token every `BtrfsInode` of `objectid` holds while it exists.
+    fn handle(&mut self, objectid: u64) -> Arc<()> {
+        if let Some(handle) = self.handles.get(&objectid).and_then(Weak::upgrade) {
+            return handle;
         }
-
-        let new_gen = generation + 1;
-        write::commit_superblock(
-            &*self.disk, self.partition_start_lba, &self.superblock,
-            self.root_tree_root, self.root_tree_level, new_gen, bytes_used,
-        );
-        self.generation = new_gen;
-    }
-
-    /// Update the root tree's FS tree entry to point to a new root node.
-    fn update_root_tree_fs_entry(
-        &mut self,
-        new_fs_root: u64,
-        new_fs_level: u8,
-        generation: u64,
-    ) -> Option<(u64, u8)> {
-        let nodesize = self.nodesize();
-        let key = BtrfsKey::new(BTRFS_FS_TREE_OBJECTID, BTRFS_ROOT_ITEM_KEY, 0);
-        let result = btree::search_first_ge(
-            &*self.disk, self.partition_start_lba, &self.chunk_map, nodesize,
-            self.root_tree_root, self.root_tree_level, &key,
-        )?;
-
-        let (_, data) = btree::get_item_data(&result.leaf, result.slot)?;
-        if data.len() < BtrfsRootItem::SIZE { return None; }
-
-        let mut root_item = BtrfsRootItem::from_bytes(data);
-        root_item.bytenr = new_fs_root;
-        root_item.level = new_fs_level;
-        root_item.generation = generation;
-        root_item.generation_v2 = generation;
-        root_item.ctransid = generation;
-
-        let mut new_data = vec![0u8; BtrfsRootItem::SIZE];
-        root_item.to_bytes(&mut new_data);
-
-        let header = BtrfsHeader::from_bytes(&result.leaf);
-        let nritems = header.nritems as usize;
-        let mut items: Vec<(BtrfsKey, Vec<u8>)> = Vec::with_capacity(nritems);
-        for i in 0..nritems {
-            if let Some((k, d)) = btree::get_item_data(&result.leaf, i) {
-                if i == result.slot {
-                    items.push((k, new_data.clone()));
-                } else {
-                    items.push((k, d.to_vec()));
-                }
-            }
+        // Forget dead entries now and then so lookups do not grow the map forever.
+        if self.handles.len().is_power_of_two() {
+            self.handles.retain(|_, handle| handle.strong_count() > 0);
         }
-        let refs: Vec<(BtrfsKey, &[u8])> = items.iter()
-            .map(|(k, d)| (*k, d.as_slice())).collect();
-        let fsid = self.superblock.fsid;
-        let mut new_leaf = write::build_leaf(
-            nodesize, header.owner, generation, &fsid, &refs,
-        );
-
-        let new_root_tree = self.write_node(&mut new_leaf)?;
-        Some((new_root_tree, 0))
+        let handle = Arc::new(());
+        self.handles.insert(objectid, Arc::downgrade(&handle));
+        handle
     }
 
-    /// Allocate a new objectid for the FS tree.
-    fn allocate_objectid(&self) -> u64 {
-        BTRFS_FIRST_FREE_OBJECTID + self.generation * 100 + 1
-    }
-
-    /// Find the next DIR_INDEX sequence number for a directory.
-    fn find_next_dir_index(&self, dir_objectid: u64) -> u64 {
-        let nodesize = self.nodesize();
-        let search_key = BtrfsKey::new(dir_objectid, BTRFS_DIR_INDEX_KEY, u64::MAX);
-        let result = btree::search_slot(
-            &*self.disk, self.partition_start_lba, &self.chunk_map,
-            nodesize, self.fs_tree_root, self.fs_tree_level, &search_key,
-        );
-        match result {
-            Some(r) if r.slot > 0 => {
-                if let Some((key, _)) = btree::get_item_data(&r.leaf, r.slot - 1) {
-                    if key.objectid == dir_objectid && key.item_type == BTRFS_DIR_INDEX_KEY {
-                        return key.offset + 1;
-                    }
-                }
-                2
-            }
-            _ => 2,
-        }
+    /// Whether a descriptor, mapping or working directory still uses the object.
+    fn is_open(&self, objectid: u64) -> bool {
+        self.handles.get(&objectid).is_some_and(|handle| handle.strong_count() > 0)
     }
 }
 
-// ---------------------------------------------------------------------------
-// BtrfsInode — kernel VFS inode
-// ---------------------------------------------------------------------------
-
 /// A VFS inode backed by a Btrfs FS tree object.
 pub struct BtrfsInode {
-    vfs_inode_number: u64,
     btrfs_objectid: u64,
     volume: Arc<SpinLock<BtrfsVolume>>,
+    /// Keeps the object alive after its last name is removed (orphan).
+    _handle: Arc<()>,
 }
 
 unsafe impl Send for BtrfsInode {}
 unsafe impl Sync for BtrfsInode {}
 
 impl BtrfsInode {
-    fn new(btrfs_objectid: u64, volume: Arc<SpinLock<BtrfsVolume>>) -> Arc<dyn Inode> {
+    /// `state` is the locked `volume`, so the object cannot be deleted
+    /// between finding it and registering the new inode.
+    fn new(btrfs_objectid: u64, volume: Arc<SpinLock<BtrfsVolume>>, state: &mut BtrfsVolume) -> Arc<dyn Inode> {
         Arc::new(BtrfsInode {
-            vfs_inode_number: alloc_inode_number(),
             btrfs_objectid,
+            _handle: state.handle(btrfs_objectid),
             volume,
         })
     }
 
-    fn make_child(&self, child_objectid: u64) -> Arc<dyn Inode> {
-        BtrfsInode::new(child_objectid, Arc::clone(&self.volume))
+    fn volume_identity(&self) -> usize {
+        Arc::as_ptr(&self.volume) as usize
     }
 }
 
 impl Inode for BtrfsInode {
     fn inode_type(&self) -> InodeType {
-        let vol = self.volume.lock();
-        let inode = read::read_inode(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            vol.nodesize(), vol.fs_tree_root, vol.fs_tree_level,
-            self.btrfs_objectid,
-        );
-        match inode {
-            Some(i) if i.is_directory() => InodeType::Directory,
-            Some(i) if i.is_symlink() => InodeType::Symlink,
+        match self.volume.lock().inode(self.btrfs_objectid) {
+            Some(inode) if inode.is_directory() => InodeType::Directory,
+            Some(inode) if inode.is_symlink() => InodeType::Symlink,
+            Some(inode) if inode.mode & MODE_TYPE_MASK == MODE_FIFO => InodeType::Fifo,
+            // The inode model has no socket type; sockets pass as devices.
+            Some(inode) if inode.mode & MODE_TYPE_MASK == MODE_SOCKET => InodeType::CharDevice,
             _ => InodeType::RegularFile,
         }
     }
 
     fn stat(&self) -> InodeStat {
-        let vol = self.volume.lock();
-        let inode = read::read_inode(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            vol.nodesize(), vol.fs_tree_root, vol.fs_tree_level,
-            self.btrfs_objectid,
-        );
-        match inode {
-            Some(i) => InodeStat {
-                inode_number: self.vfs_inode_number,
-                size: i.size,
-                mode: i.mode as u64,
-                nlinks: i.nlink as u64,
-                uid: i.uid,
-                gid: i.gid,
+        match self.volume.lock().inode(self.btrfs_objectid) {
+            Some(inode) => InodeStat {
+                inode_number: self.btrfs_objectid,
+                size: inode.size,
+                mode: inode.mode as u64,
+                nlinks: inode.nlink as u64,
+                uid: inode.uid,
+                gid: inode.gid,
             },
             None => InodeStat {
-                inode_number: self.vfs_inode_number,
+                inode_number: self.btrfs_objectid,
                 size: 0,
-                mode: 0o100644,
-                nlinks: 1,
+                mode: MODE_REGULAR_FILE as u64,
+                nlinks: 0,
                 uid: 0,
                 gid: 0,
             },
@@ -262,104 +163,40 @@ impl Inode for BtrfsInode {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let vol = self.volume.lock();
-        let bytes = read::read_file(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            vol.nodesize(), vol.fs_tree_root, vol.fs_tree_level,
-            self.btrfs_objectid, offset, buf,
-        );
-        Ok(bytes)
+        self.volume.lock().read_file(self.btrfs_objectid, offset, buf)
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, FsError> {
-        let mut vol = self.volume.lock();
-        let generation = vol.generation;
-        let nodesize = vol.nodesize();
-
-        // Read current inode.
-        let inode = read::read_inode(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            nodesize, vol.fs_tree_root, vol.fs_tree_level,
-            self.btrfs_objectid,
-        ).ok_or(FsError::NotFound)?;
-
-        // Create extent data.
-        let extent_data = vol.create_extent(generation, buf)
-            .ok_or(FsError::OutOfMemory)?;
-
-        let extent_key = BtrfsKey::new(self.btrfs_objectid, BTRFS_EXTENT_DATA_KEY, offset);
-
-        // Search for FS tree leaf.
-        let search_key = BtrfsKey::new(self.btrfs_objectid, BTRFS_INODE_ITEM_KEY, 0);
-        let result = btree::search_slot(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            nodesize, vol.fs_tree_root, vol.fs_tree_level, &search_key,
-        ).ok_or(FsError::IoError)?;
-
-        // Insert extent item into leaf.
-        let new_leaf = write::insert_item_into_leaf(
-            &result.leaf, nodesize, &extent_key, &extent_data,
-        ).ok_or(FsError::OutOfMemory)?;
-
-        // Update inode size.
-        let new_size = (offset + buf.len() as u64).max(inode.size);
-        let mut updated_leaf = update_inode_size_in_leaf(
-            &new_leaf, nodesize, self.btrfs_objectid, new_size, generation,
-        ).unwrap_or(new_leaf);
-
-        // Write CoW leaf.
-        let new_root = vol.write_node(&mut updated_leaf).ok_or(FsError::IoError)?;
-
-        // Commit.
-        vol.commit(new_root, 0);
-        Ok(buf.len())
+        self.volume.lock().write_file(self.btrfs_objectid, offset, buf)
     }
 
     fn truncate(&self, new_size: u64) -> Result<(), FsError> {
-        let mut vol = self.volume.lock();
-        let nodesize = vol.nodesize();
-        let generation = vol.generation;
-
-        let search_key = BtrfsKey::new(self.btrfs_objectid, BTRFS_INODE_ITEM_KEY, 0);
-        let result = btree::search_slot(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            nodesize, vol.fs_tree_root, vol.fs_tree_level, &search_key,
-        ).ok_or(FsError::IoError)?;
-
-        let mut updated_leaf = update_inode_size_in_leaf(
-            &result.leaf, nodesize, self.btrfs_objectid, new_size, generation,
-        ).ok_or(FsError::IoError)?;
-
-        let new_root = vol.write_node(&mut updated_leaf).ok_or(FsError::IoError)?;
-        vol.commit(new_root, 0);
-        Ok(())
+        self.volume.lock().truncate_file(self.btrfs_objectid, new_size)
     }
 
     fn lookup(&self, name: &str) -> Option<Arc<dyn Inode>> {
-        let vol = self.volume.lock();
-        let entry = read::lookup_dir(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            vol.nodesize(), vol.fs_tree_root, vol.fs_tree_level,
-            self.btrfs_objectid, name,
-        )?;
-        drop(vol);
-        Some(self.make_child(entry.objectid))
+        let mut volume = self.volume.lock();
+        let entry = volume.lookup_entry(self.btrfs_objectid, name)?;
+        let node = BtrfsInode::new(entry.objectid, Arc::clone(&self.volume), &mut volume);
+        drop(volume);
+        // A FIFO or socket inode is only a name with metadata: hand out the
+        // in-memory object that stands for it.
+        Some(match entry.file_type {
+            BTRFS_FT_FIFO => crate::fs::fifo::FifoInode::attached(node),
+            BTRFS_FT_SOCK => crate::ipc::socket::BoundSocketInode::attached(node),
+            _ => node,
+        })
     }
 
     fn readdir(&self, index: usize) -> Option<DirEntry> {
-        let vol = self.volume.lock();
-        let entry = read::readdir_index(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            vol.nodesize(), vol.fs_tree_root, vol.fs_tree_level,
-            self.btrfs_objectid, index,
-        )?;
+        let (_, entry) = self.volume.lock().entries(self.btrfs_objectid).into_iter().nth(index)?;
         Some(DirEntry {
             name: entry.name,
             inode_type: match entry.file_type {
                 BTRFS_FT_DIR => InodeType::Directory,
                 BTRFS_FT_SYMLINK => InodeType::Symlink,
                 BTRFS_FT_FIFO => InodeType::Fifo,
-                BTRFS_FT_CHRDEV => InodeType::CharDevice,
+                BTRFS_FT_CHRDEV | BTRFS_FT_SOCK => InodeType::CharDevice,
                 _ => InodeType::RegularFile,
             },
             inode_number: entry.objectid,
@@ -367,109 +204,78 @@ impl Inode for BtrfsInode {
     }
 
     fn create(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
-        let mut vol = self.volume.lock();
-        let nodesize = vol.nodesize();
-        let generation = vol.generation;
-        let new_objectid = vol.allocate_objectid();
-        let next_index = vol.find_next_dir_index(self.btrfs_objectid);
-
-        let inode_item = make_inode_item(generation, 0o100644, 0);
-        let inode_ref_data = make_inode_ref(name, next_index);
-        let dir_item_data = make_dir_item(new_objectid, BTRFS_FT_REG_FILE, generation, name);
-        let dir_index_data = dir_item_data.clone();
-
-        let dir_item_key = BtrfsKey::new(
-            self.btrfs_objectid, BTRFS_DIR_ITEM_KEY, btrfs_name_hash(name.as_bytes()),
-        );
-        let dir_index_key = BtrfsKey::new(self.btrfs_objectid, BTRFS_DIR_INDEX_KEY, next_index);
-        let inode_item_key = BtrfsKey::new(new_objectid, BTRFS_INODE_ITEM_KEY, 0);
-        let inode_ref_key = BtrfsKey::new(new_objectid, BTRFS_INODE_REF_KEY, self.btrfs_objectid);
-
-        let search_key = BtrfsKey::new(self.btrfs_objectid, BTRFS_INODE_ITEM_KEY, 0);
-        let result = btree::search_slot(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            nodesize, vol.fs_tree_root, vol.fs_tree_level, &search_key,
-        ).ok_or(FsError::IoError)?;
-
-        let mut leaf = result.leaf;
-        for (key, data) in &[
-            (dir_item_key, dir_item_data.as_slice()),
-            (dir_index_key, dir_index_data.as_slice()),
-            (inode_item_key, inode_item.as_slice()),
-            (inode_ref_key, inode_ref_data.as_slice()),
-        ] {
-            leaf = write::insert_item_into_leaf(&leaf, nodesize, key, data)
-                .ok_or(FsError::OutOfMemory)?;
-        }
-
-        let new_root = vol.write_node(&mut leaf).ok_or(FsError::IoError)?;
-        vol.commit(new_root, 0);
-        drop(vol);
-        Ok(self.make_child(new_objectid))
+        let mut volume = self.volume.lock();
+        let objectid = volume.create_node(self.btrfs_objectid, name, MODE_REGULAR_FILE, &[])?;
+        Ok(BtrfsInode::new(objectid, Arc::clone(&self.volume), &mut volume))
     }
 
     fn mkdir(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> {
-        let mut vol = self.volume.lock();
-        let nodesize = vol.nodesize();
-        let generation = vol.generation;
-        let new_objectid = vol.allocate_objectid();
-        let next_index = vol.find_next_dir_index(self.btrfs_objectid);
-
-        let inode_item = make_inode_item(generation, 0o040755, 0);
-        let inode_ref_data = make_inode_ref(name, next_index);
-        let dir_item_data = make_dir_item(new_objectid, BTRFS_FT_DIR, generation, name);
-        let dir_index_data = dir_item_data.clone();
-
-        let dir_item_key = BtrfsKey::new(
-            self.btrfs_objectid, BTRFS_DIR_ITEM_KEY, btrfs_name_hash(name.as_bytes()),
-        );
-        let dir_index_key = BtrfsKey::new(self.btrfs_objectid, BTRFS_DIR_INDEX_KEY, next_index);
-        let inode_item_key = BtrfsKey::new(new_objectid, BTRFS_INODE_ITEM_KEY, 0);
-        let inode_ref_key = BtrfsKey::new(new_objectid, BTRFS_INODE_REF_KEY, self.btrfs_objectid);
-
-        let search_key = BtrfsKey::new(self.btrfs_objectid, BTRFS_INODE_ITEM_KEY, 0);
-        let result = btree::search_slot(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            nodesize, vol.fs_tree_root, vol.fs_tree_level, &search_key,
-        ).ok_or(FsError::IoError)?;
-
-        let mut leaf = result.leaf;
-        for (key, data) in &[
-            (dir_item_key, dir_item_data.as_slice()),
-            (dir_index_key, dir_index_data.as_slice()),
-            (inode_item_key, inode_item.as_slice()),
-            (inode_ref_key, inode_ref_data.as_slice()),
-        ] {
-            leaf = write::insert_item_into_leaf(&leaf, nodesize, key, data)
-                .ok_or(FsError::OutOfMemory)?;
-        }
-
-        let new_root = vol.write_node(&mut leaf).ok_or(FsError::IoError)?;
-        vol.commit(new_root, 0);
-        drop(vol);
-        Ok(self.make_child(new_objectid))
+        let mut volume = self.volume.lock();
+        let objectid = volume.create_node(self.btrfs_objectid, name, MODE_DIRECTORY, &[])?;
+        Ok(BtrfsInode::new(objectid, Arc::clone(&self.volume), &mut volume))
     }
 
     fn unlink(&self, name: &str) -> Result<(), FsError> {
-        let mut vol = self.volume.lock();
-        let nodesize = vol.nodesize();
-
-        let dir_item_key = BtrfsKey::new(
-            self.btrfs_objectid, BTRFS_DIR_ITEM_KEY, btrfs_name_hash(name.as_bytes()),
-        );
-        let result = btree::search_exact(
-            &*vol.disk, vol.partition_start_lba, &vol.chunk_map,
-            nodesize, vol.fs_tree_root, vol.fs_tree_level, &dir_item_key,
-        ).ok_or(FsError::NotFound)?;
-
-        let mut leaf = write::delete_item_from_leaf(&result.leaf, nodesize, result.slot);
-        let new_root = vol.write_node(&mut leaf).ok_or(FsError::IoError)?;
-        vol.commit(new_root, 0);
-        Ok(())
+        self.volume.lock().unlink(self.btrfs_objectid, name)
     }
 
-    fn fsync(&self) -> Result<(), FsError> {
-        Ok(())
+    fn rename_child(&self, name: &str, new_parent: &Arc<dyn Inode>, new_name: &str) -> Result<(), FsError> {
+        match new_parent.btrfs_identity() {
+            Some((volume, new_directory)) if volume == self.volume_identity() => {
+                self.volume.lock().rename(self.btrfs_objectid, name, new_directory, new_name)
+            }
+            _ => Err(FsError::NotSupported),
+        }
+    }
+
+    fn set_mode(&self, mode: u64) -> Result<(), FsError> {
+        self.volume.lock().set_attributes(self.btrfs_objectid, Some(mode as u32), None, None)
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        let keep_or = |value: u32| if value == u32::MAX { None } else { Some(value) };
+        self.volume.lock().set_attributes(self.btrfs_objectid, None, keep_or(uid), keep_or(gid))
+    }
+
+    fn times(&self) -> [FileTime; 3] {
+        match self.volume.lock().inode(self.btrfs_objectid) {
+            Some(inode) => [inode.atime, inode.mtime, inode.ctime].map(|time| (time.sec, time.nsec)),
+            None => [(0, 0); 3],
+        }
+    }
+
+    fn set_times(&self, access: Option<FileTime>, modify: Option<FileTime>) -> Result<(), FsError> {
+        let to_disk = |(sec, nsec): FileTime| BtrfsTimespec { sec, nsec };
+        self.volume.lock().set_times(self.btrfs_objectid, access.map(to_disk), modify.map(to_disk))
+    }
+
+    fn link_child(&self, name: &str, child: Arc<dyn Inode>) -> Result<(), FsError> {
+        if let Some((volume, objectid)) = child.btrfs_identity() {
+            if volume != self.volume_identity() { return Err(FsError::NotSupported); }
+            return self.volume.lock().link(self.btrfs_objectid, name, objectid);
+        }
+        // A new FIFO or socket arrives as its in-memory object; the disk
+        // keeps an inode of that type, which `lookup` turns back into one.
+        let mode = child.stat().mode as u32;
+        if matches!(mode & MODE_TYPE_MASK, MODE_FIFO | MODE_SOCKET) {
+            return self.volume.lock().create_node(self.btrfs_objectid, name, mode, &[]).map(|_| ());
+        }
+        if child.inode_type() != InodeType::Symlink { return Err(FsError::NotSupported); }
+        // A new symlink arrives as an in-memory inode holding only its target.
+        let mut target = vec![0u8; child.stat().size as usize];
+        let length = child.read_at(0, &mut target)?;
+        self.volume.lock()
+            .create_node(self.btrfs_objectid, name, MODE_SYMLINK, &target[..length])
+            .map(|_| ())
+    }
+
+    fn btrfs_identity(&self) -> Option<(usize, u64)> {
+        Some((self.volume_identity(), self.btrfs_objectid))
+    }
+
+    fn fs_stats(&self) -> Option<(u64, u64)> {
+        let (total, used) = self.volume.lock().allocator.usage(BTRFS_BLOCK_GROUP_DATA);
+        Some((total / 512, (total - used) / 512))
     }
 }
 
@@ -532,15 +338,8 @@ pub fn btrfs_mount(
     if root_item_data.len() < BtrfsRootItem::SIZE { return None; }
     let root_item = BtrfsRootItem::from_bytes(root_item_data);
 
-    // Build allocator with initially-used ranges.
-    let used_ranges = vec![
-        (sb.chunk_root, nodesize as u64),
-        (sb.root, nodesize as u64),
-        (root_item.bytenr, nodesize as u64),
-    ];
-    let allocator = ChunkAllocator::new(&chunk_map, &used_ranges);
-
-    let volume = BtrfsVolume {
+    let allocator = ChunkAllocator::new(&chunk_map);
+    let mut volume = BtrfsVolume {
         disk,
         partition_start_lba,
         superblock: sb,
@@ -551,10 +350,21 @@ pub fn btrfs_mount(
         fs_tree_root: root_item.bytenr,
         fs_tree_level: root_item.level,
         allocator,
+        next_objectid: BTRFS_FIRST_FREE_OBJECTID,
+        node_cache: Vec::new(),
+        pending_allocations: Vec::new(),
+        pending_frees: Vec::new(),
+        handles: BTreeMap::new(),
     };
+    volume.scan_used_space()?;
+    // Files unlinked while open when the system last stopped; nothing has them open now.
+    let _ = volume.delete_closed_orphans();
 
     let shared = Arc::new(SpinLock::new(volume));
-    Some(BtrfsInode::new(BTRFS_FIRST_FREE_OBJECTID, shared))
+    let mut state = shared.lock();
+    let root = BtrfsInode::new(BTRFS_FIRST_FREE_OBJECTID, Arc::clone(&shared), &mut state);
+    drop(state);
+    Some(root)
 }
 
 /// Return the filesystem label.
@@ -563,75 +373,4 @@ pub fn btrfs_label(disk: &dyn BlockDevice, partition_start_lba: u64) -> Option<S
     let end = sb.label.iter().position(|&b| b == 0).unwrap_or(BTRFS_LABEL_SIZE);
     let label = core::str::from_utf8(&sb.label[..end]).ok()?;
     Some(String::from(label.trim()))
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-fn make_inode_item(generation: u64, mode: u32, size: u64) -> Vec<u8> {
-    let inode = BtrfsInodeItem {
-        generation, transid: generation, size, nbytes: size,
-        block_group: 0, nlink: 1, uid: 0, gid: 0, mode, rdev: 0,
-        flags: 0, sequence: 0, reserved: [0; 4],
-        atime: BtrfsTimespec::default(), ctime: BtrfsTimespec::default(),
-        mtime: BtrfsTimespec::default(), otime: BtrfsTimespec::default(),
-    };
-    let mut buf = vec![0u8; BtrfsInodeItem::SIZE];
-    inode.to_bytes(&mut buf);
-    buf
-}
-
-fn make_inode_ref(name: &str, index: u64) -> Vec<u8> {
-    let name_bytes = name.as_bytes();
-    let mut buf = vec![0u8; BtrfsInodeRef::HEADER_SIZE + name_bytes.len()];
-    buf[0..8].copy_from_slice(&index.to_le_bytes());
-    buf[8..10].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    buf[BtrfsInodeRef::HEADER_SIZE..].copy_from_slice(name_bytes);
-    buf
-}
-
-fn make_dir_item(child_objectid: u64, file_type: u8, generation: u64, name: &str) -> Vec<u8> {
-    let name_bytes = name.as_bytes();
-    let mut buf = vec![0u8; BtrfsDirItem::HEADER_SIZE + name_bytes.len()];
-    let location = BtrfsKey::new(child_objectid, BTRFS_INODE_ITEM_KEY, 0);
-    location.to_bytes(&mut buf[0..17]);
-    buf[17..25].copy_from_slice(&generation.to_le_bytes());
-    buf[25..27].copy_from_slice(&0u16.to_le_bytes());
-    buf[27..29].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
-    buf[29] = file_type;
-    buf[BtrfsDirItem::HEADER_SIZE..].copy_from_slice(name_bytes);
-    buf
-}
-
-fn update_inode_size_in_leaf(
-    leaf: &[u8], nodesize: u32, objectid: u64, new_size: u64, generation: u64,
-) -> Option<Vec<u8>> {
-    let header = BtrfsHeader::from_bytes(leaf);
-    let nritems = header.nritems as usize;
-    for i in 0..nritems {
-        let (key, data) = btree::get_item_data(leaf, i)?;
-        if key.objectid == objectid && key.item_type == BTRFS_INODE_ITEM_KEY {
-            let mut inode = BtrfsInodeItem::from_bytes(data);
-            inode.size = new_size;
-            inode.nbytes = new_size;
-            inode.transid = generation;
-            let mut new_data = vec![0u8; BtrfsInodeItem::SIZE];
-            inode.to_bytes(&mut new_data);
-
-            let mut items: Vec<(BtrfsKey, Vec<u8>)> = Vec::with_capacity(nritems);
-            for j in 0..nritems {
-                if let Some((k, d)) = btree::get_item_data(leaf, j) {
-                    if j == i { items.push((k, new_data.clone())); }
-                    else { items.push((k, d.to_vec())); }
-                }
-            }
-            let refs: Vec<(BtrfsKey, &[u8])> = items.iter()
-                .map(|(k, d)| (*k, d.as_slice())).collect();
-            return Some(write::build_leaf(
-                nodesize, header.owner, generation, &header.fsid, &refs,
-            ));
-        }
-    }
-    None
 }

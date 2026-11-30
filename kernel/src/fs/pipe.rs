@@ -260,14 +260,16 @@ pub fn pipe_create() -> (PipeHandle, PipeHandle) {
 
 /// Read up to `destination.len()` bytes from the pipe, blocking if empty.
 ///
-/// Returns the number of bytes read, or 0 on EOF (all write ends closed).
+/// Returns the number of bytes read, 0 on EOF (all write ends closed), or
+/// EINTR when a signal arrives while the pipe is empty.
 ///
 /// # Safety
 /// Must be called with IRQs disabled.
 pub unsafe fn pipe_read_blocking(
     handle: &PipeHandle,
     destination: &mut [u8],
-) -> usize {
+) -> i64 {
+    const EINTR: i64 = -4;
     loop {
         let buf = handle.buffer_mut();
         let avail = buf.available_to_read();
@@ -280,7 +282,7 @@ pub unsafe fn pipe_read_blocking(
                     scheduler.unblock(writer_pid);
                 });
             }
-            return bytes_read;
+            return bytes_read as i64;
         }
         // Fast-path EOF: safe here because the TOCTOU-safe check below covers
         // the race window between this point and set_blocked_reader.
@@ -293,7 +295,11 @@ pub unsafe fn pipe_read_blocking(
         // check above and set_blocked_reader, we detect it here and skip
         // blocking; the loop then re-checks available_to_read() (to drain any
         // data the writer deposited in that window) and the fast-path EOF check.
-        crate::scheduler::with_scheduler(|scheduler| {
+        let interrupted = crate::scheduler::with_scheduler(|scheduler| {
+            if scheduler.current_process().map_or(false, |process| process.has_actionable_signal()) {
+                handle.buffer_mut().set_blocked_reader(None);
+                return true;
+            }
             let current_pid = scheduler.current_pid();
             handle.buffer_mut().set_blocked_reader(Some(current_pid));
             if handle.buffer_mut().is_write_closed() {
@@ -305,7 +311,11 @@ pub unsafe fn pipe_read_blocking(
                 scheduler.block_current();
             }
             // After unblocking: IRQs are disabled again by the scheduler.
+            false
         });
+        if interrupted {
+            return EINTR;
+        }
     }
 }
 

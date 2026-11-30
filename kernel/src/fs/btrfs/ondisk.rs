@@ -72,6 +72,9 @@ pub const BTRFS_FIRST_CHUNK_TREE_OBJECTID: u64 = 256;
 /// Dev items key objectid.
 pub const BTRFS_DEV_ITEMS_OBJECTID: u64 = 1;
 
+/// Objectid of the orphan items (-5ULL); the key offset is the orphan inode.
+pub const BTRFS_ORPHAN_OBJECTID: u64 = (-5i64) as u64;
+
 // ---------------------------------------------------------------------------
 // Item types (key.item_type values)
 // ---------------------------------------------------------------------------
@@ -79,6 +82,7 @@ pub const BTRFS_DEV_ITEMS_OBJECTID: u64 = 1;
 pub const BTRFS_INODE_ITEM_KEY: u8 = 1;
 pub const BTRFS_INODE_REF_KEY: u8 = 12;
 pub const BTRFS_INODE_EXTREF_KEY: u8 = 13;
+pub const BTRFS_ORPHAN_ITEM_KEY: u8 = 48;
 pub const BTRFS_DIR_ITEM_KEY: u8 = 84;
 pub const BTRFS_DIR_INDEX_KEY: u8 = 96;
 pub const BTRFS_EXTENT_DATA_KEY: u8 = 108;

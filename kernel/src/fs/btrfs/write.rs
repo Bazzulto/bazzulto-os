@@ -1,147 +1,180 @@
-// fs/btrfs/write.rs — Btrfs write path: CoW, B-tree mutation, extent allocation.
+// fs/btrfs/write.rs — block allocation and B-tree node serialization.
 //
-// Btrfs is a copy-on-write filesystem: every modification creates new copies
-// of the affected B-tree nodes rather than updating them in place.  This
-// provides atomic commits — the superblock pointer is the last thing updated,
-// so a crash at any other point leaves the previous consistent state intact.
+// Btrfs is copy-on-write: a modification writes new copies of the affected
+// nodes and the superblock pointer is updated last, so a crash at any other
+// point leaves the previous consistent state intact.
 //
-// This module implements:
-//   - `allocate_extent`:    find free space and reserve a physical region.
-//   - `write_node`:         write a B-tree node to a newly allocated extent.
-//   - `insert_item`:        insert a key/data pair into a B-tree leaf.
-//   - `update_item`:        overwrite the data of an existing item (same size).
-//   - `delete_item`:        remove a key/data pair from a leaf.
-//   - `commit_transaction`: update the superblock to point to new tree roots.
-//
-// Simplifications for v1.0 single-device hobby OS:
-//   - No leaf splitting yet (will fail if a leaf is full).
-//   - Extent allocation uses a simple bump pointer within each chunk.
-//   - No free space tree — we track free space in-memory per chunk.
-//
-// Reference: btrfs on-disk format §6 "Transaction model".
+// Free space is tracked in memory only, as one bitmap per chunk rebuilt at
+// mount time from the live trees. The on-disk extent tree is not maintained.
 
 extern crate alloc;
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::btree;
 use super::chunk::ChunkMap;
 use super::crc32c;
 use super::ondisk::*;
 use crate::hal::disk::BlockDevice;
 
-/// Per-chunk allocator state.
+/// Allocation granularity (the Btrfs sector size).
+pub const BLOCK_SIZE: u64 = 4096;
+
 pub struct ChunkAllocator {
-    /// One entry per chunk in the chunk map.
-    entries: Vec<ChunkAllocEntry>,
+    chunks: Vec<ChunkBitmap>,
 }
 
-struct ChunkAllocEntry {
-    /// Logical start of the chunk.
+struct ChunkBitmap {
     logical_start: u64,
-    /// Total length of the chunk.
-    length: u64,
-    /// Next free offset within the chunk (relative to logical_start).
-    next_free: u64,
-    /// Chunk type flags.
+    block_count: u64,
     chunk_type: u64,
+    /// One bit per block, set when the block is in use.
+    used: Vec<u64>,
+    used_blocks: u64,
+    /// Where the next search starts. Freed blocks are only reused after the
+    /// search wraps around, which keeps recently freed tree nodes intact.
+    hint: u64,
+}
+
+impl ChunkBitmap {
+    fn is_used(&self, block: u64) -> bool {
+        self.used[(block / 64) as usize] & (1 << (block % 64)) != 0
+    }
+
+    fn set(&mut self, block: u64, used: bool) {
+        if self.is_used(block) == used { return; }
+        let word = &mut self.used[(block / 64) as usize];
+        if used {
+            *word |= 1 << (block % 64);
+            self.used_blocks += 1;
+        } else {
+            *word &= !(1 << (block % 64));
+            self.used_blocks -= 1;
+        }
+    }
+
+    fn find_free_run(&self, blocks: u64) -> Option<u64> {
+        let wrap_end = core::cmp::min(self.block_count, self.hint + blocks);
+        for (from, to) in [(self.hint, self.block_count), (0, wrap_end)] {
+            let mut run = 0;
+            let mut block = from;
+            while block < to {
+                if block % 64 == 0 && self.used[(block / 64) as usize] == u64::MAX {
+                    run = 0;
+                    block += 64;
+                    continue;
+                }
+                if self.is_used(block) {
+                    run = 0;
+                } else {
+                    run += 1;
+                    if run == blocks { return Some(block + 1 - blocks); }
+                }
+                block += 1;
+            }
+        }
+        None
+    }
 }
 
 impl ChunkAllocator {
-    /// Create an allocator from the chunk map.
-    ///
-    /// `used_ranges` is a list of (logical_start, length) pairs from the extent
-    /// tree (or initial metadata/data positions) that are already allocated.
-    pub fn new(chunk_map: &ChunkMap, used_ranges: &[(u64, u64)]) -> Self {
-        let mut entries: Vec<ChunkAllocEntry> = chunk_map.iter().map(|cm| {
-            ChunkAllocEntry {
-                logical_start: cm.logical,
-                length: cm.length,
-                next_free: 0,
-                chunk_type: cm.chunk_type,
+    /// Create an allocator with every block of every chunk free.
+    pub fn new(chunk_map: &ChunkMap) -> Self {
+        let chunks = chunk_map.iter().map(|mapping| {
+            let block_count = mapping.length / BLOCK_SIZE;
+            ChunkBitmap {
+                logical_start: mapping.logical,
+                block_count,
+                chunk_type: mapping.chunk_type,
+                used: vec![0u64; ((block_count + 63) / 64) as usize],
+                used_blocks: 0,
+                hint: 0,
             }
         }).collect();
-
-        // Advance next_free past used ranges.
-        for &(used_start, used_len) in used_ranges {
-            for entry in entries.iter_mut() {
-                let chunk_end = entry.logical_start + entry.length;
-                if used_start >= entry.logical_start && used_start < chunk_end {
-                    let used_end_in_chunk = (used_start + used_len) - entry.logical_start;
-                    if used_end_in_chunk > entry.next_free {
-                        entry.next_free = used_end_in_chunk;
-                    }
-                }
-            }
-        }
-
-        ChunkAllocator { entries }
+        ChunkAllocator { chunks }
     }
 
-    /// Allocate `size` bytes from a chunk of the given type.
-    ///
-    /// Returns the logical address of the allocation, or `None` if no space.
-    pub fn allocate(&mut self, size: u64, chunk_type_mask: u64) -> Option<u64> {
-        // Align to sectorsize (4096).
-        let aligned_size = (size + 4095) & !4095;
+    /// Mark the logical range as used or free.
+    pub fn set_used(&mut self, logical: u64, length: u64, used: bool) {
+        for chunk in self.chunks.iter_mut() {
+            let chunk_end = chunk.logical_start + chunk.block_count * BLOCK_SIZE;
+            if logical < chunk.logical_start || logical >= chunk_end { continue; }
+            let first = (logical - chunk.logical_start) / BLOCK_SIZE;
+            let last = core::cmp::min(
+                chunk.block_count,
+                (logical + length - chunk.logical_start + BLOCK_SIZE - 1) / BLOCK_SIZE,
+            );
+            for block in first..last {
+                chunk.set(block, used);
+            }
+        }
+    }
 
-        for entry in self.entries.iter_mut() {
-            if (entry.chunk_type & chunk_type_mask) == 0 { continue; }
-            let remaining = entry.length.saturating_sub(entry.next_free);
-            if remaining >= aligned_size {
-                let logical = entry.logical_start + entry.next_free;
-                entry.next_free += aligned_size;
-                return Some(logical);
+    /// Allocate `size` bytes (rounded up to whole blocks) from a chunk whose
+    /// type matches `chunk_type_mask`. Returns the logical address.
+    pub fn allocate(&mut self, size: u64, chunk_type_mask: u64) -> Option<u64> {
+        let blocks = (size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        for chunk in self.chunks.iter_mut() {
+            if chunk.chunk_type & chunk_type_mask == 0 { continue; }
+            if let Some(first) = chunk.find_free_run(blocks) {
+                for block in first..first + blocks {
+                    chunk.set(block, true);
+                }
+                chunk.hint = first + blocks;
+                return Some(chunk.logical_start + first * BLOCK_SIZE);
             }
         }
         None
     }
 
-    /// Return bytes used in chunks of the given type.
-    pub fn bytes_used(&self, chunk_type_mask: u64) -> u64 {
-        self.entries.iter()
-            .filter(|e| (e.chunk_type & chunk_type_mask) != 0)
-            .map(|e| e.next_free)
-            .sum()
+    /// Return `(total, used)` bytes over the chunks matching the mask.
+    pub fn usage(&self, chunk_type_mask: u64) -> (u64, u64) {
+        self.chunks.iter()
+            .filter(|chunk| chunk.chunk_type & chunk_type_mask != 0)
+            .fold((0, 0), |(total, used), chunk| {
+                (total + chunk.block_count * BLOCK_SIZE, used + chunk.used_blocks * BLOCK_SIZE)
+            })
     }
 }
 
-/// Write a B-tree node (leaf or internal) to disk.
-///
-/// 1. Allocates a new extent of `nodesize` bytes in the appropriate chunk.
-/// 2. Computes and sets the CRC32C checksum in the header.
-/// 3. Writes the node to disk.
-/// 4. Returns the logical address of the new node.
-pub fn write_node(
-    disk: &dyn BlockDevice,
-    partition_start_lba: u64,
-    chunk_map: &ChunkMap,
-    allocator: &mut ChunkAllocator,
+/// Set the node's own address and checksum; the last step before writing it.
+pub fn seal_node(node: &mut [u8], logical: u64) {
+    node[48..56].copy_from_slice(&logical.to_le_bytes());
+    let checksum = crc32c::btrfs_checksum(&node[0x20..]);
+    node[..BTRFS_CSUM_SIZE].fill(0);
+    node[0..4].copy_from_slice(&checksum.to_le_bytes());
+}
+
+/// Build an internal node at `level` (>= 1) pointing at `children`, given as
+/// (first key of the child, logical address of the child), sorted by key.
+pub fn build_internal(
     nodesize: u32,
-    node_data: &mut Vec<u8>,
-) -> Option<u64> {
-    // Allocate in metadata chunk.
-    let logical = allocator.allocate(nodesize as u64, BTRFS_BLOCK_GROUP_METADATA)?;
-
-    // Set bytenr in header.
-    node_data[48..56].copy_from_slice(&logical.to_le_bytes());
-
-    // Compute checksum over bytes [0x20..nodesize].
-    let csum = crc32c::btrfs_checksum(&node_data[0x20..nodesize as usize]);
-    node_data[0..4].copy_from_slice(&csum.to_le_bytes());
-    // Clear remaining csum bytes (only first 4 used for CRC32C).
-    for b in &mut node_data[4..32] { *b = 0; }
-
-    // Write to disk.
-    let physical = chunk_map.logical_to_physical(logical)?;
-    let sector = partition_start_lba + physical / 512;
-    let sectors = (nodesize as u64 + 511) / 512;
-    if !disk.write_sectors(sector, sectors as u32, node_data) {
-        return None;
+    owner: u64,
+    generation: u64,
+    fsid: &[u8; BTRFS_UUID_SIZE],
+    level: u8,
+    children: &[(BtrfsKey, u64)],
+) -> Vec<u8> {
+    let mut node = vec![0u8; nodesize as usize];
+    let header = BtrfsHeader {
+        csum: [0u8; BTRFS_CSUM_SIZE],
+        fsid: *fsid,
+        bytenr: 0,
+        flags: 0,
+        chunk_tree_uuid: [0u8; BTRFS_UUID_SIZE],
+        generation,
+        owner,
+        nritems: children.len() as u32,
+        level,
+    };
+    header.to_bytes(&mut node);
+    for (index, (key, blockptr)) in children.iter().enumerate() {
+        let offset = BtrfsHeader::SIZE + index * BtrfsKeyPtr::SIZE;
+        key.to_bytes(&mut node[offset..offset + BtrfsKey::SIZE]);
+        node[offset + 17..offset + 25].copy_from_slice(&blockptr.to_le_bytes());
+        node[offset + 25..offset + 33].copy_from_slice(&generation.to_le_bytes());
     }
-
-    Some(logical)
+    node
 }
 
 /// Build a new leaf node containing the given items.
@@ -192,80 +225,6 @@ pub fn build_leaf(
     node
 }
 
-/// Insert a single item into an existing leaf.
-///
-/// Returns the modified leaf data, or `None` if the leaf is full.
-///
-/// This is a simplified version that rebuilds the leaf from scratch.
-/// A production implementation would do in-place insertion and handle
-/// leaf splitting.
-pub fn insert_item_into_leaf(
-    leaf: &[u8],
-    nodesize: u32,
-    new_key: &BtrfsKey,
-    new_data: &[u8],
-) -> Option<Vec<u8>> {
-    let header = BtrfsHeader::from_bytes(leaf);
-    let nritems = header.nritems as usize;
-
-    // Collect existing items.
-    let mut items: Vec<(BtrfsKey, Vec<u8>)> = Vec::with_capacity(nritems + 1);
-    let mut total_data_size: usize = 0;
-
-    for i in 0..nritems {
-        if let Some((key, data)) = btree::get_item_data(leaf, i) {
-            total_data_size += data.len();
-            items.push((key, data.to_vec()));
-        }
-    }
-
-    // Check if there's room.
-    total_data_size += new_data.len();
-    let items_area = BtrfsHeader::SIZE + (nritems + 1) * BtrfsItem::SIZE;
-    if items_area + total_data_size > nodesize as usize {
-        return None; // Leaf full — would need splitting.
-    }
-
-    // Find insertion point.
-    let pos = items.partition_point(|(k, _)| k < new_key);
-    items.insert(pos, (*new_key, new_data.to_vec()));
-
-    // Rebuild leaf.
-    let refs: Vec<(BtrfsKey, &[u8])> = items.iter().map(|(k, d)| (*k, d.as_slice())).collect();
-    let new_leaf = build_leaf(
-        nodesize,
-        header.owner,
-        header.generation,
-        &header.fsid,
-        &refs,
-    );
-
-    Some(new_leaf)
-}
-
-/// Delete an item at `slot` from a leaf.
-///
-/// Returns the modified leaf.
-pub fn delete_item_from_leaf(
-    leaf: &[u8],
-    nodesize: u32,
-    slot: usize,
-) -> Vec<u8> {
-    let header = BtrfsHeader::from_bytes(leaf);
-    let nritems = header.nritems as usize;
-
-    let mut items: Vec<(BtrfsKey, Vec<u8>)> = Vec::with_capacity(nritems);
-    for i in 0..nritems {
-        if i == slot { continue; }
-        if let Some((key, data)) = btree::get_item_data(leaf, i) {
-            items.push((key, data.to_vec()));
-        }
-    }
-
-    let refs: Vec<(BtrfsKey, &[u8])> = items.iter().map(|(k, d)| (*k, d.as_slice())).collect();
-    build_leaf(nodesize, header.owner, header.generation, &header.fsid, &refs)
-}
-
 /// Write the updated superblock to disk.
 ///
 /// Updates the root tree pointer, chunk root pointer, generation, and
@@ -302,65 +261,4 @@ pub fn commit_superblock(
 
     // Write back.
     disk.write_sectors(sb_sector, sectors as u32, &raw)
-}
-
-/// Write file data for a file, creating an inline extent if small enough,
-/// or a regular extent otherwise.
-///
-/// Returns the EXTENT_DATA item data (to be inserted into the FS tree).
-pub fn create_extent_for_data(
-    disk: &dyn BlockDevice,
-    partition_start_lba: u64,
-    chunk_map: &ChunkMap,
-    allocator: &mut ChunkAllocator,
-    generation: u64,
-    data: &[u8],
-    nodesize: u32,
-) -> Option<Vec<u8>> {
-    // Inline threshold: data fits in a leaf item with room to spare.
-    // Btrfs uses roughly (nodesize / 2 - header overhead) but a common
-    // practical limit is ~2048 bytes.
-    let inline_max = (nodesize as usize / 4).min(2048);
-
-    if data.len() <= inline_max {
-        // Inline extent — data stored directly in the B-tree leaf.
-        let mut item = vec![0u8; BtrfsFileExtentItem::INLINE_HEADER_SIZE + data.len()];
-        item[0..8].copy_from_slice(&generation.to_le_bytes()); // generation
-        item[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes()); // ram_bytes
-        item[16] = 0; // compression: none
-        item[17] = 0; // encryption: none
-        item[18..20].copy_from_slice(&0u16.to_le_bytes()); // other_encoding
-        item[20] = BTRFS_FILE_EXTENT_INLINE; // type
-        item[BtrfsFileExtentItem::INLINE_HEADER_SIZE..].copy_from_slice(data);
-        Some(item)
-    } else {
-        // Regular extent — allocate space in data chunk and write data there.
-        let aligned_size = ((data.len() as u64) + 4095) & !4095;
-        let logical = allocator.allocate(aligned_size, BTRFS_BLOCK_GROUP_DATA)?;
-
-        // Write data to disk.
-        let physical = chunk_map.logical_to_physical(logical)?;
-        let sector = partition_start_lba + physical / 512;
-        // Pad data to sector boundary.
-        let mut padded = vec![0u8; aligned_size as usize];
-        padded[..data.len()].copy_from_slice(data);
-        let sectors = (aligned_size + 511) / 512;
-        if !disk.write_sectors(sector, sectors as u32, &padded) {
-            return None;
-        }
-
-        // Build EXTENT_DATA item.
-        let mut item = vec![0u8; BtrfsFileExtentItem::REG_SIZE];
-        item[0..8].copy_from_slice(&generation.to_le_bytes());
-        item[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes()); // ram_bytes
-        item[16] = 0; // compression
-        item[17] = 0; // encryption
-        item[18..20].copy_from_slice(&0u16.to_le_bytes()); // other_encoding
-        item[20] = BTRFS_FILE_EXTENT_REG; // type
-        item[21..29].copy_from_slice(&logical.to_le_bytes()); // disk_bytenr
-        item[29..37].copy_from_slice(&aligned_size.to_le_bytes()); // disk_num_bytes
-        item[37..45].copy_from_slice(&0u64.to_le_bytes()); // offset
-        item[45..53].copy_from_slice(&(data.len() as u64).to_le_bytes()); // num_bytes
-        Some(item)
-    }
 }

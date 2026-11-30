@@ -58,6 +58,9 @@ pub enum InodeType {
 // InodeStat — metadata returned by stat()/lstat()
 // ---------------------------------------------------------------------------
 
+/// (seconds, nanoseconds) since the Unix epoch.
+pub type FileTime = (u64, u32);
+
 /// Per-inode metadata.  Layout maps to a simplified subset of POSIX `struct stat`.
 ///
 /// Field layout (each word = u64):
@@ -223,6 +226,10 @@ pub enum FsError {
     TooManyLinks,
     /// Invalid argument (EINVAL).
     InvalidArgument,
+    /// Read or unlink of a directory (EISDIR).
+    IsDirectory,
+    /// A blocking wait gave way to a signal the process must act on (EINTR).
+    Interrupted,
 }
 
 impl FsError {
@@ -241,6 +248,8 @@ impl FsError {
             FsError::WouldBlock        => -11,  // EAGAIN / EWOULDBLOCK
             FsError::TooManyLinks      => -40,  // ELOOP
             FsError::InvalidArgument   => -22,  // EINVAL
+            FsError::IsDirectory       => -21,  // EISDIR
+            FsError::Interrupted       => -4,   // EINTR
         }
     }
 }
@@ -369,6 +378,23 @@ pub trait Inode: Send + Sync {
         Ok(())
     }
 
+    /// True for a terminal device, the only kind tcgetattr/tcsetattr accept.
+    fn is_terminal(&self) -> bool {
+        false
+    }
+
+    /// Access, modification and change times as (seconds, nanoseconds)
+    /// since the Unix epoch. Filesystems that keep no times report zero.
+    fn times(&self) -> [FileTime; 3] {
+        [(0, 0); 3]
+    }
+
+    /// Set the access and/or modification time (`None` keeps it); the change
+    /// time becomes the current time. No-op where times are not kept.
+    fn set_times(&self, _access: Option<FileTime>, _modify: Option<FileTime>) -> Result<(), FsError> {
+        Ok(())
+    }
+
     /// Insert an existing inode under `name` in this directory.
     ///
     /// Used by `rename()` to move an inode from one directory to another
@@ -376,6 +402,20 @@ pub trait Inode: Send + Sync {
     fn link_child(&self, name: &str, child: Arc<dyn Inode>) -> Result<(), FsError> {
         let _ = (name, child);
         Err(FsError::NotSupported)
+    }
+
+    /// Move this directory's entry `name` to `new_name` in `new_parent`,
+    /// replacing what is there, in one atomic step. `NotSupported` makes
+    /// `rename()` fall back to `link_child` followed by `unlink`.
+    fn rename_child(&self, name: &str, new_parent: &Arc<dyn Inode>, new_name: &str) -> Result<(), FsError> {
+        let _ = (name, new_parent, new_name);
+        Err(FsError::NotSupported)
+    }
+
+    /// Return (volume identity, object id) when this is a Btrfs inode, so
+    /// that `link_child` can link it by reference on the same volume.
+    fn btrfs_identity(&self) -> Option<(usize, u64)> {
+        None
     }
 
     /// Return the FAT32 first-cluster number for this inode, if applicable.
@@ -529,4 +569,57 @@ impl Inode for KernelExecOnlyInode {
         self.inner.link_child(name, child)
     }
     fn fat32_first_cluster(&self) -> Option<u32> { self.inner.fat32_first_cluster() }
+    fn btrfs_identity(&self) -> Option<(usize, u64)> { self.inner.btrfs_identity() }
+    fn times(&self) -> [FileTime; 3] { self.inner.times() }
+    fn is_terminal(&self) -> bool { self.inner.is_terminal() }
+    fn set_times(&self, access: Option<FileTime>, modify: Option<FileTime>) -> Result<(), FsError> {
+        self.inner.set_times(access, modify)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AppendInode — the view of a file opened with O_APPEND
+// ---------------------------------------------------------------------------
+
+/// Wraps a regular file so that every write lands at its current end,
+/// whatever offset the descriptor carries (POSIX.1-2017 open(2), O_APPEND).
+pub struct AppendInode {
+    inner: Arc<dyn Inode>,
+}
+
+unsafe impl Send for AppendInode {}
+unsafe impl Sync for AppendInode {}
+
+impl AppendInode {
+    pub fn wrap(inner: Arc<dyn Inode>) -> Arc<dyn Inode> {
+        Arc::new(AppendInode { inner })
+    }
+}
+
+impl Inode for AppendInode {
+    fn inode_type(&self) -> InodeType { self.inner.inode_type() }
+    fn stat(&self) -> InodeStat { self.inner.stat() }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
+        self.inner.write_at(self.inner.stat().size, buf)
+    }
+    fn truncate(&self, new_size: u64) -> Result<(), FsError> {
+        self.inner.truncate(new_size)
+    }
+    fn fsync(&self) -> Result<(), FsError> { self.inner.fsync() }
+    fn lookup(&self, name: &str) -> Option<Arc<dyn Inode>> { self.inner.lookup(name) }
+    fn readdir(&self, index: usize) -> Option<DirEntry> { self.inner.readdir(index) }
+    fn create(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> { self.inner.create(name) }
+    fn mkdir(&self, name: &str) -> Result<Arc<dyn Inode>, FsError> { self.inner.mkdir(name) }
+    fn unlink(&self, name: &str) -> Result<(), FsError> { self.inner.unlink(name) }
+    fn set_mode(&self, mode: u64) -> Result<(), FsError> { self.inner.set_mode(mode) }
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> { self.inner.set_owner(uid, gid) }
+    fn btrfs_identity(&self) -> Option<(usize, u64)> { self.inner.btrfs_identity() }
+    fn times(&self) -> [FileTime; 3] { self.inner.times() }
+    fn is_terminal(&self) -> bool { self.inner.is_terminal() }
+    fn set_times(&self, access: Option<FileTime>, modify: Option<FileTime>) -> Result<(), FsError> {
+        self.inner.set_times(access, modify)
+    }
 }
