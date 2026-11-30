@@ -5,8 +5,10 @@
 //!
 //!   svc #N      (4 bytes) — invoke syscall N
 //!   ret         (4 bytes) — return to caller
-//!   nop         (4 bytes) — padding
-//!   nop         (4 bytes) — padding
+//!
+//! This page is the only place a user process may execute `svc`: the kernel
+//! kills with SIGSYS any process whose SVC lies outside it
+//! (`svc_is_from_vdso`). The syscall number is the SVC immediate.
 //!
 //! **Fast clock_gettime (slot 19)**
 //!
@@ -52,12 +54,15 @@ pub const VDSO_DATA_VA: usize = 0x3000;
 /// Number of syscall slots in the vDSO.
 ///
 /// Must be ≥ (highest syscall number + 1). Increase when adding syscalls.
-/// Current highest: SETGROUPS = 166 → need at least 167 slots.
+/// Current highest: SETHOSTNAME = 171 → need at least 172 slots.
 ///
 /// Each slot is 8 bytes (svc #N; ret).  With 448 slots (3584 bytes) the
 /// remaining 512 bytes of the 4 KiB page hold the fast clock_gettime
 /// implementation.  448 slots is enough for ~280 more syscalls beyond
-/// the current 167.
+/// the current 172.
+///
+/// The last slot (447) must never be assigned: musl maps the Linux calls
+/// Bazzulto lacks to it (`bits/syscall.h.in`), and it answers ENOSYS.
 pub const VDSO_SLOT_COUNT: usize = 448;
 
 /// Bytes per slot: 2 instructions × 4 bytes = 8 bytes.
@@ -69,6 +74,26 @@ pub const VDSO_SLOT_SIZE: usize = 8;
 const FAST_CLOCK_GETTIME_WORD_OFFSET: usize = 896;
 
 const PAGE_SIZE: usize = 4096;
+
+/// Return address the kernel puts in x30 for a signal handler: the sigreturn
+/// slot (`svc #SIGRETURN`), so returning from the handler passes the vDSO check.
+pub const SIGRETURN_TRAMPOLINE_VA: u64 =
+    (VDSO_BASE_VA + crate::systemcalls::numbers::SIGRETURN as usize * VDSO_SLOT_SIZE) as u64;
+
+/// Whether the SVC that trapped with preferred return address `elr` lies in
+/// the vDSO code page. ELR_EL1 for an SVC is the next instruction
+/// (ARM DDI 0487, D1.10.1 "Preferred exception return address").
+pub fn svc_is_from_vdso(elr: u64) -> bool {
+    let svc_address = elr.wrapping_sub(4);
+    svc_address >= VDSO_BASE_VA as u64 && svc_address < (VDSO_BASE_VA + PAGE_SIZE) as u64
+}
+
+/// Whether `[start, end)` touches the vDSO pages (code through data). Their
+/// physical pages are shared by every process, so user calls must never
+/// remap, unmap or change their protection.
+pub fn range_overlaps_vdso(start: u64, end: u64) -> bool {
+    start < (VDSO_DATA_VA + PAGE_SIZE) as u64 && end > VDSO_BASE_VA as u64
+}
 
 // AArch64 instruction words.
 const SVC_BASE: u32 = 0xD4000001; // svc #0 — OR in (N << 5) for svc #N

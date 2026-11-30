@@ -332,6 +332,7 @@ unsafe impl Sync for PtySlaveInode {}
 
 impl Inode for PtySlaveInode {
     fn inode_type(&self) -> InodeType { InodeType::CharDevice }
+    fn is_terminal(&self) -> bool { true }
     fn stat(&self) -> InodeStat { InodeStat::char_device(self.inode_number) }
 
     fn read_at(&self, _offset: u64, destination: &mut [u8]) -> Result<usize, FsError> {

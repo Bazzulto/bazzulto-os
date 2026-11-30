@@ -207,6 +207,19 @@ abi_frozen!(GETITIMER       == 161);
 abi_frozen!(SENDMSG         == 162);
 abi_frozen!(RECVMSG         == 163);
 
+// POSIX identity extensions
+abi_frozen!(SETREUID        == 164);
+abi_frozen!(SETREGID        == 165);
+abi_frozen!(SETGROUPS       == 166);
+
+// Binary Permission Model: permissiond's side of the protocol
+abi_frozen!(BPM_REGISTER     == 167);
+abi_frozen!(BPM_READ_REQUEST == 168);
+abi_frozen!(BPM_RESPOND      == 169);
+
+abi_frozen!(UTIMENSAT      == 170);
+abi_frozen!(SETHOSTNAME     == 171);
+
 // Verify the SVC encoding formula produces the correct instruction.
 const _: () = {
     let expected_svc_0 = 0xD4000001_u32; // svc #0
@@ -216,9 +229,9 @@ const _: () = {
     }
 };
 
-// Verify slot count covers the highest syscall number (BPM_RESPOND = 169).
+// Verify slot count covers the highest syscall number (SETHOSTNAME = 171).
 const _: () = {
-    if VDSO_SLOT_COUNT <= 169 {
-        panic!("VDSO_SLOT_COUNT must be > 169 (BPM_RESPOND)");
+    if VDSO_SLOT_COUNT <= 171 {
+        panic!("VDSO_SLOT_COUNT must be > 171 (SETHOSTNAME)");
     }
 };

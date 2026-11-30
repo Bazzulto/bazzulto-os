@@ -1,0 +1,55 @@
+# Limine boot protocol bindings
+
+Rust definitions of the Limine boot protocol structures the kernel uses.
+Limine is the bootloader that loads `bazzulto.elf`, sets up paging, and hands over information about the machine before jumping to the kernel.
+The protocol works by request and response: the kernel image contains request objects at known magic IDs; Limine finds them before it starts the kernel and writes a pointer to a response into each one.
+This module only declares the layouts and magic IDs (`#[repr(C)]` copies of `limine.h`).
+It does not hold the requests themselves (they are statics in `kernel/src/main.rs`) and does not act on the responses.
+
+Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](../../../docs/glossary.md) (HHDM, DTB, framebuffer), and [`boot-to-shell.md`](../../../docs/explanation/walkthroughs/boot-to-shell.md), whose first steps are exactly what this module feeds.
+Source of truth: the Limine protocol specification and `limine.h` in the Limine repository.
+
+## Start reading here
+
+1. `kernel/src/main.rs`, the block "Limine requests": the request statics (`HHDM_REQUEST`, `FRAMEBUFFER_REQUEST`, ...) placed with `#[link_section = ".limine_requests"]`, framed by `LIMINE_REQUESTS_START` and `LIMINE_REQUESTS_END` markers.
+2. `kernel/linker.ld`: the `.limine_requests_start`, `.limine_requests` and `.limine_requests_end` output sections, kept with `KEEP` so the linker does not drop them.
+3. `kernel/src/limine/mod.rs` `HhdmRequest` and `HhdmResponse`: the simplest request/response pair; every other one has the same shape (`id`, `revision`, `response`).
+4. `kernel/src/main.rs` `kernel_main`: where each `response` pointer is read, and what happens when it is null.
+
+## Requests the kernel makes
+
+| Request (in `main.rs`) | Struct here | What the kernel does with the response |
+|---|---|---|
+| `HHDM_REQUEST` | `HhdmRequest` / `HhdmResponse` | `offset` of the Higher Half Direct Map: every physical address is reachable at `offset + phys`. Used for all MMIO. |
+| `FRAMEBUFFER_REQUEST` | `FramebufferRequest` / `Framebuffer` | `console::init` and `display::store`. |
+| `MEMMAP_REQUEST` | `MemmapRequest` / `MemmapEntry` | Physical memory allocator; only `MEMMAP_USABLE` ranges are taken. |
+| `KERNEL_ADDRESS_REQUEST` | `KernelAddressRequest` / `KernelAddressResponse` | Physical and virtual base of the kernel image, for the kernel page tables. |
+| `BOOTLOADER_INFO_REQUEST` | `BootloaderInfoRequest` / `BootloaderInfoResponse` | Name and version, printed on the console. |
+| `DEVICE_TREE_BLOB_REQUEST` | `DeviceTreeBlobRequest` / `DeviceTreeBlobResponse` | Address of the Device Tree Blob, passed to `platform_init`. |
+| `SMP_REQUEST` | `SmpRequest` / `SmpResponse` / `SmpCpuInfo` | Secondary cores are started by writing `goto_address` with a volatile store. |
+| `KERNEL_FILE_REQUEST` | `KernelFileRequest` / `LimineFile` | The `cmdline` string; `root=` selects the root partition. |
+
+`cmdline` comes from the boot entry in `esp/limine.conf`.
+
+## Who calls it, and what it calls
+
+- Callers: `kernel/src/main.rs` (request statics and `kernel_main`), and `kernel/src/smp/mod.rs` `ap_entry`, which receives its `SmpCpuInfo` from Limine on each secondary core.
+- Callees: none. Limine itself writes the `response` fields before `_start` (`kernel/src/arch/arm64/boot/start.S`) runs.
+
+## Contracts
+
+- **Requests live in a writable section.** Limine writes the `response` pointer, so the statics are `static mut`; a `static` could be placed in read-only memory.
+- **Responses are read-only after entry,** except `SmpCpuInfo::goto_address`, which the bootstrap core writes once per secondary core.
+- **Check every `response` for null.** Limine leaves it null when it does not support a request; `kernel_main` checks before dereferencing.
+- **Layouts must match `limine.h` byte for byte.** Every struct is `#[repr(C)]`; adding a field anywhere but the end breaks the protocol.
+
+## Files
+
+| File | Role |
+|---|---|
+| `mod.rs` | Magic IDs, request and response structs, memory map entry types. |
+
+## Limitations
+
+- Limitation: the kernel does not declare a base revision tag, so it runs on revision 0 of the protocol (see the header comment of `mod.rs`).
+- Limitation: the `root=` comment in `esp/limine.conf` describes a FAT32 volume serial number (`root=UUID=BA27-0001`); with a Btrfs root, `kernel_main` treats any `UUID=` as "use the label `BAZZULTO`".

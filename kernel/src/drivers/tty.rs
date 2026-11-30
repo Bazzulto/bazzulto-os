@@ -210,6 +210,16 @@ fn uart_base() -> usize {
 // TTY read — called from the VFS layer
 // ---------------------------------------------------------------------------
 
+const EINTR: i64 = -4;
+
+fn interrupted_by_signal() -> bool {
+    unsafe {
+        crate::scheduler::with_scheduler(|scheduler| {
+            scheduler.current_process().map(|process| process.has_actionable_signal()).unwrap_or(false)
+        })
+    }
+}
+
 /// Read up to `destination.len()` bytes from the TTY, applying the current mode.
 ///
 /// In cooked mode: blocks until a full line is entered, then delivers up to
@@ -217,11 +227,18 @@ fn uart_base() -> usize {
 ///
 /// In raw mode: reads exactly one character and returns it immediately.
 ///
+/// Returns the byte count, EINTR when a signal arrives while waiting, or the
+/// error of `terminal_read_check` for a background process.
+///
 /// # Safety
 /// Must be called with IRQs disabled (for scheduler interactions).
-pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> usize {
+pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> i64 {
     if destination.is_empty() {
         return 0;
+    }
+    let job_control = crate::systemcalls::terminal_read_check();
+    if job_control != 0 {
+        return job_control;
     }
 
     let state = &mut *TTY.0.get();
@@ -239,6 +256,7 @@ pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> usize {
             // In raw mode, tty_receive_char still puts bytes in line_buffer.
             // We return the first available byte without waiting for newline.
             loop {
+                if interrupted_by_signal() { return EINTR; }
                 // Check if line_buffer has any data (from keyboard IRQ).
                 if state.line_buffer_length > 0 {
                     let byte = state.line_buffer[0];
@@ -254,6 +272,7 @@ pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> usize {
                 }
                 // Check UART.
                 if let Some(byte) = uart_receive_nonblocking() {
+                    tty_echo_bytes(state, &[byte]);
                     destination[0] = byte;
                     return 1;
                 }
@@ -280,6 +299,7 @@ pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> usize {
                 if state.line_ready {
                     break;
                 }
+                if interrupted_by_signal() { return EINTR; }
                 if let Some(byte) = uart_receive_nonblocking() {
                     cooked_mode_process_byte(state, byte);
                 } else {
@@ -328,7 +348,7 @@ pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> usize {
             if remaining == 0 {
                 state.line_ready = false;
             }
-            to_copy
+            to_copy as i64
         }
     }
 }
@@ -360,6 +380,9 @@ fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
             unsafe { deliver_signal_to_foreground(SIGQUIT) };
             crate::drivers::uart::puts("^\\\r\n");
         }
+        // Ctrl+D: hand over what was typed without a newline; an empty line
+        // makes the read return 0, which is end of file.
+        0x04 => state.line_ready = true,
         0x08 | 0x7F => {
             // Backspace / DEL: erase last character.
             if state.line_buffer_length > 0 {
@@ -389,10 +412,18 @@ fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
 
 /// Write echo bytes to UART and, if set, to the display pipe buffer.
 ///
-/// Called from `cooked_mode_process_byte` for every echoed character.
+/// Called for every character typed, in both modes. Nothing is echoed while
+/// ECHO is clear: a password prompt (su) clears it so the password never
+/// reaches the screen, and full-screen programs clear it because they draw
+/// what they want themselves.
 /// Writing directly to the pipe buffer avoids the scheduler and is safe
 /// here because IRQs are disabled (single-core invariant).
+///
+/// Reference: POSIX.1-2017 §11.2.5 "Local Modes" (ECHO).
 fn tty_echo_bytes(state: &TtyState, bytes: &[u8]) {
+    if state.termios.c_lflag & TERMIOS_ECHO == 0 {
+        return;
+    }
     // Always echo to UART / serial.
     for &b in bytes {
         crate::drivers::uart::putc(b);
@@ -412,33 +443,18 @@ fn tty_echo_bytes(state: &TtyState, bytes: &[u8]) {
 // Signal delivery
 // ---------------------------------------------------------------------------
 
-/// Send the given signal to the foreground process group.
-///
-/// Reads `TERMINAL_FOREGROUND_PGID` and delivers the signal to all processes
-/// in that group via `Scheduler::send_signal_to_group`.  If no foreground group
-/// is set (pgid == 0), falls back to delivering to any process marked
-/// `is_foreground` (legacy path).
+/// Send the given signal to the terminal's foreground process group (set
+/// with `tcsetpgrp`); nothing happens before a group has been set.
 ///
 /// # Safety
 /// Must be called with IRQs disabled.
 unsafe fn deliver_signal_to_foreground(signal: u8) {
     let pgid = crate::systemcalls::terminal_foreground_pgid();
-    crate::scheduler::with_scheduler(|scheduler| {
-        if pgid != 0 {
+    if pgid != 0 {
+        crate::scheduler::with_scheduler(|scheduler| {
             scheduler.send_signal_to_group(pgid, signal);
-        } else {
-            // Legacy fallback: no foreground pgid set — signal any foreground process.
-            for slot_index in 0..32768usize {
-                if let Some(process) = scheduler.process(crate::process::Pid::new(slot_index as u16, 1)) {
-                    if process.is_foreground {
-                        let foreground_pid = process.pid;
-                        scheduler.send_signal_to(foreground_pid, signal);
-                        return;
-                    }
-                }
-            }
-        }
-    });
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -481,10 +497,12 @@ pub unsafe fn tty_receive_char(byte: u8) {
     let state = &mut *TTY.0.get();
     match state.mode {
         TtyMode::Raw => {
-            // Raw mode: put byte directly in buffer, no echo, no processing.
+            // Raw mode: put byte directly in buffer, no editing or signals;
+            // echoed as is when the program left ECHO set.
             if state.line_buffer_length < TTY_LINE_BUFFER_CAPACITY {
                 state.line_buffer[state.line_buffer_length] = byte;
                 state.line_buffer_length += 1;
+                tty_echo_bytes(state, &[byte]);
             }
         }
         TtyMode::Cooked => {

@@ -17,7 +17,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::alloc::Layout;
@@ -189,9 +188,9 @@ pub enum ProcessState {
     /// `current_tick() >= wake_at_tick`.
     Sleeping { wake_at_tick: u64 },
 
-    /// Stopped by SIGSTOP or SIGTSTP.
+    /// Stopped by SIGSTOP, SIGTSTP, SIGTTIN or SIGTTOU (default action).
     ///
-    /// The process remains in this state until SIGCONT is delivered.
+    /// The process remains in this state until SIGCONT or SIGKILL arrives.
     /// `waitpid(WUNTRACED)` returns for a newly stopped child.
     Stopped,
 
@@ -202,6 +201,19 @@ pub enum ProcessState {
     /// parent itself exits (children reparented to PID 1).
     Zombie { exit_code: i32 },
 }
+
+/// A job-control state change waiting for the parent's `waitpid`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobControlReport {
+    Stopped { signal: u8 },
+    Continued,
+}
+
+/// Signals whose default action is to stop: SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU.
+pub const STOP_SIGNALS_MASK: u64 = (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22);
+
+/// Signals discarded under the default action: SIGCHLD, SIGCONT, SIGURG.
+pub const DEFAULT_IGNORED_SIGNALS_MASK: u64 = (1 << 17) | (1 << 18) | (1 << 23);
 
 // ---------------------------------------------------------------------------
 // SignalAction
@@ -214,9 +226,8 @@ pub enum SignalAction {
     ///
     /// Default actions vary by signal:
     ///   - Most signals: terminate the process.
-    ///   - SIGCHLD, SIGURG: ignore.
-    ///   - SIGSTOP, SIGTSTP: stop the process (Fase 5).
-    ///   - SIGCONT: continue if stopped (Fase 5).
+    ///   - SIGCHLD, SIGURG, SIGCONT: ignore (SIGCONT resumes when it is sent).
+    ///   - SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU: stop the process.
     Default,
 
     /// Explicitly ignored.  Signal is discarded on delivery.
@@ -382,8 +393,37 @@ pub struct MmapRegion {
     /// not CoW'd on fork(), and writes to file-backed shared regions are
     /// flushed back to the inode.
     pub shared: bool,
+    /// PROT_READ | PROT_WRITE | PROT_EXEC as last set by `mmap` or `mprotect`.
+    /// Pages of the region are mapped with exactly these permissions.
+    pub protection: u32,
     /// Backing store for demand pages in this region.
     pub backing: MmapBacking,
+}
+
+pub const PROT_READ: u32 = 1;
+pub const PROT_WRITE: u32 = 2;
+pub const PROT_EXEC: u32 = 4;
+
+impl MmapRegion {
+    /// The part of this region that covers `[start, end)`, which must lie
+    /// inside it.
+    pub fn slice(&self, start: u64, end: u64) -> MmapRegion {
+        let backing = match &self.backing {
+            MmapBacking::Anonymous => MmapBacking::Anonymous,
+            MmapBacking::File { inode, file_offset } => MmapBacking::File {
+                inode: Arc::clone(inode),
+                file_offset: file_offset + (start - self.base),
+            },
+        };
+        MmapRegion {
+            base: start,
+            length: end - start,
+            demand: self.demand,
+            shared: self.shared,
+            protection: self.protection,
+            backing,
+        }
+    }
 }
 
 /// Backing store kind for an mmap region.
@@ -483,6 +523,33 @@ impl CpuContext {
 /// corrupting adjacent heap memory.
 ///
 /// Reference: Linux CONFIG_VMAP_STACK guard page behaviour.
+/// Word written over every kernel stack before use; start.S paints the boot
+/// stack with the same value. The lowest overwritten word marks the deepest use.
+pub const KERNEL_STACK_PAINT: u64 = 0x5AFE_5AFE_5AFE_5AFE;
+
+/// Deepest use of any kernel stack already freed, in bytes (`/proc/kstack`).
+pub static FREED_KERNEL_STACK_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
+
+fn paint_kernel_stack(bottom: u64, top: u64) {
+    let mut address = bottom;
+    while address < top {
+        // SAFETY: [bottom, top) is the freshly allocated, mapped stack.
+        unsafe { core::ptr::write_volatile(address as *mut u64, KERNEL_STACK_PAINT) };
+        address += 8;
+    }
+}
+
+/// Bytes between `top` and the lowest word of [bottom, top) that is no longer
+/// the paint value.
+pub fn kernel_stack_used_bytes(bottom: u64, top: u64) -> u64 {
+    let mut address = bottom;
+    // SAFETY: callers pass a mapped kernel stack.
+    while address < top && unsafe { core::ptr::read_volatile(address as *const u64) } == KERNEL_STACK_PAINT {
+        address += 8;
+    }
+    top - address
+}
+
 pub struct KernelStack {
     /// Raw pointer to the heap allocation (base of guard page + stack).
     allocation_ptr: NonNull<u8>,
@@ -529,8 +596,7 @@ impl KernelStack {
         // ourselves within the oversized allocation.
         let total_size = 2 * KERNEL_STACK_GUARD_SIZE + KERNEL_STACK_SIZE;
         let layout = Layout::from_size_align(total_size, 16).ok()?;
-        // Zero-initialise to catch uninitialised-stack reads during debugging.
-        let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
         let allocation_ptr = NonNull::new(ptr)?;
 
         // Find the first page-aligned address within the allocation.
@@ -561,6 +627,7 @@ impl KernelStack {
         // Stack occupies [guard_va + PAGE_SIZE, guard_va + PAGE_SIZE + STACK_SIZE).
         // Top (initial SP) is at the highest address, growing downward.
         let top = guard_va_raw + KERNEL_STACK_GUARD_SIZE as u64 + KERNEL_STACK_SIZE as u64;
+        paint_kernel_stack(top - KERNEL_STACK_SIZE as u64, top);
 
         Some(Self {
             allocation_ptr,
@@ -578,6 +645,11 @@ impl KernelStack {
         guard_va + KERNEL_STACK_GUARD_SIZE as u64
     }
 
+    /// Deepest use of this stack so far, in bytes.
+    pub fn used_bytes(&self) -> u64 {
+        kernel_stack_used_bytes(self.bottom(), self.top)
+    }
+
     /// Virtual address of the guard page (one page below `bottom()`).
     pub fn guard_page_va(&self) -> u64 {
         let alloc_va = self.allocation_ptr.as_ptr() as u64;
@@ -587,6 +659,7 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
+        FREED_KERNEL_STACK_HIGH_WATER.fetch_max(self.used_bytes(), Ordering::Relaxed);
         // Remap the guard page before handing the allocation back to the heap.
         // The heap writes free-list metadata starting at `allocation_ptr`;
         // the guard page lies within the allocation and must be accessible.
@@ -701,6 +774,8 @@ pub struct Process {
     ///
     /// Modified only from process context via `sigprocmask()`.
     pub signal_mask: u64,
+    /// Mask to reinstate after the handler of a signal that ended sigsuspend().
+    pub sigsuspend_saved_mask: Option<u64>,
 
     /// Per-signal disposition. Protected by the scheduler lock.
     ///
@@ -722,8 +797,11 @@ pub struct Process {
     pub on_signal_stack: bool,
 
     // --- CPU usage tracking (for getrusage) ---
-    /// Number of scheduler ticks consumed by this process in user mode.
+    /// Timer ticks that fired while this process ran at EL0.
     pub user_ticks: u64,
+    /// User and system ticks of the children this process has reaped.
+    pub children_user_ticks: u64,
+    pub children_sys_ticks: u64,
 
     // --- Exit / wait ---
     /// Exit code set by `sys_exit()`. Stored here for parent's `wait()`.
@@ -738,37 +816,28 @@ pub struct Process {
     /// instead of O(n) linear scan from the previous Vec.
     pub mmap_regions: alloc::collections::BTreeMap<u64, MmapRegion>,
 
-    // --- Copy-on-Write ---
-    /// Pages marked read-only for CoW sharing.
-    ///
-    /// Key: user virtual address (page-aligned).
-    /// Value: the shared physical page.
-    ///
-    /// On a write fault to a CoW page:
-    ///   1. Allocate a new physical page.
-    ///   2. Copy contents from `cow_pages[va]` into the new page.
-    ///   3. Remap VA → new page with R/W flags.
-    ///   4. Remove the entry from `cow_pages`.
-    ///
-    /// After fork(), both parent and child have their respective CoW maps
-    /// (the parent keeps its own map; the child gets a copy).
-    pub cow_pages: BTreeMap<u64, crate::memory::PhysicalAddress>,
-
     // --- Current working directory ---
-    /// The inode of the current working directory.
+    /// Canonical absolute path of the current working directory: no `.`,
+    /// `..` or symbolic links, as the path walk produced it. Starts as
+    /// `"/"`; changed by `chdir` and `fchdir`, returned by `getcwd`, and
+    /// rewritten by `rename` when the directory or one above it moves.
     ///
-    /// `None` until `vfs_init()` has run; set to VFS root on first schedule.
-    /// Changed by `chdir()`.  Used for relative path resolution in `open()`.
-    pub cwd: Option<Arc<dyn crate::fs::Inode>>,
-    /// Absolute path of the current working directory as a string.
-    ///
-    /// Kept in sync with `cwd` by `sys_chdir`. Used by `sys_getcwd` to avoid
-    /// traversing the inode tree upward.  Starts as `"/"`.
+    /// It is the only working-directory state: every system call turns a
+    /// relative path into an absolute one with it
+    /// (`systemcalls::vfs::resolve_to_absolute`) and resolves that through
+    /// the mount table. There is deliberately no working-directory inode: an
+    /// inode does not know which mount it was reached through, so walking a
+    /// relative path from it never enters a volume mounted below it (it
+    /// lands in the directory the mount covers) and cannot climb `..` out
+    /// of its own volume. Two representations also drift apart, which is
+    /// how `mkdir a` (path) and `cd a` (inode) once disagreed under
+    /// `/home/user`.
     pub cwd_path: alloc::string::String,
 
-    // --- TTY ---
-    /// True if this is the foreground process for TTY signal delivery (SIGINT, SIGTSTP).
-    pub is_foreground: bool,
+    // --- Job control ---
+    /// Stop or continue that the parent has not collected with
+    /// `waitpid(WUNTRACED / WCONTINUED)` yet.
+    pub job_control_report: Option<JobControlReport>,
 
     // --- Process name (for prctl PR_SET_NAME and /proc/<pid>/status) ---
     /// Null-terminated process name (up to 15 characters + NUL).
@@ -798,10 +867,14 @@ pub struct Process {
     /// True if this schedulable entity is a thread (shares TTBR0 with its
     /// thread group leader rather than owning the page table exclusively).
     ///
-    /// When `is_thread == true`, `exit()` must NOT free the page table —
-    /// only the thread group leader (last thread with `tgid == pid.index`)
-    /// should release the address space.
+    /// A thread owns no page table (`address_space_owner` names the leader
+    /// that does), so its `exit()` frees no user memory. The leader's table,
+    /// and with it the frames it maps, goes only in `exit_group`, after every
+    /// thread of the group has been retired.
     pub is_thread: bool,
+    /// For a thread: the thread-group leader, whose page table and memory map
+    /// it runs on. `None` for a process that owns its address space.
+    pub address_space_owner: Option<Pid>,
 
     // --- Capabilities ---
     /// Process capability bitmask.
@@ -815,11 +888,7 @@ pub struct Process {
     pub capabilities: u64,
 
     // --- Syscall time accounting ---
-    /// Number of scheduler ticks spent in kernel (syscall) context.
-    ///
-    /// Incremented once per syscall dispatch.  Converted to a `timeval` by
-    /// `getrusage()` for `ru_stime`.  Does not measure actual kernel execution
-    /// time, just syscall count × tick interval (a conservative estimate).
+    /// Timer ticks that fired while this process was current at EL1.
     pub sys_time_ticks: u64,
 
     // --- Binary Permission Model ---
@@ -968,21 +1037,23 @@ impl Process {
             kernel_stack,
             pending_signals: AtomicU64::new(0),
             signal_mask: 0,
+            sigsuspend_saved_mask: None,
             signal_handlers: [SignalAction::Default; SIGNAL_COUNT],
             signal_stack: None,
             on_signal_stack: false,
             user_ticks: 0,
+            children_user_ticks: 0,
+            children_sys_ticks: 0,
             exit_code: 0,
             mmap_next_va: MMAP_USER_BASE + mmap_aslr_offset,
             mmap_regions: alloc::collections::BTreeMap::new(),
-            cow_pages: BTreeMap::new(),
-            cwd: None,
             cwd_path: alloc::string::String::from("/"),
-            is_foreground: false,
+            job_control_report: None,
             name: [0u8; 16],
             tgid: pid_u32,
             tls_base: 0,
             is_thread: false,
+            address_space_owner: None,
             capabilities: 0,
             sys_time_ticks: 0,
             // bzinit (PID 1) boots with full trust — it distributes narrower
@@ -1040,7 +1111,7 @@ impl Process {
         true
     }
 
-    /// Pop the lowest-numbered pending signal, clearing its pending bit.
+    /// Pop the lowest-numbered pending, unblocked signal, clearing its pending bit.
     ///
     /// Returns `None` if no signals are pending.
     ///
@@ -1050,7 +1121,7 @@ impl Process {
     /// same process (enforced by the scheduler: only the running process
     /// calls this method).
     pub fn take_pending_signal(&self) -> Option<u8> {
-        let pending = self.pending_signals.load(Ordering::Acquire);
+        let pending = self.pending_signals.load(Ordering::Acquire) & !self.signal_mask;
         if pending == 0 {
             return None;
         }
@@ -1058,6 +1129,61 @@ impl Process {
         self.pending_signals
             .fetch_and(!(1u64 << signum), Ordering::AcqRel);
         Some(signum)
+    }
+
+    /// True when a pending, unblocked signal would run a handler, stop or end
+    /// the process. A blocking system call must return EINTR in that case;
+    /// `dispatch` restarts it when the process was only stopped.
+    pub fn has_actionable_signal(&self) -> bool {
+        let mut pending = self.pending_signals.load(Ordering::Acquire) & !self.signal_mask;
+        while pending != 0 {
+            let signal_number = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
+            match self.signal_handlers[signal_number] {
+                SignalAction::Ignore => {}
+                SignalAction::Default if DEFAULT_IGNORED_SIGNALS_MASK & (1 << signal_number) != 0 => {}
+                _ => return true,
+            }
+        }
+        false
+    }
+
+    /// Set the short process name (procfs `comm`) from an executable path.
+    /// Remove `[start, end)` from this address space: regions are trimmed or
+    /// split, and every page mapped there is unmapped, dropping this
+    /// address space's reference to its frame (a frame still shared with
+    /// another process after `fork` stays allocated for it). Pages mapped by
+    /// the ELF loader, which have no region, are unmapped too.
+    ///
+    /// `munmap` and `mmap(MAP_FIXED)` use it. Call it on the address-space
+    /// owner (`Scheduler::current_address_space_mut`), never on a thread.
+    pub fn unmap_range(&mut self, start: u64, end: u64, allocator: &mut crate::memory::PhysicalAllocator) {
+        let overlapping: alloc::vec::Vec<u64> = self.mmap_regions.values()
+            .filter(|region| region.base < end && region.base + region.length > start)
+            .map(|region| region.base)
+            .collect();
+        for base in overlapping {
+            let Some(region) = self.mmap_regions.remove(&base) else { continue };
+            let region_end = region.base + region.length;
+            if region.base < start {
+                self.mmap_regions.insert(region.base, region.slice(region.base, start));
+            }
+            if region_end > end {
+                self.mmap_regions.insert(end, region.slice(end, region_end));
+            }
+        }
+        if let Some(page_table) = self.page_table.as_mut() {
+            let page_size = crate::memory::physical::read_page_size();
+            let pages = ((end - start) / page_size) as usize;
+            page_table.unmap_range(crate::memory::VirtualAddress::new(start), pages, page_size, allocator);
+        }
+    }
+
+    pub fn set_name_from_path(&mut self, path: &str) {
+        let base = path.rsplit('/').next().unwrap_or(path).as_bytes();
+        let len = base.len().min(self.name.len() - 1);
+        self.name = [0; 16];
+        self.name[..len].copy_from_slice(&base[..len]);
     }
 
     /// Register a signal disposition.
@@ -1080,37 +1206,7 @@ impl Process {
         self.signal_handlers[signum as usize] = action;
         Ok(())
     }
-
-    /// Return the entry point VA of the signal trampoline for this process.
-    ///
-    /// The trampoline is a small code stub mapped into the user address space.
-    /// After the signal handler returns, it executes `svc SYSCALL_SIGRETURN`
-    /// to restore the pre-signal context.
-    ///
-    /// The trampoline VA is stored per-process to support ASLR in Fase 5.
-    /// For Fase 4, all processes share the same fixed VA.
-    pub fn signal_trampoline_va(&self) -> u64 {
-        // Fixed signal trampoline VA for Fase 4.
-        // TECHNICAL DEBT (Fase 5): randomise per process (ASLR).
-        SIGNAL_TRAMPOLINE_VA
-    }
 }
-
-/// Fixed virtual address of the signal return trampoline.
-///
-/// Mapped into every user process address space by the ELF loader.
-/// The trampoline executes `svc #SYSCALL_SIGRETURN` to restore the process
-/// context after a signal handler returns.
-///
-/// TECHNICAL DEBT (Fase 5): apply ASLR to this address.
-pub const SIGNAL_TRAMPOLINE_VA: u64 = 0x0000_0000_0000_2000;
-
-/// AArch64 instruction encoding for `svc #23` (sigreturn syscall).
-///
-/// Sigreturn is syscall 23 in our ABI.
-/// Encoding: `svc #imm16` = 0xD400_0001 | (imm16 << 5)
-/// svc #23 = 0xD400_0001 | (23 << 5) = 0xD400_02E1
-pub const SIGNAL_TRAMPOLINE_INSTRUCTION: u32 = 0xD400_02E1;
 
 // ---------------------------------------------------------------------------
 // Error types

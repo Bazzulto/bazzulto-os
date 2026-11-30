@@ -272,6 +272,26 @@ fn halt() -> ! {
 
 // --- EL1 exception handlers ---
 
+/// Emergency stack per CPU for `kernel_stack_overflow` in vectors.S, which
+/// hardcodes the 16 KiB size and `MAX_CPUS - 1` as an index mask.
+const KERNEL_STACK_OVERFLOW_STACK_BYTES: usize = 16 * 1024;
+const _: () = assert!(KERNEL_STACK_OVERFLOW_STACK_BYTES == 1 << 14 && crate::smp::MAX_CPUS == 4);
+
+#[repr(C, align(16))]
+pub struct KernelStackOverflowStacks([[u8; KERNEL_STACK_OVERFLOW_STACK_BYTES]; crate::smp::MAX_CPUS]);
+
+#[no_mangle]
+pub static mut KERNEL_STACK_OVERFLOW_STACKS: KernelStackOverflowStacks =
+    KernelStackOverflowStacks([[0; KERNEL_STACK_OVERFLOW_STACK_BYTES]; crate::smp::MAX_CPUS]);
+
+/// Report a kernel stack that ran into its guard page. `frame.sp` is the
+/// overflowed SP; x0 in the frame is not the interrupted value.
+#[no_mangle]
+pub extern "C" fn exception_handler_kernel_stack_overflow(frame: *mut ExceptionFrame) -> ! {
+    print_exception("kernel stack overflow", unsafe { &*frame });
+    halt();
+}
+
 #[no_mangle]
 pub extern "C" fn exception_handler_unexpected(frame: *mut ExceptionFrame) {
     let frame = unsafe { &*frame };
@@ -289,6 +309,30 @@ pub extern "C" fn exception_handler_sync_el1(frame: *mut ExceptionFrame) {
             // BRK is a 4-byte instruction.
             unsafe { (*frame).elr += 4 };
         }
+        // The kernel touched a user page that is demand-paged or copy-on-write
+        // (e.g. copying a syscall result into a fresh buffer). Serve it like the
+        // EL0 fault and retry the instruction. With the scheduler lock held the
+        // fault handler would deadlock on it, so it is not tried then.
+        //
+        // EC 0x25 is a data abort taken without a change in exception level,
+        // and FAR_EL1 holds the faulting virtual address for the translation,
+        // access flag and permission faults served here (ESR_EL1.ISS.FnV = 0;
+        // ARM DDI 0487, the ESR_EL1 and FAR_EL1 register descriptions).
+        ec::DATA_ABORT_EL1
+            if unsafe { (*frame).far } < crate::process::USER_ADDR_LIMIT
+                && !crate::scheduler::scheduler_lock_is_held()
+                && unsafe {
+                    crate::memory::handle_page_fault(
+                        (*frame).far,
+                        esr_instruction_specific_syndrome((*frame).esr),
+                        true,
+                    )
+                } => {}
+        // Not served: if the fault came from one of the user-copy
+        // instructions, the copy reports it and the system call returns
+        // EFAULT. Any other kernel instruction that faults is a kernel bug.
+        ec::DATA_ABORT_EL1
+            if crate::arch::arm64::user_access::redirect_faulting_user_access(unsafe { &mut *frame }) => {}
         _ => {
             print_exception("synchronous EL1 (kernel fault)", unsafe { &*frame });
             halt();
@@ -296,10 +340,36 @@ pub extern "C" fn exception_handler_sync_el1(frame: *mut ExceptionFrame) {
     }
 }
 
+/// Charge a timer tick that fired during this IRQ to the interrupted
+/// process, as user or system time (getrusage, times).
+fn account_timer_tick(tick_before: u64, user_mode: bool) {
+    if crate::platform::qemu_virt::timer::current_tick() == tick_before {
+        return;
+    }
+    // Kernel code on this core may hold the scheduler lock; lose the tick
+    // rather than deadlock.
+    if !user_mode && crate::scheduler::scheduler_lock_is_held() {
+        return;
+    }
+    unsafe {
+        crate::scheduler::with_scheduler(|scheduler| {
+            if let Some(process) = scheduler.current_process_mut() {
+                if user_mode {
+                    process.user_ticks += 1;
+                } else {
+                    process.sys_time_ticks += 1;
+                }
+            }
+        });
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn exception_handler_irq_el1(_frame: *mut ExceptionFrame) {
+    let tick_before = crate::platform::qemu_virt::timer::current_tick();
     // Dispatch the IRQ via the platform IRQ controller.
     crate::platform::irq_dispatch();
+    account_timer_tick(tick_before, false);
 }
 
 // --- EL0 exception handlers ---
@@ -310,36 +380,25 @@ pub extern "C" fn exception_handler_sync_el0(frame: *mut ExceptionFrame) {
 
     match ec {
         ec::SVC_AARCH64 => {
-            // Syscall number resolution.
-            //
-            // Two userspace dispatch paths reach here:
-            //
-            //   1. vDSO slot N (the inline `__syscall*` macros in musl's
-            //      `syscall_arch.h`): the slot is `svc #N; ret`, so the
-            //      ESR_EL1.ISS field carries the syscall number directly.
-            //
-            //   2. `__syscall_cp_asm` (musl's cancellation-point asm in
-            //      `arch/aarch64/syscall_cp.s`): unpatched musl emits a
-            //      raw `svc #0` and places the syscall number in x8 (the
-            //      Linux AArch64 syscall ABI). For these calls ESR.ISS is
-            //      always 0 and we MUST read x8.
-            //
-            // Resolution rule:
-            //   - Prefer ESR.ISS when non-zero (vDSO path; explicit and
-            //     immune to register clobbering).
-            //   - Fall back to x8 when ESR.ISS == 0. Both vDSO slot 0
-            //     (SYS_exit) and `__syscall_cp_asm` set x8 to the syscall
-            //     number, so this is unambiguous.
-            //
-            // ARM ARM DDI 0487, §D13.2.36: ISS for SVC is imm16 = bits [15:0].
-            // Linux arch/arm64/kernel/syscall.c uses x8 as the canonical
-            // syscall number register on AArch64.
-            let svc_imm = unsafe { (*frame).esr & 0xFFFF };
-            let syscall_number = if svc_imm != 0 {
-                svc_imm
-            } else {
-                unsafe { (*frame).x[8] }
-            };
+            // System calls may only come from the vDSO code page: an SVC
+            // anywhere else kills the process with SIGSYS (31), so the
+            // kernel's syscall numbering stays private to the vDSO.
+            let elr = unsafe { (*frame).elr };
+            if !crate::vdso::svc_is_from_vdso(elr) {
+                unsafe {
+                    let pid = crate::scheduler::with_scheduler(|s| s.current_pid());
+                    uart::puts("\r\n[svc] SIGSYS pid=");
+                    uart::put_hex(pid.index as u64);
+                    uart::puts(" svc outside the vDSO at ");
+                    uart::put_hex(elr.wrapping_sub(4));
+                    uart::puts("\r\n");
+                    crate::systemcalls::kill_current_process(31);
+                }
+                return;
+            }
+            // The syscall number is the SVC immediate, ESR_EL1.ISS bits [15:0]
+            // (ARM DDI 0487, D13.2.36): the vDSO slot N is `svc #N; ret`.
+            let syscall_number = unsafe { (*frame).esr & 0xFFFF };
             crate::systemcalls::dispatch(frame, syscall_number);
         }
         ec::DATA_ABORT_EL0 | ec::INSTRUCTION_ABORT_EL0 => {
@@ -382,32 +441,63 @@ pub extern "C" fn exception_handler_sync_el0(frame: *mut ExceptionFrame) {
             uart::put_hex(esr);
             uart::puts("\r\n");
 
-            unsafe {
-                crate::scheduler::with_scheduler::<_, ()>(|scheduler| {
-                    let pid = scheduler.current_pid();
-                    scheduler.send_signal_to(pid, 11); // SIGSEGV
-                    // Exit the process — SIGSEGV default action is terminate.
-                    scheduler.exit(-11);
-                });
-            }
-            // exit() does not return.
+            // SIGSEGV default action: terminate. Does not return.
+            unsafe { crate::systemcalls::kill_current_process(11) };
         }
+        // Any other synchronous exception from EL0 is the process's own fault:
+        // kill it with the signal Linux uses for that class, never the kernel.
         _ => {
-            print_exception("synchronous EL0 (user fault)", unsafe { &*frame });
-            halt();
+            let signal_number = match ec {
+                ec::PC_ALIGNMENT | ec::SP_ALIGNMENT => 7, // SIGBUS
+                ec::BREAKPOINT => 5,                       // SIGTRAP
+                _ => 4,                                    // SIGILL
+            };
+            unsafe {
+                let pid = crate::scheduler::with_scheduler(|s| s.current_pid());
+                uart::puts("\r\n[fault] signal ");
+                uart::put_hex(signal_number);
+                uart::puts(" pid=");
+                uart::put_hex(pid.index as u64);
+                uart::puts(" EC=");
+                uart::put_hex(ec as u64);
+                uart::puts(" ELR=");
+                uart::put_hex((*frame).elr);
+                uart::puts("\r\n");
+                crate::systemcalls::kill_current_process(signal_number as u8);
+            }
         }
     }
 }
 
 #[no_mangle]
-pub extern "C" fn exception_handler_irq_el0(_frame: *mut ExceptionFrame) {
+pub extern "C" fn exception_handler_irq_el0(frame: *mut ExceptionFrame) {
+    let tick_before = crate::platform::qemu_virt::timer::current_tick();
     // Dispatch the IRQ via the platform IRQ controller.
     crate::platform::irq_dispatch();
+    account_timer_tick(tick_before, true);
+    // Preempt on every tick taken at EL0: a process that never blocks must not
+    // keep the CPU, and the scheduler's tick work (sleep wake-ups, SIGALRM)
+    // runs in schedule(). EL0 holds no kernel lock, so switching here is safe.
+    if crate::platform::qemu_virt::timer::current_tick() != tick_before {
+        unsafe { crate::scheduler::with_scheduler(|scheduler| scheduler.schedule()) };
+    }
+    // A process that never makes a system call (a busy loop) must still
+    // receive signals, so they are also delivered on the way back to EL0.
+    unsafe { crate::systemcalls::deliver_pending_signals(frame) };
 }
 
 // ---------------------------------------------------------------------------
 // Initialisation
 // ---------------------------------------------------------------------------
+
+/// Size of the FP/SIMD state that vectors.S parks directly below the
+/// ExceptionFrame of an interrupted context: v0–v31, FPCR, FPSR.
+pub const FP_STATE_BYTES: usize = 32 * 16 + 16;
+
+extern "C" {
+    /// vectors.S — resumes a forked child from its copied FP state and frame.
+    pub fn fork_child_resume();
+}
 
 extern "C" {
     /// Symbol exported by vectors.S — the address of the vector table.
@@ -430,6 +520,30 @@ pub unsafe fn exceptions_init() {
         "msr vbar_el1, {vbar}",
         "isb",
         vbar = in(reg) vbar,
+        options(nostack, preserves_flags)
+    );
+
+    // Let EL0 synchronise its own instruction cache. A program that
+    // writes code at run time (a JIT, or anything calling
+    // `__builtin___clear_cache`) reads CTR_EL0 to learn the cache line
+    // sizes, then cleans the data cache (`dc cvau`) and invalidates the
+    // instruction cache (`ic ivau`) over the new code. With these bits
+    // clear, all three trap to EL1 and the process dies of SIGILL.
+    //   SCTLR_EL1.UCT (bit 15): EL0 may read CTR_EL0.
+    //   SCTLR_EL1.UCI (bit 26): EL0 may run DC CVAU, DC CIVAC, DC CVAC
+    //                           and IC IVAU.
+    // Both only expose cache maintenance by virtual address, which EL0
+    // could already cause through ordinary loads and stores.
+    // Reference: ARM ARM DDI 0487, D13.2.118 (SCTLR_EL1).
+    const SCTLR_EL1_UCT: u64 = 1 << 15;
+    const SCTLR_EL1_UCI: u64 = 1 << 26;
+    core::arch::asm!(
+        "mrs {tmp}, sctlr_el1",
+        "orr {tmp}, {tmp}, {bits}",
+        "msr sctlr_el1, {tmp}",
+        "isb",
+        tmp = out(reg) _,
+        bits = in(reg) SCTLR_EL1_UCT | SCTLR_EL1_UCI,
         options(nostack, preserves_flags)
     );
 

@@ -8,8 +8,9 @@
 //   tables) before returning Err — no leaks.
 // - Physical address mask calculated at runtime from ID_AA64MMFR0_EL1.PARange
 //   instead of being hardcoded to 48-bit.
-// - `deep_copy_table()` rolls back all allocations on any failure.
 // - `kernel_vm_alloc()` propagates errors instead of returning -1/0.
+// - A user page table is freed when it is dropped (`Drop`, then
+//   `reclaim_dead_page_tables`), and its frames are reference counted.
 
 use super::address::{PhysicalAddress, VirtualAddress};
 use super::physical::PhysicalAllocator;
@@ -44,13 +45,19 @@ const PAGE_USER_READONLY: u64 = 3 << 6;
 
 /// Bit 55 (software-defined, ignored by hardware): Copy-on-Write marker.
 ///
-/// Set by `cow_copy_user()` on L3 leaf entries that are made read-only for
-/// CoW sharing between parent and child.  Cleared when the page is privatised
-/// (copied on first write fault).
+/// Set by `cow_copy_user()` on the level 3 entries of both parent and child
+/// when `fork` shares a writable frame, and by `mprotect` when it opens a
+/// shared frame for writing. The entry is read-only, so the first write
+/// faults; `break_copy_on_write` then gives the writer its own frame (or
+/// keeps the frame when no other address space maps it any more).
+///
+/// The bit in the page-table entry is the only record of copy-on-write state:
+/// it is created and destroyed together with the mapping, so `exec`, `munmap`
+/// and `exit` cannot leave a stale record behind.
 ///
 /// Reference: ARM ARM DDI 0487, D8.3 Table D8-60, bits [58:55] are
 /// "IGNORED" (software-defined) for stage-1 non-contiguous leaf descriptors.
-const PAGE_COW: u64 = 1 << 55;
+pub const PAGE_COW: u64 = 1 << 55;
 
 /// SH[1:0]=11 (bits [9:8]): Inner Shareable.
 const PAGE_SH_INNER: u64 = 3 << 8;
@@ -149,6 +156,27 @@ pub const PAGE_FLAGS_USER_DATA: u64 = PAGE_VALID
     | PAGE_SH_INNER
     | PAGE_PXN
     | PAGE_UXN;
+
+/// Level 3 descriptor flags for a user page with the given PROT_* bits.
+///
+/// AArch64 cannot express write-only or execute-only EL0 pages, so write
+/// implies read and exec implies read. No access at all is a valid page that
+/// only EL1 may touch, which keeps its contents for a later `mprotect`.
+///
+/// Reference: ARM ARM DDI 0487 §D8.4 (access permissions, AP[2:1], UXN).
+pub fn user_page_flags(protection: u32) -> u64 {
+    use crate::process::{PROT_EXEC, PROT_WRITE};
+    let executable = protection & PROT_EXEC != 0;
+    if protection == 0 {
+        PAGE_FLAGS_KERNEL_DATA
+    } else if protection & PROT_WRITE != 0 {
+        if executable { PAGE_FLAGS_USER_DATA & !PAGE_UXN } else { PAGE_FLAGS_USER_DATA }
+    } else if executable {
+        PAGE_FLAGS_USER_CODE
+    } else {
+        PAGE_FLAGS_USER_DATA_READ_ONLY
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -451,6 +479,21 @@ impl PageTable {
         Ok(())
     }
 
+    /// Physical page mapped at `virtual_address` by a level 3 entry, if any.
+    pub fn translate(&self, virtual_address: VirtualAddress) -> Option<PhysicalAddress> {
+        let va = virtual_address.as_u64();
+        let mask = pa_mask();
+        let mut table = self.root_ptr();
+        for index in [level0_index(va), level1_index(va), level2_index(va)] {
+            let entry = unsafe { *table.add(index) };
+            if entry & PAGE_VALID == 0 { return None; }
+            table = entry_to_table_ptr(entry, self.hhdm_offset, mask);
+        }
+        let entry = unsafe { *table.add(level3_index(va)) };
+        if entry & PAGE_VALID == 0 { return None; }
+        Some(PhysicalAddress::new(entry & mask))
+    }
+
     /// Clear a single page's L3 entry without freeing the physical page.
     ///
     /// Returns the physical address that was mapped at `virtual_address`, or
@@ -504,9 +547,15 @@ impl PageTable {
     }
 
     /// Unmap a range of `page_count` pages starting at `virtual_address`,
-    /// freeing the underlying physical pages.
+    /// dropping this table's reference to each mapped frame
+    /// (`PhysicalAllocator::free_page`). A frame still mapped by another
+    /// address space, such as a copy-on-write frame shared with a parent or
+    /// child after `fork`, stays allocated until its last mapping goes.
     ///
-    /// Intermediate tables are NOT freed (same policy as the C implementation).
+    /// Ranges with no intermediate table are skipped a whole table at a time,
+    /// so unmapping a large, mostly empty reservation is cheap. Intermediate
+    /// tables are NOT freed here; `release_user_tables` frees them with the
+    /// address space.
     pub fn unmap_range(
         &mut self,
         virtual_address: VirtualAddress,
@@ -515,45 +564,95 @@ impl PageTable {
         allocator: &mut PhysicalAllocator,
     ) {
         let mask = pa_mask();
+        let end = virtual_address.as_u64().saturating_add(page_count as u64 * page_size);
+        let mut va = virtual_address.as_u64();
 
-        for i in 0..page_count {
-            let va = virtual_address.as_u64() + i as u64 * page_size;
-            let l0 = self.root_ptr();
-
-            // Walk the table, checking each level for validity.
-            let l0_entry = unsafe { *l0.add(level0_index(va)) };
-            if l0_entry & PAGE_VALID == 0 { continue; }
-
-            let l1 = entry_to_table_ptr(l0_entry, self.hhdm_offset, mask);
-            let l1_entry = unsafe { *l1.add(level1_index(va)) };
-            if l1_entry & PAGE_VALID == 0 { continue; }
-
-            let l2 = entry_to_table_ptr(l1_entry, self.hhdm_offset, mask);
-            let l2_entry = unsafe { *l2.add(level2_index(va)) };
-            if l2_entry & PAGE_VALID == 0 { continue; }
-
-            let l3 = entry_to_table_ptr(l2_entry, self.hhdm_offset, mask);
-            let l3_entry_ptr = unsafe { l3.add(level3_index(va)) };
-            let l3_entry = unsafe { *l3_entry_ptr };
-            if l3_entry & PAGE_VALID == 0 { continue; }
-
-            // Free the physical page.
-            let phys = PhysicalAddress::new(l3_entry & mask);
-            unsafe { allocator.free_page(phys) };
-            unsafe { *l3_entry_ptr = 0 };
-
-            // Invalidate TLB entry.
-            unsafe {
-                core::arch::asm!(
-                    "dsb ishst",
-                    "tlbi vaae1is, {va}",
-                    "dsb ish",
-                    "isb",
-                    va = in(reg) va >> 12,
-                    options(nostack, preserves_flags)
-                );
+        while va < end {
+            // Walk down; on a missing table jump to the next address that
+            // table would have covered (512 GiB, 1 GiB or 2 MiB later).
+            let mut table = self.root_ptr();
+            let mut missing_span = 0u64;
+            for (index, span) in [(level0_index(va), 1u64 << 39), (level1_index(va), 1 << 30), (level2_index(va), 1 << 21)] {
+                let entry = unsafe { *table.add(index) };
+                if entry & PAGE_VALID == 0 {
+                    missing_span = span;
+                    break;
+                }
+                table = entry_to_table_ptr(entry, self.hhdm_offset, mask);
             }
+            if missing_span != 0 {
+                va = (va & !(missing_span - 1)).saturating_add(missing_span);
+                continue;
+            }
+
+            let l3_entry_ptr = unsafe { table.add(level3_index(va)) };
+            let l3_entry = unsafe { *l3_entry_ptr };
+            if l3_entry & PAGE_VALID != 0 {
+                unsafe { *l3_entry_ptr = 0 };
+                invalidate_tlb_entry(va);
+                unsafe { allocator.free_page(PhysicalAddress::new(l3_entry & mask)) };
+            }
+            va += page_size;
         }
+    }
+
+    /// The level 3 entry slot for `virtual_address`, if its tables exist.
+    fn leaf_slot(&self, virtual_address: VirtualAddress) -> Option<*mut u64> {
+        let va = virtual_address.as_u64();
+        let mask = pa_mask();
+        let mut table = self.root_ptr();
+        for index in [level0_index(va), level1_index(va), level2_index(va)] {
+            let entry = unsafe { *table.add(index) };
+            if entry & PAGE_VALID == 0 || entry & PAGE_TABLE == 0 { return None; }
+            table = entry_to_table_ptr(entry, self.hhdm_offset, mask);
+        }
+        Some(unsafe { table.add(level3_index(va)) })
+    }
+
+    /// True when the page at `virtual_address` is mapped copy-on-write.
+    pub fn is_copy_on_write(&self, virtual_address: VirtualAddress) -> bool {
+        self.leaf_slot(virtual_address)
+            .map(|slot| unsafe { *slot })
+            .map_or(false, |entry| entry & PAGE_VALID != 0 && entry & PAGE_COW != 0)
+    }
+
+    /// Resolve a write fault on a copy-on-write page: give it a frame of its
+    /// own mapped with `private_flags`. When no other address space maps the
+    /// frame any more (the others copied it, unmapped it or exited), the
+    /// frame is kept and only made writable; otherwise its contents are
+    /// copied to a new frame and this table's reference to the shared one is
+    /// dropped. Returns false when the page is not copy-on-write or memory
+    /// is exhausted.
+    pub fn break_copy_on_write(
+        &mut self,
+        virtual_address: VirtualAddress,
+        private_flags: u64,
+        allocator: &mut PhysicalAllocator,
+    ) -> bool {
+        let Some(slot) = self.leaf_slot(virtual_address) else { return false };
+        let entry = unsafe { *slot };
+        if entry & PAGE_VALID == 0 || entry & PAGE_COW == 0 {
+            return false;
+        }
+        let shared = PhysicalAddress::new(entry & pa_mask());
+        let private = if allocator.reference_count(shared) == Some(1) {
+            shared
+        } else {
+            let Some(copy) = allocator.alloc() else { return false };
+            let hhdm = allocator.hhdm_offset();
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    shared.to_virtual(hhdm).as_ptr::<u8>(),
+                    copy.to_virtual(hhdm).as_ptr::<u8>(),
+                    4096,
+                );
+                allocator.free_page(shared);
+            }
+            copy
+        };
+        unsafe { *slot = private.as_u64() | private_flags };
+        invalidate_tlb_entry(virtual_address.as_u64());
+        true
     }
 
     /// Activate this page table as the kernel TTBR1_EL1 mapping.
@@ -678,265 +777,106 @@ impl PageTable {
         );
     }
 
-    /// Deep-copy a user page table (lower-half TTBR0 range only).
-    ///
-    /// Allocates fresh intermediate tables and fresh physical pages for every
-    /// L3 leaf in `src`.  If any allocation fails, ALL allocations made during
-    /// this call are freed before returning `Err` — no leaks.
-    ///
-    /// # Rollback strategy
-    /// We maintain a flat list of all physical pages allocated during the copy.
-    /// On failure we free every entry in that list before returning.
-    /// The list is stored on the stack using a fixed-capacity inline array —
-    /// no heap dependency at this layer.
-    ///
-    /// Maximum allocation count per deep_copy: 1 (L0) + 256 (L1) + 256*512 (L2)
-    /// + 256*512*512 (L3) = impractical to list all on stack.  We use a page-level
-    /// approach: allocate one page at a time and track its physical address.
-    /// For rollback we walk the already-built destination tree rather than a list.
-    pub fn deep_copy_user(
-        src: &PageTable,
-        allocator: &mut PhysicalAllocator,
-    ) -> Result<PageTable, MapError> {
-        let mask = pa_mask();
-        let hhdm = allocator.hhdm_offset();
-
-        let (dst_l0_ptr, dst_l0_phys) =
-            create_table(allocator).ok_or(MapError::OutOfPhysicalMemory)?;
-
-        let src_l0 = src.root_ptr();
-
-        // Iterate lower-half L0 entries only (indices 0..256 for 48-bit VA split).
-        // The upper half belongs to TTBR1 (kernel) and is not copied.
-        for i0 in 0..256usize {
-            let src_l0_entry = unsafe { *src_l0.add(i0) };
-            if src_l0_entry & PAGE_VALID == 0 {
-                continue;
-            }
-
-            let src_l1 = entry_to_table_ptr(src_l0_entry, hhdm, mask);
-
-            let (dst_l1_ptr, dst_l1_phys) = match create_table(allocator) {
-                Some(t) => t,
-                None => {
-                    free_partial_copy(dst_l0_ptr, hhdm, mask, allocator);
-                    unsafe { allocator.free_page(dst_l0_phys) };
-                    return Err(MapError::OutOfPhysicalMemory);
-                }
-            };
-            unsafe {
-                *dst_l0_ptr.add(i0) = dst_l1_phys.as_u64() | PAGE_VALID | PAGE_TABLE;
-            }
-
-            for i1 in 0..TABLE_ENTRY_COUNT {
-                let src_l1_entry = unsafe { *src_l1.add(i1) };
-                if src_l1_entry & PAGE_VALID == 0 {
-                    continue;
-                }
-
-                let src_l2 = entry_to_table_ptr(src_l1_entry, hhdm, mask);
-
-                let (dst_l2_ptr, dst_l2_phys) = match create_table(allocator) {
-                    Some(t) => t,
-                    None => {
-                        free_partial_copy(dst_l0_ptr, hhdm, mask, allocator);
-                        unsafe { allocator.free_page(dst_l0_phys) };
-                        return Err(MapError::OutOfPhysicalMemory);
-                    }
-                };
-                unsafe {
-                    *dst_l1_ptr.add(i1) = dst_l2_phys.as_u64() | PAGE_VALID | PAGE_TABLE;
-                }
-
-                for i2 in 0..TABLE_ENTRY_COUNT {
-                    let src_l2_entry = unsafe { *src_l2.add(i2) };
-                    if src_l2_entry & PAGE_VALID == 0 {
-                        continue;
-                    }
-
-                    let src_l3 = entry_to_table_ptr(src_l2_entry, hhdm, mask);
-
-                    let (dst_l3_ptr, dst_l3_phys) = match create_table(allocator) {
-                        Some(t) => t,
-                        None => {
-                            free_partial_copy(dst_l0_ptr, hhdm, mask, allocator);
-                            unsafe { allocator.free_page(dst_l0_phys) };
-                            return Err(MapError::OutOfPhysicalMemory);
-                        }
-                    };
-                    unsafe {
-                        *dst_l2_ptr.add(i2) =
-                            dst_l3_phys.as_u64() | PAGE_VALID | PAGE_TABLE;
-                    }
-
-                    for i3 in 0..TABLE_ENTRY_COUNT {
-                        let src_l3_entry = unsafe { *src_l3.add(i3) };
-                        if src_l3_entry & PAGE_VALID == 0 {
-                            continue;
-                        }
-
-                        // Allocate a fresh page and copy contents.
-                        let new_phys = match allocator.alloc() {
-                            Some(p) => p,
-                            None => {
-                                free_partial_copy(dst_l0_ptr, hhdm, mask, allocator);
-                                unsafe { allocator.free_page(dst_l0_phys) };
-                                return Err(MapError::OutOfPhysicalMemory);
-                            }
-                        };
-
-                        let src_page = PhysicalAddress::new(src_l3_entry & mask)
-                            .to_virtual(hhdm)
-                            .as_ptr::<u8>();
-                        let dst_page = new_phys.to_virtual(hhdm).as_ptr::<u8>();
-
-                        unsafe {
-                            core::ptr::copy_nonoverlapping(src_page, dst_page, 4096);
-                        }
-
-                        // Preserve flags, replace PA.
-                        let page_flags = src_l3_entry & !mask;
-                        unsafe {
-                            *dst_l3_ptr.add(i3) = new_phys.as_u64() | page_flags;
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(PageTable {
-            root_phys: dst_l0_phys,
-            hhdm_offset: hhdm,
-        })
-    }
-
     pub fn root_physical(&self) -> PhysicalAddress {
         self.root_phys
     }
 
     /// Copy-on-Write fork: create a child page table sharing physical pages.
     ///
-    /// Instead of allocating new data pages (as `deep_copy_user` does), this
-    /// function:
+    /// Instead of copying data pages, this function:
     ///   1. Allocates new L0/L1/L2/L3 table pages for the child (separate
     ///      virtual address spaces require separate walk structures).
-    ///   2. For each user R/W leaf (`PAGE_USER_READWRITE`):
-    ///      - Marks the parent entry read-only with `PAGE_COW` set.
-    ///      - Places the same physical page in the child with R/O + COW flags.
-    ///   3. For other leaf entries (genuinely R/O code, signal trampoline):
-    ///      - Copies the entry as-is (same physical page, same flags).
+    ///   2. Points every child leaf at the parent's frame and adds the child
+    ///      as an owner of that frame (`PhysicalAllocator::share`), so the
+    ///      frame lives until the last address space that maps it lets go.
+    ///   3. For a user R/W leaf (`PAGE_USER_READWRITE`) outside `shared_ranges`:
+    ///      makes both entries read-only with `PAGE_COW` set.
+    ///   4. For a leaf inside `shared_ranges` (MAP_SHARED | MAP_ANONYMOUS,
+    ///      the framebuffer) or one that is not writable (code, read-only
+    ///      data, PROT_NONE): copies the entry as-is.
     ///
-    /// TLB invalidation for parent entries made R/O is performed inline.
-    ///
-    /// The caller must call `collect_cow_pages()` on both page tables after
-    /// this returns to build the `process.cow_pages` maps.
+    /// `shared_ranges` holds `[start, end)` pairs of the parent's shared
+    /// regions.
     ///
     /// # Rollback
-    /// On any allocation failure, all child tables allocated so far are freed
-    /// (same strategy as `deep_copy_user`).  The parent's R/O entries that were
-    /// already modified are NOT restored — this is safe: a page made R/O
-    /// prematurely will just cause a harmless CoW fault the next time the
-    /// parent writes, generating a private copy.
+    /// On any allocation failure the child tree is dropped, which releases
+    /// the tables and the references taken so far.  The
+    /// parent's entries that were already made read-only are NOT restored —
+    /// this is safe: they still carry `PAGE_COW`, so the parent's next write
+    /// faults and `break_copy_on_write` finds the frame with a single owner
+    /// and simply makes it writable again.
     pub fn cow_copy_user(
         src: &mut PageTable,
+        shared_ranges: &[(u64, u64)],
         allocator: &mut PhysicalAllocator,
     ) -> Result<PageTable, MapError> {
         let mask = pa_mask();
         let hhdm = allocator.hhdm_offset();
-
-        let (dst_l0_ptr, dst_l0_phys) =
-            create_table(allocator).ok_or(MapError::OutOfPhysicalMemory)?;
-
+        let child = PageTable::new(allocator)?;
+        let dst_l0_ptr = child.root_ptr();
         let src_l0 = src.root_ptr();
 
-        // Iterate lower-half only (TTBR0 range, indices 0..256).
-        for i0 in 0..256usize {
+        // Allocate the child's next-level table for a valid parent entry. On
+        // failure the half-built child is dropped: `Drop` parks it and the
+        // references it took are released with it.
+        macro_rules! child_table {
+            ($dst_entry:expr) => {{
+                let (ptr, phys) = create_table(allocator).ok_or(MapError::OutOfPhysicalMemory)?;
+                unsafe { *$dst_entry = phys.as_u64() | PAGE_VALID | PAGE_TABLE };
+                ptr
+            }};
+        }
+
+        // The whole TTBR0 range: T0SZ = 16 gives 48-bit user addresses, so
+        // all 512 level 0 entries belong to user space.
+        for i0 in 0..TABLE_ENTRY_COUNT {
             let src_l0_entry = unsafe { *src_l0.add(i0) };
             if src_l0_entry & PAGE_VALID == 0 {
                 continue;
             }
-
             let src_l1 = entry_to_table_ptr(src_l0_entry, hhdm, mask);
-
-            let (dst_l1_ptr, dst_l1_phys) = match create_table(allocator) {
-                Some(t) => t,
-                None => {
-                    free_partial_copy(dst_l0_ptr, hhdm, mask, allocator);
-                    unsafe { allocator.free_page(dst_l0_phys) };
-                    return Err(MapError::OutOfPhysicalMemory);
-                }
-            };
-            unsafe {
-                *dst_l0_ptr.add(i0) = dst_l1_phys.as_u64() | PAGE_VALID | PAGE_TABLE;
-            }
+            let dst_l1_ptr = child_table!(dst_l0_ptr.add(i0));
 
             for i1 in 0..TABLE_ENTRY_COUNT {
                 let src_l1_entry = unsafe { *src_l1.add(i1) };
                 if src_l1_entry & PAGE_VALID == 0 {
                     continue;
                 }
-
                 let src_l2 = entry_to_table_ptr(src_l1_entry, hhdm, mask);
-
-                let (dst_l2_ptr, dst_l2_phys) = match create_table(allocator) {
-                    Some(t) => t,
-                    None => {
-                        free_partial_copy(dst_l0_ptr, hhdm, mask, allocator);
-                        unsafe { allocator.free_page(dst_l0_phys) };
-                        return Err(MapError::OutOfPhysicalMemory);
-                    }
-                };
-                unsafe {
-                    *dst_l1_ptr.add(i1) = dst_l2_phys.as_u64() | PAGE_VALID | PAGE_TABLE;
-                }
+                let dst_l2_ptr = child_table!(dst_l1_ptr.add(i1));
 
                 for i2 in 0..TABLE_ENTRY_COUNT {
                     let src_l2_entry = unsafe { *src_l2.add(i2) };
                     if src_l2_entry & PAGE_VALID == 0 {
                         continue;
                     }
-
                     let src_l3 = entry_to_table_ptr(src_l2_entry, hhdm, mask);
-
-                    let (dst_l3_ptr, dst_l3_phys) = match create_table(allocator) {
-                        Some(t) => t,
-                        None => {
-                            free_partial_copy(dst_l0_ptr, hhdm, mask, allocator);
-                            unsafe { allocator.free_page(dst_l0_phys) };
-                            return Err(MapError::OutOfPhysicalMemory);
-                        }
-                    };
-                    unsafe {
-                        *dst_l2_ptr.add(i2) =
-                            dst_l3_phys.as_u64() | PAGE_VALID | PAGE_TABLE;
-                    }
+                    let dst_l3_ptr = child_table!(dst_l2_ptr.add(i2));
 
                     for i3 in 0..TABLE_ENTRY_COUNT {
-                        let src_l3_entry = unsafe { *src_l3.add(i3) };
+                        let src_l3_entry_ptr = unsafe { src_l3.add(i3) };
+                        let src_l3_entry = unsafe { *src_l3_entry_ptr };
                         if src_l3_entry & PAGE_VALID == 0 {
                             continue;
                         }
+                        let va = ((i0 as u64) << 39)
+                            | ((i1 as u64) << 30)
+                            | ((i2 as u64) << 21)
+                            | ((i3 as u64) << 12);
+                        let in_shared_region = shared_ranges.iter()
+                            .any(|&(start, end)| va >= start && va < end);
+                        let writable = src_l3_entry & (3 << 6) == PAGE_USER_READWRITE;
 
-                        // Determine the flags for both parent and child entries.
-                        let ap_bits = src_l3_entry & (3 << 6);
-                        let (parent_entry, child_entry) =
-                            if ap_bits == PAGE_USER_READWRITE {
-                                // R/W data page: CoW-share by making both R/O.
-                                let cow_entry = (src_l3_entry & !((3 << 6) | PAGE_COW))
-                                    | PAGE_USER_READONLY
-                                    | PAGE_COW;
-                                (cow_entry, cow_entry)
-                            } else {
-                                // Already R/O (code, trampoline): copy as-is.
-                                (src_l3_entry, src_l3_entry)
-                            };
-
-                        // Update parent entry in-place.
-                        let src_l3_entry_ptr = unsafe { src_l3.add(i3) };
-                        unsafe { *src_l3_entry_ptr = parent_entry };
-
-                        // Write child entry.
-                        unsafe { *dst_l3_ptr.add(i3) = child_entry };
+                        let entry = if writable && !in_shared_region {
+                            // R/W private page: CoW-share by making both R/O.
+                            let cow_entry = (src_l3_entry & !(3 << 6)) | PAGE_USER_READONLY | PAGE_COW;
+                            unsafe { *src_l3_entry_ptr = cow_entry };
+                            cow_entry
+                        } else {
+                            src_l3_entry
+                        };
+                        allocator.share(PhysicalAddress::new(entry & mask));
+                        unsafe { *dst_l3_ptr.add(i3) = entry };
                     }
                 }
             }
@@ -956,107 +896,123 @@ impl PageTable {
             );
         }
 
-        Ok(PageTable {
-            root_phys: dst_l0_phys,
-            hhdm_offset: hhdm,
-        })
-    }
-
-    /// Enumerate all CoW-marked leaf entries in the lower half of this page table.
-    ///
-    /// Calls `callback(page_va, physical_address)` for each entry with the
-    /// `PAGE_COW` bit set.  Used to build `process.cow_pages` after a fork.
-    ///
-    /// Must be called outside of any physical-allocator closure to allow the
-    /// callback to use the heap (e.g., insert into BTreeMap).
-    pub fn collect_cow_pages(
-        &self,
-        callback: &mut dyn FnMut(u64, PhysicalAddress),
-    ) {
-        let mask = pa_mask();
-        let hhdm = self.hhdm_offset;
-        let l0 = self.root_ptr();
-
-        for i0 in 0..256usize {
-            let l0_entry = unsafe { *l0.add(i0) };
-            if l0_entry & PAGE_VALID == 0 { continue; }
-            let l1 = entry_to_table_ptr(l0_entry, hhdm, mask);
-
-            for i1 in 0..TABLE_ENTRY_COUNT {
-                let l1_entry = unsafe { *l1.add(i1) };
-                if l1_entry & PAGE_VALID == 0 { continue; }
-                let l2 = entry_to_table_ptr(l1_entry, hhdm, mask);
-
-                for i2 in 0..TABLE_ENTRY_COUNT {
-                    let l2_entry = unsafe { *l2.add(i2) };
-                    if l2_entry & PAGE_VALID == 0 { continue; }
-                    let l3 = entry_to_table_ptr(l2_entry, hhdm, mask);
-
-                    for i3 in 0..TABLE_ENTRY_COUNT {
-                        let l3_entry = unsafe { *l3.add(i3) };
-                        if l3_entry & PAGE_VALID == 0 { continue; }
-                        if l3_entry & PAGE_COW == 0 { continue; }
-
-                        // Reconstruct the virtual address from table indices.
-                        let va = ((i0 as u64) << 39)
-                            | ((i1 as u64) << 30)
-                            | ((i2 as u64) << 21)
-                            | ((i3 as u64) << 12);
-                        let phys = PhysicalAddress::new(l3_entry & mask);
-                        callback(va, phys);
-                    }
-                }
-            }
-        }
+        Ok(child)
     }
 }
 
-/// Recursively free all physical pages referenced by a partially-constructed
-/// destination L0 table.  Used for rollback on deep_copy_user failure.
+/// Invalidate the TLB entry of one page after its descriptor changed.
 ///
-/// This only frees L1/L2/L3 *tables* and leaf *pages* — the L0 itself is
-/// freed by the caller.
-fn free_partial_copy(
-    l0_ptr: *mut u64,
-    hhdm: u64,
-    mask: u64,
-    allocator: &mut PhysicalAllocator,
-) {
-    for i0 in 0..256usize {
-        let l0_entry = unsafe { *l0_ptr.add(i0) };
-        if l0_entry & PAGE_VALID == 0 { continue; }
+/// dsb ishst: make the descriptor write visible to the table walker.
+/// tlbi vaae1is: invalidate by VA, all ASIDs, EL1, inner-shareable domain.
+/// dsb ish: wait for the invalidation to complete.  isb: resynchronise.
+/// Reference: ARM ARM DDI 0487 D8.11 (TLB maintenance instructions).
+fn invalidate_tlb_entry(va: u64) {
+    unsafe {
+        core::arch::asm!(
+            "dsb ishst",
+            "tlbi vaae1is, {va}",
+            "dsb ish",
+            "isb",
+            va = in(reg) va >> 12,
+            options(nostack, preserves_flags)
+        );
+    }
+}
 
-        let l1_phys = PhysicalAddress::new(l0_entry & mask);
-        let l1_ptr = l1_phys.to_virtual(hhdm).as_ptr::<u64>();
+/// Free a user address space: drop one reference to every frame its level 3
+/// entries map (`PhysicalAllocator::free_page`; a frame shared copy-on-write
+/// or MAP_SHARED with another address space stays allocated, a frame the
+/// allocator does not own is left alone), then free the level 3, 2 and 1
+/// tables and the root itself.
+///
+/// The table must not be live in TTBR0_EL1 on any CPU, or the walker could
+/// read the freed tables.
+fn release_user_tables(root: PhysicalAddress, allocator: &mut PhysicalAllocator) {
+    let mask = pa_mask();
+    let hhdm = allocator.hhdm_offset();
+    let table_at = |entry: u64| entry_to_table_ptr(entry, hhdm, mask);
+    let is_table = |entry: u64| entry & (PAGE_VALID | PAGE_TABLE) == PAGE_VALID | PAGE_TABLE;
+    let l0 = root.to_virtual(hhdm).as_ptr::<u64>();
 
+    for i0 in 0..TABLE_ENTRY_COUNT {
+        let l0_entry = unsafe { *l0.add(i0) };
+        if !is_table(l0_entry) { continue; }
+        let l1 = table_at(l0_entry);
         for i1 in 0..TABLE_ENTRY_COUNT {
-            let l1_entry = unsafe { *l1_ptr.add(i1) };
-            if l1_entry & PAGE_VALID == 0 { continue; }
-
-            let l2_phys = PhysicalAddress::new(l1_entry & mask);
-            let l2_ptr = l2_phys.to_virtual(hhdm).as_ptr::<u64>();
-
+            let l1_entry = unsafe { *l1.add(i1) };
+            if !is_table(l1_entry) { continue; }
+            let l2 = table_at(l1_entry);
             for i2 in 0..TABLE_ENTRY_COUNT {
-                let l2_entry = unsafe { *l2_ptr.add(i2) };
-                if l2_entry & PAGE_VALID == 0 { continue; }
-
-                let l3_phys = PhysicalAddress::new(l2_entry & mask);
-                let l3_ptr = l3_phys.to_virtual(hhdm).as_ptr::<u64>();
-
+                let l2_entry = unsafe { *l2.add(i2) };
+                if !is_table(l2_entry) { continue; }
+                let l3 = table_at(l2_entry);
                 for i3 in 0..TABLE_ENTRY_COUNT {
-                    let l3_entry = unsafe { *l3_ptr.add(i3) };
-                    if l3_entry & PAGE_VALID == 0 { continue; }
-                    let page_phys = PhysicalAddress::new(l3_entry & mask);
-                    unsafe { allocator.free_page(page_phys) };
+                    let l3_entry = unsafe { *l3.add(i3) };
+                    if l3_entry & PAGE_VALID != 0 {
+                        unsafe { allocator.free_page(PhysicalAddress::new(l3_entry & mask)) };
+                    }
                 }
-
-                unsafe { allocator.free_page(l3_phys) };
+                unsafe { allocator.free_page(PhysicalAddress::new(l2_entry & mask)) };
             }
-
-            unsafe { allocator.free_page(l2_phys) };
+            unsafe { allocator.free_page(PhysicalAddress::new(l1_entry & mask)) };
         }
+        unsafe { allocator.free_page(PhysicalAddress::new(l0_entry & mask)) };
+    }
+    unsafe { allocator.free_page(root) };
+}
 
-        unsafe { allocator.free_page(l1_phys) };
+// ---------------------------------------------------------------------------
+// Page tables waiting to be freed
+//
+// Dropping a `PageTable` cannot free it on the spot: `Drop` has no allocator
+// to hand, and a drop can happen while the caller is inside
+// `with_physical_allocator` (the ELF loader failing half-way), where reaching
+// the allocator again would create a second `&mut` to it. So `Drop` only
+// parks the root here, without touching the allocator or the heap, and the
+// next entry into the allocator (`with_physical_allocator`,
+// `with_kernel_page_table`, `with_global_heap_inner`) frees it with
+// `reclaim_dead_page_tables`.
+//
+// Rule for owners: drop a page table only once it is no longer in TTBR0_EL1
+// (`exit_group` clears TTBR0 first, `exec` activates the new table first).
+// ---------------------------------------------------------------------------
+
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// Parked roots; 0 marks a free slot. Between two allocator entries at most a
+/// few tables die (exit drops one, exec one), so a few slots are plenty.
+const DEAD_PAGE_TABLE_SLOTS: usize = 32;
+static DEAD_PAGE_TABLE_ROOTS: [AtomicU64; DEAD_PAGE_TABLE_SLOTS] =
+    [const { AtomicU64::new(0) }; DEAD_PAGE_TABLE_SLOTS];
+static DEAD_PAGE_TABLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+impl Drop for PageTable {
+    fn drop(&mut self) {
+        let root = self.root_phys.as_u64();
+        for slot in DEAD_PAGE_TABLE_ROOTS.iter() {
+            if slot.compare_exchange(0, root, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                DEAD_PAGE_TABLE_COUNT.fetch_add(1, Ordering::Release);
+                return;
+            }
+        }
+        // ponytail: every slot full means 32 tables died with no allocator
+        // entry in between, which no path does; the address space leaks.
+        crate::uart::puts("[mem] dead page table list full, address space leaked\r\n");
+    }
+}
+
+/// Free every page table parked by `Drop`. Called on each entry into the
+/// physical allocator, never from inside it.
+pub fn reclaim_dead_page_tables(allocator: &mut PhysicalAllocator) {
+    if DEAD_PAGE_TABLE_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    for slot in DEAD_PAGE_TABLE_ROOTS.iter() {
+        let root = slot.swap(0, Ordering::AcqRel);
+        if root != 0 {
+            DEAD_PAGE_TABLE_COUNT.fetch_sub(1, Ordering::AcqRel);
+            release_user_tables(PhysicalAddress::new(root), allocator);
+        }
     }
 }
 

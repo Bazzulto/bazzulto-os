@@ -24,10 +24,10 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::arch::arm64::exceptions::ExceptionFrame;
+use crate::arch::arm64::exceptions::{fork_child_resume, ExceptionFrame, FP_STATE_BYTES};
 use crate::process::{
     context_switch, process_entry_trampoline_el0, CpuContext, MmapRegion, Pid,
-    Process, ProcessState, ResourceLimits, SignalAction,
+    JobControlReport, Process, ProcessState, ResourceLimits, SignalAction,
     MMAP_MAX_REGIONS, NICE_DEFAULT, PRIORITY_LEVELS, SIGNAL_COUNT,
     nice_to_priority_level,
 };
@@ -36,6 +36,24 @@ use crate::smp::{self, MAX_CPUS};
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------
+
+/// Which children a `waitpid` call accepts (POSIX.1-2017 waitpid(2) `pid`).
+#[derive(Clone, Copy)]
+pub enum WaitTarget {
+    Any,
+    Process(Pid),
+    Group(u32),
+}
+
+impl WaitTarget {
+    fn matches(self, process: &Process) -> bool {
+        match self {
+            WaitTarget::Any => true,
+            WaitTarget::Process(pid) => process.pid == pid,
+            WaitTarget::Group(pgid) => process.pgid == pgid,
+        }
+    }
+}
 
 /// Maximum number of processes, matching Linux PID_MAX_DEFAULT.
 ///
@@ -484,8 +502,9 @@ impl Scheduler {
             for pid in alarm_pids {
                 if let Some(process) = self.pool.get_mut(pid) {
                     process.alarm_deadline_tick = 0;
-                    process.send_signal(14); // SIGALRM = 14
                 }
+                // Wakes a process blocked in pause(), sigsuspend() or a sleep.
+                self.send_signal_to(pid, 14); // SIGALRM
             }
         }
 
@@ -515,27 +534,10 @@ impl Scheduler {
             return;
         }
 
-        // Activate the new process's address space (TTBR0) and restore TLS.
-        let next_tls_base: u64 = if let Some(next) = self.pool.get_mut(to_pid) {
-            next.state = ProcessState::Running;
-            let tls = next.tls_base;
-            if let Some(page_table) = &next.page_table {
-                // Normal user process: load its own page table root.
-                page_table.activate_el0();
-            } else if next.is_thread {
-                // Thread: shares the parent's address space.
-                // Do NOT clear TTBR0 — the existing register value is the
-                // shared page table root and must remain active.
-                // The TLB flush on context_switch is sufficient for coherency
-                // because threads share the same ASID/PA root.
-            } else {
-                // Kernel-only process (idle): clear TTBR0_EL1.
-                clear_ttbr0();
-            }
-            tls
-        } else {
-            0
-        };
+        self.save_outgoing_tls(from_pid);
+
+        // Activate the incoming task's address space (TTBR0) and fetch its TLS.
+        let next_tls_base = self.activate_incoming(to_pid);
 
         self.current_pids[cpu_id] = to_pid;
 
@@ -667,16 +669,22 @@ impl Scheduler {
 
         // CoW fork: create child page table sharing physical pages with parent.
         //
-        // `cow_copy_user` marks all user R/W pages in the parent as read-only
-        // (with the PAGE_COW software bit) and builds the child's page table
-        // pointing to the same physical pages.  On the first write by either
-        // process, the page fault handler copies the page and makes it private.
+        // `cow_copy_user` adds the child as an owner of every frame the parent
+        // maps, and marks the parent's private writable pages read-only with
+        // the PAGE_COW software bit in both tables. On the first write by
+        // either process, the page fault handler gives the writer its own
+        // frame. MAP_SHARED anonymous regions stay writable and shared.
         let child_page_table = {
             let parent = self.pool.get_mut(parent_pid).ok_or(ForkError::InternalError)?;
+            // Built before entering the allocator: no heap use inside it.
+            let shared_ranges: alloc::vec::Vec<(u64, u64)> = parent.mmap_regions.values()
+                .filter(|region| region.shared && matches!(region.backing, crate::process::MmapBacking::Anonymous))
+                .map(|region| (region.base, region.base + region.length))
+                .collect();
             match parent.page_table.as_mut() {
                 Some(parent_table) => {
                     let child_table = crate::memory::with_physical_allocator(|phys| {
-                        PageTable::cow_copy_user(parent_table, phys)
+                        PageTable::cow_copy_user(parent_table, &shared_ranges, phys)
                     })
                     .map_err(|_| ForkError::OutOfMemory)?;
                     Some(Box::new(child_table))
@@ -684,20 +692,6 @@ impl Scheduler {
                 None => None,
             }
         };
-
-        // Build CoW page maps for parent and child.
-        //
-        // `collect_cow_pages` walks the page table for entries with PAGE_COW set.
-        // This is called OUTSIDE `with_physical_allocator` so that the callback
-        // may use the heap (BTreeMap::insert → Vec alloc).
-        {
-            let parent = self.pool.get_mut(parent_pid).ok_or(ForkError::InternalError)?;
-            if let Some(parent_table) = parent.page_table.as_ref() {
-                parent_table.collect_cow_pages(&mut |va, phys| {
-                    parent.cow_pages.insert(va, phys);
-                });
-            }
-        }
 
         // Copy mmap state, signal handlers, FD table, cwd, environ, umask,
         // signal stack, identity, and Binary Permission Model sets from parent.
@@ -710,7 +704,6 @@ impl Scheduler {
             child_mmap_regions,
             child_signal_handlers,
             child_fd_table_arc,
-            child_cwd,
             child_cwd_path,
             child_environ,
             child_umask,
@@ -730,7 +723,6 @@ impl Scheduler {
                 guard.clone_for_fork()
             };
             let child_fd_table_arc = alloc::sync::Arc::new(crate::sync::SpinLock::new(fd_table_clone));
-            let cwd = parent.cwd.clone();
             let cwd_path = parent.cwd_path.clone();
             // POSIX: environ and umask are inherited across fork().
             let environ = parent.environ.clone();
@@ -751,30 +743,32 @@ impl Scheduler {
             let ngroups = parent.ngroups;
             let capabilities = parent.capabilities;
             (parent.mmap_next_va, regions, parent.signal_handlers, child_fd_table_arc,
-             cwd, cwd_path, environ, umask, signal_stack, granted_permissions, granted_actions,
+             cwd_path, environ, umask, signal_stack, granted_permissions, granted_actions,
              uid, gid, euid, egid, suid, sgid, supplemental_groups, ngroups, capabilities)
         };
 
+        let parent_name = self.pool.get(parent_pid).map(|p| p.name).unwrap_or([0; 16]);
+
         // Build the child's initial kernel stack frame (copy of parent's ExceptionFrame
         // with x0 = 0 for the child's return value from fork).
+        // POSIX fork(2): the child stays in the parent's process group and session.
+        let (parent_pgid, parent_sid) = {
+            let parent = self.pool.get(parent_pid).ok_or(ForkError::InternalError)?;
+            (parent.pgid, parent.sid)
+        };
         let child = self.pool.get_mut(child_pid).ok_or(ForkError::InternalError)?;
 
         child.page_table = child_page_table;
-
-        // Build CoW map for child.
-        if let Some(child_table) = child.page_table.as_ref() {
-            child_table.collect_cow_pages(&mut |va, phys| {
-                child.cow_pages.insert(va, phys);
-            });
-        }
+        child.pgid = parent_pgid;
+        child.sid = parent_sid;
         child.mmap_next_va = child_mmap_next_va;
         child.mmap_regions = child_mmap_regions;
         child.signal_handlers = child_signal_handlers;
         child.file_descriptor_table = child_fd_table_arc;
-        child.cwd = child_cwd;
         child.cwd_path = child_cwd_path;
         child.environ = child_environ;
         child.umask = child_umask;
+        child.name = parent_name;
         child.signal_stack = child_signal_stack;
         child.on_signal_stack = false; // child starts outside the alt stack
         // Binary Permission Model: child inherits parent's permission sets.
@@ -792,6 +786,9 @@ impl Scheduler {
         child.ngroups = child_ngroups;
         // POSIX: pending alarm is not inherited — child starts with no alarm.
         child.alarm_deadline_tick = 0;
+        // The child continues in a copy of the parent's thread, so it inherits
+        // the live thread pointer (the parent's saved tls_base may be stale).
+        core::arch::asm!("mrs {tls}, tpidr_el0", tls = out(reg) child.tls_base, options(nostack, nomem));
 
         // Place the ExceptionFrame on the child's kernel stack.
         // The frame is a copy of the parent's syscall entry frame, with x0 = 0.
@@ -801,11 +798,15 @@ impl Scheduler {
         // Child's fork() returns 0.
         (*frame_dst).x[0] = 0;
 
-        // Configure the child's CpuContext:
-        //   - stack_pointer = frame_dst (process_entry_trampoline_el0 restores from here)
-        //   - link_register = process_entry_trampoline_el0
-        child.cpu_context.stack_pointer = frame_dst as u64;
-        child.cpu_context.link_register = process_entry_trampoline_el0 as u64;
+        // The parent's FP/SIMD registers were parked below its frame on entry
+        // to the system call; the child gets the same layout and resumes
+        // through the same exit path.
+        let fp_state_dst = (frame_dst as *mut u8).sub(FP_STATE_BYTES);
+        core::ptr::copy_nonoverlapping(
+            (parent_frame as *const u8).sub(FP_STATE_BYTES), fp_state_dst, FP_STATE_BYTES,
+        );
+        child.cpu_context.stack_pointer = fp_state_dst as u64;
+        child.cpu_context.link_register = fork_child_resume as u64;
 
         // Enqueue the child on the least-loaded CPU.
         let child_pid = child.pid;
@@ -814,6 +815,16 @@ impl Scheduler {
         self.enqueue_load_balanced_with_nice(child_pid, child_nice);
 
         Ok(child_pid)
+    }
+
+    /// Point the user SP of a child that `fork` just built at `user_stack`.
+    pub fn set_fork_child_stack(&mut self, child_pid: Pid, user_stack: u64) {
+        if let Some(child) = self.pool.get_mut(child_pid) {
+            let frame = (child.kernel_stack.top as usize - core::mem::size_of::<ExceptionFrame>())
+                as *mut ExceptionFrame;
+            // SAFETY: fork placed the child's frame at the top of its kernel stack.
+            unsafe { (*frame).sp = user_stack };
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -833,22 +844,6 @@ impl Scheduler {
     ///
     /// The parent returns the child's TID.
     ///
-    /// # Page table ownership
-    ///
-    /// `Process.page_table` is a `Box<PageTable>`, which implies exclusive
-    /// ownership.  For threads this would be incorrect — we cannot `clone()` a
-    /// `Box`.  Instead the child's `page_table` is set to `None` and the child
-    /// re-uses the parent's physical TTBR0 root address directly: when the child
-    /// is scheduled, `activate_el0()` is not called (because `page_table` is
-    /// `None`).  The scheduler's context-switch path already handles `None` for
-    /// kernel-only processes by calling `clear_ttbr0()`, but for threads we
-    /// must *not* clear TTBR0 — instead we leave the existing TTBR0 register
-    /// value intact (valid because the parent and child share the same PA root).
-    ///
-    /// TECHNICAL DEBT: A proper Arc<PageTable> would make ownership explicit.
-    /// The current workaround is correct for QEMU single-address-space threads
-    /// but needs review if the page table is ever freed while a thread is running.
-    ///
     /// # Safety
     /// Must be called from process context with IRQs disabled.
     pub unsafe fn clone_thread(
@@ -861,41 +856,37 @@ impl Scheduler {
         let parent_pid = self.current_pids[cpu_id];
 
         // Collect parent data we need before borrowing `child`.
-        let (parent_tgid, parent_nice, parent_signal_handlers, parent_fd_table_arc, parent_cwd,
-             parent_cwd_path, parent_mmap_next_va, parent_mmap_regions,
+        let (parent_tgid, parent_nice, parent_signal_handlers, parent_fd_table_arc,
+             parent_cwd_path, parent_name, parent_signal_mask,
              parent_uid, parent_gid, parent_euid, parent_egid,
              parent_suid, parent_sgid, parent_supplemental_groups, parent_ngroups,
         ) = {
             let parent = self.pool.get(parent_pid).ok_or(ForkError::InternalError)?;
             // clone_thread(): share the SAME FD table (POSIX thread semantics).
             let fd_table_arc = alloc::sync::Arc::clone(&parent.file_descriptor_table);
-            let cwd = parent.cwd.clone();
             let cwd_path = parent.cwd_path.clone();
-            let regions = parent.mmap_regions.clone();
             (
                 parent.tgid,
                 parent.nice,
                 parent.signal_handlers,
                 fd_table_arc,
-                cwd,
                 cwd_path,
-                parent.mmap_next_va,
-                regions,
+                parent.name,
+                parent.signal_mask,
                 parent.uid, parent.gid, parent.euid, parent.egid,
                 parent.suid, parent.sgid, parent.supplemental_groups, parent.ngroups,
             )
         };
 
         // Allocate a new process slot for the child thread.
+        let address_space_owner = self.address_space_owner(parent_pid);
         let child_pid = self.create_process(Some(parent_pid)).ok_or(ForkError::OutOfPids)?;
 
         // Configure the child thread.
         let child = self.pool.get_mut(child_pid).ok_or(ForkError::InternalError)?;
 
-        // Threads share the parent's address space.  We leave `page_table = None`
-        // because we cannot share the Box.  The scheduler's schedule_on_core()
-        // path is patched to handle `is_thread == true` without clearing TTBR0.
-        // See `schedule_on_core` for the corresponding change.
+        // Threads own no page table: they run on the leader's (see activate_incoming).
+        child.address_space_owner = Some(address_space_owner);
         child.is_thread = true;
         child.tgid = parent_tgid;
         child.nice = parent_nice;
@@ -903,10 +894,9 @@ impl Scheduler {
         child.signal_handlers = parent_signal_handlers;
         // Threads share the parent's FD table (POSIX requirement).
         child.file_descriptor_table = parent_fd_table_arc;
-        child.cwd = parent_cwd;
         child.cwd_path = parent_cwd_path;
-        child.mmap_next_va = parent_mmap_next_va;
-        child.mmap_regions = parent_mmap_regions;
+        child.name = parent_name;
+        child.signal_mask = parent_signal_mask;
         // POSIX threads share the process identity.
         child.uid = parent_uid;
         child.gid = parent_gid;
@@ -955,30 +945,70 @@ impl Scheduler {
     /// # Safety
     /// Must be called with IRQs disabled. Does not return.
     pub unsafe fn exit(&mut self, exit_code: i32) -> ! {
-        let cpu_id = Self::current_cpu_id();
-        let pid = self.current_pids[cpu_id];
+        let pid = self.current_pid();
+        if !self.pool.get(pid).map_or(false, |process| process.is_thread) {
+            self.exit_group(exit_code);
+        }
+        self.retire_thread(pid, exit_code);
+        self.schedule_no_requeue();
+        loop {
+            core::arch::asm!("wfe");
+        }
+    }
+
+    /// Turn a thread into a zombie that init reaps. Its address space belongs
+    /// to the leader, so nothing else is released here.
+    fn retire_thread(&mut self, pid: Pid, exit_code: i32) {
+        for queue in self.run_queues.iter_mut() {
+            queue.remove(pid);
+        }
+        let init_pid = self.init_pid;
+        if let Some(process) = self.pool.get_mut(pid) {
+            process.state = ProcessState::Zombie { exit_code };
+            process.exit_code = exit_code;
+            process.parent_pid = init_pid;
+        }
+        self.wake_waiting_parent(pid);
+    }
+
+    /// Terminate the whole thread group of the current task (its leader and
+    /// every thread). Called for exit_group(), a leader's exit() and fatal signals.
+    ///
+    /// # Safety
+    /// Must be called with IRQs disabled. Does not return.
+    // ponytail: assumes no other member of the group is running on another
+    // CPU; add an IPI-driven kill before enabling SMP.
+    pub unsafe fn exit_group(&mut self, exit_code: i32) -> ! {
+        let pid = self.address_space_owner(self.current_pid());
 
         // Clean up BPM permissiond registration if this is the permissiond process.
         crate::permission::ipc_channel::unregister_permissiond(pid);
 
+        let threads: alloc::vec::Vec<Pid> = self.pool.slots.iter()
+            .filter_map(|slot| match slot {
+                ProcessSlot::Occupied(process) if process.address_space_owner == Some(pid) => Some(process.pid),
+                _ => None,
+            })
+            .collect();
+        for thread in threads {
+            self.retire_thread(thread, exit_code);
+        }
+        for queue in self.run_queues.iter_mut() {
+            queue.remove(pid);
+        }
+
         // Free the address space but keep the slot alive (zombie state).
+        // Every thread of the group is retired above, so no task runs on this
+        // page table any more; it is the last owner of the frames it maps.
+        // Leave the table before dropping it: a dropped table is freed at the
+        // next allocator entry and must not be live in TTBR0 by then.
+        clear_ttbr0();
         if let Some(process) = self.pool.get_mut(pid) {
             process.state = ProcessState::Zombie { exit_code };
             process.exit_code = exit_code;
-            if process.is_thread {
-                // Threads share the page table with their thread group leader.
-                // Only the leader (is_thread == false) may free the physical frames.
-                // A thread exit only needs to release its kernel stack, which
-                // happens automatically when the Box<Process> is dropped on reap.
-                // Do NOT set page_table = None (it is already None for threads;
-                // see clone_thread) and do NOT free mmap regions that belong to
-                // the shared address space.
-            } else {
-                // Non-thread (or thread group leader): free the address space.
-                process.page_table = None;
-                // Drop mmap regions (VAs are in the now-freed page table).
-                process.mmap_regions.clear();
-            }
+            process.page_table = None;
+            // Drop mmap regions (VAs are in the now-freed page table).
+            process.mmap_regions.clear();
         }
 
         // Reparent this process's children to init (bzinit) so their zombie
@@ -1022,6 +1052,54 @@ impl Scheduler {
         }
     }
 
+    /// Mark `to_pid` running and load the page table it runs on (its own, or
+    /// the thread-group leader's for a thread). Returns its TLS base.
+    unsafe fn activate_incoming(&mut self, to_pid: Pid) -> u64 {
+        let tls = match self.pool.get_mut(to_pid) {
+            Some(next) => {
+                next.state = ProcessState::Running;
+                next.tls_base
+            }
+            None => return 0,
+        };
+        let owner = self.address_space_owner(to_pid);
+        match self.pool.get(owner).and_then(|process| process.page_table.as_ref()) {
+            Some(page_table) => page_table.activate_el0(),
+            // Kernel-only task (idle): no user mappings.
+            None => clear_ttbr0(),
+        }
+        tls
+    }
+
+    /// PID whose page table and memory map `pid` runs on.
+    pub fn address_space_owner(&self, pid: Pid) -> Pid {
+        self.pool.get(pid).and_then(|process| process.address_space_owner).unwrap_or(pid)
+    }
+
+    /// The process that owns the current task's address space.
+    pub fn current_address_space(&self) -> Option<&Process> {
+        self.pool.get(self.address_space_owner(self.current_pid()))
+    }
+
+    /// Mutable variant of `current_address_space`.
+    pub fn current_address_space_mut(&mut self) -> Option<&mut Process> {
+        let owner = self.address_space_owner(self.current_pid());
+        self.pool.get_mut(owner)
+    }
+
+    /// Record the outgoing process's TPIDR_EL0 before another process runs.
+    ///
+    /// AArch64 userspace sets the thread pointer with a plain `msr tpidr_el0`
+    /// (musl's `__set_thread_area`), with no syscall, so the register is the
+    /// only source of truth and must be read back on every switch-out.
+    unsafe fn save_outgoing_tls(&mut self, from_pid: Pid) {
+        let tls: u64;
+        core::arch::asm!("mrs {tls}, tpidr_el0", tls = out(reg) tls, options(nostack, nomem));
+        if let Some(process) = self.pool.get_mut(from_pid) {
+            process.tls_base = tls;
+        }
+    }
+
     /// Like `schedule()` but does NOT re-enqueue the current process.
     ///
     /// Used by `exit()` (zombie — must not re-enter the run queue) and by
@@ -1044,20 +1122,10 @@ impl Scheduler {
             return;
         }
 
-        let next_tls_base: u64 = if let Some(next) = self.pool.get_mut(to_pid) {
-            next.state = ProcessState::Running;
-            let tls = next.tls_base;
-            if let Some(page_table) = &next.page_table {
-                page_table.activate_el0();
-            } else if next.is_thread {
-                // Thread shares TTBR0 — do not clear it.
-            } else {
-                clear_ttbr0();
-            }
-            tls
-        } else {
-            0
-        };
+        self.save_outgoing_tls(from_pid);
+
+        // Activate the incoming task's address space (TTBR0) and fetch its TLS.
+        let next_tls_base = self.activate_incoming(to_pid);
 
         self.current_pids[cpu_id] = to_pid;
 
@@ -1101,50 +1169,58 @@ impl Scheduler {
         scheduler_raw_lock_acquire();
     }
 
-    /// Reap a zombie child of `parent_pid` and return its exit code.
-    ///
-    /// If `for_pid` is Some, only reap that specific child.
-    /// If `for_pid` is None, reap any zombie child.
-    ///
-    /// Returns `None` if no matching zombie child exists.
-    pub fn reap(&mut self, parent_pid: Pid, for_pid: Option<Pid>) -> Option<(Pid, i32)> {
-        // Find a zombie child.
-        let zombie_pid = {
-            let mut found = None;
-            for slot in self.pool.slots.iter() {
-                if let ProcessSlot::Occupied(process) = slot {
-                    let is_child = process.parent_pid == Some(parent_pid);
-                    let is_zombie =
-                        matches!(process.state, ProcessState::Zombie { .. });
-                    let pid_matches = for_pid.map_or(true, |p| process.pid == p);
-                    if is_child && is_zombie && pid_matches {
-                        found = Some(process.pid);
-                        break;
-                    }
-                }
-            }
-            found?
-        };
+    /// Reap a zombie child of `parent_pid` that `target` accepts and return
+    /// its exit code. Returns `None` if there is no such zombie.
+    pub fn reap(&mut self, parent_pid: Pid, target: WaitTarget) -> Option<(Pid, i32)> {
+        let zombie_pid = self.pool.slots.iter().find_map(|slot| match slot {
+            ProcessSlot::Occupied(process)
+                if process.parent_pid == Some(parent_pid)
+                    && target.matches(process)
+                    && matches!(process.state, ProcessState::Zombie { .. }) => Some(process.pid),
+            _ => None,
+        })?;
 
+        let (user, system) = self.pool.get(zombie_pid).map_or((0, 0), |child| (
+            child.user_ticks + child.children_user_ticks,
+            child.sys_time_ticks + child.children_sys_ticks,
+        ));
+        if let Some(parent) = self.pool.get_mut(parent_pid) {
+            parent.children_user_ticks += user;
+            parent.children_sys_ticks += system;
+        }
         let exit_code = self.pool.free_slot(zombie_pid)?;
         Some((zombie_pid, exit_code))
     }
 
+    /// Take a stop or continue report from a child of `parent_pid` that
+    /// `target` accepts, when `wanted` lets that kind through.
+    pub fn take_job_control_report(
+        &mut self,
+        parent_pid: Pid,
+        target: WaitTarget,
+        wanted: impl Fn(JobControlReport) -> bool,
+    ) -> Option<(Pid, JobControlReport)> {
+        self.pool.slots.iter_mut().find_map(|slot| match slot {
+            ProcessSlot::Occupied(process)
+                if process.parent_pid == Some(parent_pid) && target.matches(process) =>
+            {
+                let report = process.job_control_report.filter(|report| wanted(*report))?;
+                process.job_control_report = None;
+                Some((process.pid, report))
+            }
+            _ => None,
+        })
+    }
+
     /// Return true if `parent_pid` has at least one child process (in any
-    /// state, including zombie).  Used by `sys_wait` to distinguish "no
-    /// children exist" (ECHILD) from "children exist but none have exited yet"
-    /// (block and wait).
+    /// state, including zombie) that `target` accepts.  Used by `sys_wait` to
+    /// distinguish "no such children" (ECHILD) from "not changed yet" (block).
     ///
     /// Reference: POSIX.1-2017 wait(2) — ECHILD if no unwaited children.
-    pub fn has_children(&self, parent_pid: Pid) -> bool {
-        for slot in self.pool.slots.iter() {
-            if let ProcessSlot::Occupied(process) = slot {
-                if process.parent_pid == Some(parent_pid) {
-                    return true;
-                }
-            }
-        }
-        false
+    pub fn has_children(&self, parent_pid: Pid, target: WaitTarget) -> bool {
+        self.pool.slots.iter().any(|slot| matches!(slot,
+            ProcessSlot::Occupied(process)
+                if process.parent_pid == Some(parent_pid) && target.matches(process)))
     }
 
     // -----------------------------------------------------------------------
@@ -1212,80 +1288,75 @@ impl Scheduler {
 
     /// Send signal `signum` to the process identified by `pid`.
     ///
-    /// Special handling:
-    ///   - SIGSTOP (19): immediately move the target to `Stopped` regardless
-    ///     of signal mask (SIGSTOP cannot be caught or ignored per POSIX).
-    ///   - SIGCONT (18): resume a `Stopped` process by moving it to `Ready`.
-    ///     Also delivered as a normal signal so the process can react.
-    ///   - All others: if the target is Blocked, unblock it for prompt delivery.
+    /// Stops take effect when the target next returns to user space
+    /// (`stop_current`). Here:
+    ///   - a stop signal discards a pending SIGCONT, and SIGCONT discards
+    ///     pending stop signals;
+    ///   - SIGCONT resumes a `Stopped` process, SIGKILL resumes it to die;
+    ///   - a blocked, sleeping or waiting target is woken so that its system
+    ///     call can return EINTR.
     ///
     /// Returns `false` if the pid is not found or signum is invalid.
     ///
     /// Reference: POSIX.1-2017 "Signal Generation and Delivery".
     pub fn send_signal_to(&mut self, pid: Pid, signum: u8) -> bool {
-        const SIGSTOP: u8 = 19;
+        const SIGKILL: u8 = 9;
         const SIGCONT: u8 = 18;
 
-        if self.pool.get(pid).is_none() || signum == 0 || signum > 63 {
-            return false;
+        let process = match self.pool.get_mut(pid) {
+            Some(process) if signum != 0 && (signum as usize) < SIGNAL_COUNT => process,
+            _ => return false,
+        };
+        let discarded = if signum == SIGCONT {
+            crate::process::STOP_SIGNALS_MASK
+        } else if crate::process::STOP_SIGNALS_MASK & (1 << signum) != 0 {
+            1 << SIGCONT
+        } else {
+            0
+        };
+        process.pending_signals.fetch_and(!discarded, Ordering::AcqRel);
+        process.send_signal(signum);
+
+        let resumes_stopped = process.state == ProcessState::Stopped
+            && (signum == SIGCONT || signum == SIGKILL);
+        if signum == SIGCONT && process.state == ProcessState::Stopped {
+            process.job_control_report = Some(JobControlReport::Continued);
         }
-
-        match signum {
-            SIGSTOP => {
-                // SIGSTOP cannot be caught, ignored, or blocked.
-                // Move the target to Stopped immediately.
-                if let Some(process) = self.pool.get_mut(pid) {
-                    match process.state {
-                        ProcessState::Zombie { .. } | ProcessState::Stopped => {}
-                        ProcessState::Ready => {
-                            process.state = ProcessState::Stopped;
-                            for queue in self.run_queues.iter_mut() {
-                                queue.remove(pid);
-                            }
-                        }
-                        _ => {
-                            process.state = ProcessState::Stopped;
-                        }
-                    }
-                }
-                true
-            }
-            SIGCONT => {
-                // Resume a stopped process; also record the signal.
-                if let Some(process) = self.pool.get_mut(pid) {
-                    process.send_signal(SIGCONT);
-                    if process.state == ProcessState::Stopped {
-                        let nice = process.nice;
-                        process.state = ProcessState::Ready;
-                        self.enqueue_load_balanced_with_nice(pid, nice);
-                    }
-                }
-                true
-            }
-            _ => {
-                let result = self
-                    .pool
-                    .get(pid)
-                    .map(|process| process.send_signal(signum))
-                    .unwrap_or(false);
-
-                // Unblock a blocked/sleeping process so the signal is delivered quickly.
-                if result {
-                    if let Some(process) = self.pool.get_mut(pid) {
-                        match process.state {
-                            ProcessState::Blocked | ProcessState::Sleeping { .. } => {
-                                let nice = process.nice;
-                                process.state = ProcessState::Ready;
-                                self.enqueue_load_balanced_with_nice(pid, nice);
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                result
-            }
+        if resumes_stopped || matches!(process.state,
+            ProcessState::Blocked | ProcessState::Sleeping { .. } | ProcessState::Waiting { .. })
+        {
+            let nice = process.nice;
+            process.state = ProcessState::Ready;
+            self.enqueue_load_balanced_with_nice(pid, nice);
         }
+        if resumes_stopped && signum == SIGCONT {
+            self.notify_parent_of_job_control(pid);
+        }
+        true
+    }
+
+    /// Stop the current process for `signal` until SIGCONT or SIGKILL, and
+    /// tell its parent. Returns once the process runs again.
+    ///
+    /// # Safety
+    /// Must be called with IRQs disabled.
+    pub unsafe fn stop_current(&mut self, signal: u8) {
+        let pid = self.current_pid();
+        if let Some(process) = self.pool.get_mut(pid) {
+            process.state = ProcessState::Stopped;
+            process.job_control_report = Some(JobControlReport::Stopped { signal });
+        }
+        self.notify_parent_of_job_control(pid);
+        self.schedule_no_requeue();
+    }
+
+    /// SIGCHLD to the parent of `pid` and wake it if it waits for `pid`.
+    fn notify_parent_of_job_control(&mut self, pid: Pid) {
+        const SIGCHLD: u8 = 17;
+        if let Some(parent_pid) = self.pool.get(pid).and_then(|process| process.parent_pid) {
+            self.send_signal_to(parent_pid, SIGCHLD);
+        }
+        self.wake_waiting_parent(pid);
     }
 
     /// Send `signum` to every process in process group `pgid`.
@@ -1359,6 +1430,7 @@ impl Scheduler {
             length: pages as u64 * page_size,
             demand: false,
             shared: false,
+            protection: crate::process::PROT_READ | crate::process::PROT_WRITE,
             backing: crate::process::MmapBacking::Anonymous,
         };
         process.mmap_regions.insert(base_va, region);
@@ -1410,11 +1482,14 @@ impl Scheduler {
         let region_length = pages as u64 * page_size;
         let process = self.pool.get_mut(current_pid)?;
         process.mmap_next_va += region_length;
+        // Shared: device memory is the same for every mapper, and `fork`
+        // must not turn it copy-on-write.
         let region = crate::process::MmapRegion {
             base:   base_va,
             length: region_length,
             demand: false,
-            shared: false,
+            shared: true,
+            protection: crate::process::PROT_READ | crate::process::PROT_WRITE,
             backing: crate::process::MmapBacking::Anonymous,
         };
         process.mmap_regions.insert(base_va, region);
@@ -1422,9 +1497,9 @@ impl Scheduler {
         Some(base_va)
     }
 
-    /// Unmap an anonymous region from the current process.
-    ///
-    /// Returns true if the region was found and unmapped.
+    /// Unmap `[addr, addr + pages * page_size)` from the current task's
+    /// address space: the thread-group leader's for a thread (threads have
+    /// no page table of their own).
     ///
     /// # Safety
     /// Must be called with IRQs disabled.
@@ -1435,23 +1510,13 @@ impl Scheduler {
         page_size: u64,
         phys: &mut crate::memory::PhysicalAllocator,
     ) -> bool {
-        use crate::memory::VirtualAddress;
-
-        let cpu_id = Self::current_cpu_id();
-        let current_pid = self.current_pids[cpu_id];
-        let process = match self.pool.get_mut(current_pid) {
-            Some(p) => p,
-            None => return false,
-        };
-
-        if process.mmap_regions.remove(&addr).is_none() {
-            return false; // region not found
+        match self.current_address_space_mut() {
+            Some(process) => {
+                process.unmap_range(addr, addr + pages as u64 * page_size, phys);
+                true
+            }
+            None => false,
         }
-
-        if let Some(page_table) = process.page_table.as_mut() {
-            page_table.unmap_range(VirtualAddress::new(addr), pages, page_size, phys);
-        }
-        true
     }
 
     // -----------------------------------------------------------------------
@@ -1477,6 +1542,26 @@ impl Scheduler {
             }
         }
         None
+    }
+
+    /// Every live process and thread, without the idle task.
+    pub fn processes(&self) -> impl Iterator<Item = &Process> {
+        self.pool.slots.iter().filter_map(|slot| match slot {
+            ProcessSlot::Occupied(process) if process.pid != Pid::IDLE => Some(process.as_ref()),
+            _ => None,
+        })
+    }
+
+    /// `processes`, mutable (rename rewrites every working directory).
+    pub fn processes_mut(&mut self) -> impl Iterator<Item = &mut Process> {
+        self.pool.slots.iter_mut().filter_map(|slot| match slot {
+            ProcessSlot::Occupied(process) if process.pid != Pid::IDLE => Some(process.as_mut()),
+            _ => None,
+        })
+    }
+
+    pub fn init_pid(&self) -> Option<Pid> {
+        self.init_pid
     }
 
     pub fn list_pids(&self) -> alloc::vec::Vec<u16> {
@@ -1646,6 +1731,11 @@ pub(crate) fn scheduler_raw_lock_acquire() {
         // Spin with a yield hint to reduce cache-line contention.
         core::hint::spin_loop();
     }
+}
+
+/// True while any CPU holds the scheduler spinlock.
+pub(crate) fn scheduler_lock_is_held() -> bool {
+    SCHEDULER_RAW_LOCK.load(Ordering::Acquire)
 }
 
 /// Release the scheduler spinlock.

@@ -124,6 +124,10 @@
 // restore_exception_frame — for return from EL1→EL1 exception
 // ---------------------------------------------------------------------------
 .macro restore_exception_frame
+    // A handler may return with IRQs unmasked; an IRQ taken after the
+    // ELR_EL1/SPSR_EL1 writes would overwrite them. ERET restores PSTATE.I
+    // from SPSR_EL1 (ARM DDI 0487, D1.10.1).
+    msr  daifset, #2
     ldp  x9,  x10, [sp, #0x100]
     msr  elr_el1,  x9
     msr  spsr_el1, x10
@@ -156,6 +160,10 @@
 // Reference: ARM ARM DDI 0487 D1.10.1.
 // ---------------------------------------------------------------------------
 .macro restore_exception_frame_el0
+    // A handler may return with IRQs unmasked; an IRQ taken after the
+    // ELR_EL1/SPSR_EL1 writes would overwrite them. ERET restores PSTATE.I
+    // from SPSR_EL1 (ARM DDI 0487, D1.10.1).
+    msr  daifset, #2
     ldp  x9,  x10, [sp, #0x100]
     msr  elr_el1,  x9
     msr  spsr_el1, x10
@@ -233,6 +241,105 @@ exception_vectors:
     b __exception_unexpected
 
 // ---------------------------------------------------------------------------
+// save_fp_state / restore_fp_state — FP/SIMD context around a Rust handler.
+//
+// The kernel is compiled with FP/SIMD enabled, so any handler may clobber
+// v0–v31, and a handler may switch to another process whose code uses them.
+// The interrupted context's registers are therefore parked on the kernel
+// stack, directly below its ExceptionFrame, for the whole handler:
+//
+//   [sp, #0..512)   v0–v31 (16 bytes each)
+//   [sp, #512]      FPCR      [sp, #520]  FPSR
+//
+// FP_STATE_BYTES in exceptions/mod.rs must match. x9 and x10 are scratch:
+// both macros run while the general registers are saved in the frame. x0 (the
+// frame pointer for the handler) is preserved.
+//
+// Reference: ARM ARM DDI 0487 §C1.2.5 (SIMD and FP registers), AAPCS64 §6.1.2.
+// ---------------------------------------------------------------------------
+.macro save_fp_state
+    sub  sp,  sp,  #528
+    stp  q0,  q1,  [sp, #0]
+    stp  q2,  q3,  [sp, #32]
+    stp  q4,  q5,  [sp, #64]
+    stp  q6,  q7,  [sp, #96]
+    stp  q8,  q9,  [sp, #128]
+    stp  q10,  q11,  [sp, #160]
+    stp  q12,  q13,  [sp, #192]
+    stp  q14,  q15,  [sp, #224]
+    stp  q16,  q17,  [sp, #256]
+    stp  q18,  q19,  [sp, #288]
+    stp  q20,  q21,  [sp, #320]
+    stp  q22,  q23,  [sp, #352]
+    stp  q24,  q25,  [sp, #384]
+    stp  q26,  q27,  [sp, #416]
+    stp  q28,  q29,  [sp, #448]
+    stp  q30,  q31,  [sp, #480]
+    mrs  x9,  fpcr
+    mrs  x10, fpsr
+    str  x9,  [sp, #512]
+    str  x10, [sp, #520]
+.endm
+
+.macro restore_fp_state
+    ldr  x9,  [sp, #512]
+    ldr  x10, [sp, #520]
+    msr  fpcr, x9
+    msr  fpsr, x10
+    ldp  q0,  q1,  [sp, #0]
+    ldp  q2,  q3,  [sp, #32]
+    ldp  q4,  q5,  [sp, #64]
+    ldp  q6,  q7,  [sp, #96]
+    ldp  q8,  q9,  [sp, #128]
+    ldp  q10,  q11,  [sp, #160]
+    ldp  q12,  q13,  [sp, #192]
+    ldp  q14,  q15,  [sp, #224]
+    ldp  q16,  q17,  [sp, #256]
+    ldp  q18,  q19,  [sp, #288]
+    ldp  q20,  q21,  [sp, #320]
+    ldp  q22,  q23,  [sp, #352]
+    ldp  q24,  q25,  [sp, #384]
+    ldp  q26,  q27,  [sp, #416]
+    ldp  q28,  q29,  [sp, #448]
+    ldp  q30,  q31,  [sp, #480]
+    add  sp,  sp,  #528
+.endm
+
+// ---------------------------------------------------------------------------
+// check_kernel_stack — before an exception taken at EL1 pushes \bytes onto
+// the kernel stack, check with AT S1E1W that the bytes just below SP and the
+// lowest byte of the push are both mapped writable.
+//
+// A kernel stack that ran into its guard page would fault again on every
+// push and walk down into whatever lies below the guard; branch to
+// kernel_stack_overflow instead, which reports it from an emergency stack.
+//
+// x0 is parked in TPIDRRO_EL0 meanwhile: Bazzulto userspace never reads it
+// and it is zeroed again before the handler runs. PAR_EL1 is not used
+// anywhere else in the kernel. Interrupts are masked on exception entry, and
+// AT reports a failed translation in PAR_EL1.F (bit 0) instead of faulting.
+//
+// Reference: ARM ARM DDI 0487 C5.5.6 (AT S1E1W), D17.2.113 (PAR_EL1).
+// ---------------------------------------------------------------------------
+.macro check_kernel_stack bytes
+    msr  tpidrro_el0, x0
+    mov  x0,  sp
+    sub  x0,  x0,  #16
+    at   s1e1w, x0
+    isb
+    mrs  x0,  par_el1
+    tbnz x0,  #0,  kernel_stack_overflow
+    mov  x0,  sp
+    sub  x0,  x0,  #\bytes
+    at   s1e1w, x0
+    isb
+    mrs  x0,  par_el1
+    tbnz x0,  #0,  kernel_stack_overflow
+    mrs  x0,  tpidrro_el0
+    msr  tpidrro_el0, xzr
+.endm
+
+// ---------------------------------------------------------------------------
 // Handler stubs — save frame, call Rust handler, restore frame.
 //
 // The Rust functions are declared `extern "C" fn` and take `*mut ExceptionFrame`.
@@ -245,36 +352,66 @@ __exception_unexpected:
     restore_exception_frame
 
 __exception_sync_el1:
+    check_kernel_stack 288
     save_exception_frame
     bl exception_handler_sync_el1
     restore_exception_frame
 
 __exception_irq_el1:
+    check_kernel_stack 816
     save_exception_frame
+    save_fp_state
     bl exception_handler_irq_el1
+    restore_fp_state
     restore_exception_frame
 
 __exception_sync_el0:
     save_exception_frame_el0
+    save_fp_state
     bl exception_handler_sync_el0
+    restore_fp_state
     restore_exception_frame_el0
 
 __exception_irq_el0:
     save_exception_frame_el0
+    save_fp_state
     bl exception_handler_irq_el0
+    restore_fp_state
     restore_exception_frame_el0
+
+// ---------------------------------------------------------------------------
+// kernel_stack_overflow — entered from check_kernel_stack with x0 lost and SP
+// unusable. Moves to this CPU's emergency stack (KERNEL_STACK_OVERFLOW_STACKS,
+// KERNEL_STACK_OVERFLOW_STACK_BYTES each, CPU index from MPIDR_EL1.Aff0),
+// builds an ExceptionFrame whose SP field is the overflowed SP and reports it.
+// Does not return.
+// ---------------------------------------------------------------------------
+kernel_stack_overflow:
+    mov  x0,  sp
+    msr  tpidrro_el0, x0
+    mrs  x0,  mpidr_el1
+    and  x0,  x0,  #3                 // MAX_CPUS - 1
+    add  x0,  x0,  #1
+    lsl  x0,  x0,  #14                // (CPU + 1) × 16 KiB: top of its stack
+    mov  sp,  x0
+    adrp x0,  KERNEL_STACK_OVERFLOW_STACKS
+    add  x0,  x0,  :lo12:KERNEL_STACK_OVERFLOW_STACKS
+    add  sp,  sp,  x0
+    save_exception_frame
+    mrs  x9,  tpidrro_el0
+    msr  tpidrro_el0, xzr
+    str  x9,  [sp, #0x0F8]
+    bl   exception_handler_kernel_stack_overflow
 
 // ---------------------------------------------------------------------------
 // fork_child_resume — entry point for newly forked child processes.
 //
-// When the scheduler first context-switches to a forked child, it restores SP
-// to the bottom of the copied ExceptionFrame on the child's kernel stack and
-// branches here (via the saved x30 in the context block).
-//
-// SP therefore points to a fully populated ExceptionFrame with x0 already
-// set to 0 (the child's fork() return value).  restore_exception_frame_el0
-// restores all registers including SP_EL0 and ELR_EL1, then erets to EL0.
+// The scheduler context-switches to a forked child with SP at the copy of the
+// parent's saved FP state, which sits directly below the copy of the parent's
+// ExceptionFrame (x0 already 0, the child's fork() return value). This is the
+// tail of __exception_sync_el0, so the child resumes exactly like the parent.
 // ---------------------------------------------------------------------------
 .global fork_child_resume
 fork_child_resume:
+    restore_fp_state
     restore_exception_frame_el0
