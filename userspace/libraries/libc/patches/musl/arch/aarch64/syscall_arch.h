@@ -2,7 +2,7 @@
  *
  * Instead of the Linux convention (svc #0 with syscall number in x8),
  * all syscalls go through the Bazzulto vDSO page mapped at 0x1000.
- * Each slot is 16 bytes (svc #N; ret; nop; nop).  The caller branches
+ * Each slot is 8 bytes (svc #N; ret).  The caller branches
  * to slot[n] with arguments in x0–x5 and receives the result in x0.
  *
  * This ensures ABI stability: if the kernel changes internal syscall
@@ -11,9 +11,9 @@
  *
  * vDSO layout:
  *   Base:      0x1000
- *   Slot size: 16 bytes (4 instructions)
- *   Slot N:    0x1000 + N * 16
- *   Content:   svc #N; ret; nop; nop
+ *   Slot size: 8 bytes (2 instructions, kernel/src/vdso/mod.rs VDSO_SLOT_SIZE)
+ *   Slot N:    0x1000 + N * 8
+ *   Content:   svc #N; ret
  */
 
 #define __SYSCALL_LL_E(x) (x)
