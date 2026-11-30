@@ -24,31 +24,42 @@ against the Bazzulto Standard Library (`userspace/lib/bsl/`).
 - **Pure Rust kernel** — AArch64 EL1, no C
 - **ELF64 loader** with ASLR, guard pages, and 8 MiB user stacks
 - **vDSO** — syscall numbers are never baked into compiled binaries
-- **VFS** — ramfs, FAT32, tmpfs, devfs, procfs
+- **VFS** — Btrfs (root), FAT32, tmpfs, devfs, procfs
 - **Slab allocator** — 10 power-of-two size classes, 64 KB arenas
 - **Round-robin scheduler** with 32 768 PID slots
 - **bzinit** — dependency-ordered service manager (PID 1)
-- **bzsh** — interactive shell
+- **sh** — POSIX-style interactive shell
+- **musl libc** — static and dynamically linked C programs, pthreads, signals
 - **bzdisplayd** — userspace display server via framebuffer
 
 ## Building
 
-**Prerequisites:**
+**Prerequisites** (macOS: `bash scripts/setup-macos.sh`, or
+`brew install qemu xorriso aarch64-elf-gcc rustup`):
 
-- `aarch64-elf-gcc` / `aarch64-elf-ld` (cross toolchain)
-- Rust nightly with `aarch64-unknown-none` target
+- `aarch64-elf-gcc` / `aarch64-elf-ld` (cross toolchain, also builds musl)
+- `rustup` — the nightly toolchain is pinned in `rust-toolchain.toml`
 - QEMU (`qemu-system-aarch64`) with `edk2-aarch64-code.fd`
-- Python 3 (for `create_disk.py`)
+- `xorriso` (only for `make iso`)
 
 ```bash
-# Full build (BSL release + kernel debug)
+git submodule update --init
+
+# Full build: kernel, userspace, musl (first time) and disk images
 make
 
 # Run in QEMU
 make run
 
+# Host unit tests + headless QEMU regression suite
+make test
+
 # Release build + run
 make run-release
+
+# Self-contained release disk (bazzulto.qcow2 + .sha256) and its test run
+make release
+make test-release
 
 # Build a single userspace crate
 make bsl-crate CRATE=bzinit
@@ -57,21 +68,29 @@ make bsl-crate CRATE=bzinit
 make clean
 ```
 
+## Running a release
+
+`bazzulto.qcow2` boots on its own: bootloader, kernel, root and home are
+partitions of one disk. Requirements, the QEMU command, default users and
+known limits are in [docs/releases/1.0.md](docs/releases/1.0.md).
+
 ## Project layout
 
 ```
 kernel/          Rust kernel source
 userspace/
-  bin/           Rust userspace workspace (bzinit, bzsh, bzctl, …)
-  lib/bsl/       Bazzulto Standard Library
-    Bazzulto.System/   syscall wrappers, global allocator, vDSO
-    Bazzulto.IO/       file, path, stream abstractions
+  system/        bzinit, bzdisplayd, permissiond, bzctl
+  programs/      sh, coreutils, sh-tests and coreutils-tests (host unit tests)
   libraries/
-    libc/        POSIX C library headers (stubs) + musl submodule
-  services/      TOML service definition files
-  fonts/         Embedded fonts
+    bsl/         Bazzulto Standard Library (Rust)
+    libbsl/      libbsl.so.1 (C ABI shared library)
+    libc/        musl submodule + Bazzulto patch overlay
+  config/        service definitions, passwd, disk mounts
+  assets/        fonts
+tests/           C test programs and the QEMU regression runner
+tools/           host tools that build the disk images
 esp/             UEFI boot partition (EFI + Limine config)
-docs/            References and internal wiki
+docs/            roadmaps, technical debt, feature specs
 ```
 
 ## Third-party components
@@ -83,8 +102,9 @@ Bazzulto includes [musl](https://musl.libc.org/) as a git submodule at
 
 musl is an MIT-licensed implementation of the standard C library written by
 Rich Felker and contributors. It targets the Linux syscall API; the Bazzulto
-port replaces `arch/aarch64/bits/syscall.h.in` with Bazzulto syscall numbers
-while keeping the rest of musl unchanged.
+port overlays the files in `userspace/libraries/libc/patches/musl/` (syscall
+numbers, vDSO syscall entry, raw-`svc` assembly, passwd paths) onto the
+submodule at build time and keeps the rest of musl unchanged.
 
 - Homepage: <https://musl.libc.org/>
 - Repository: <https://git.musl-libc.org/cgit/musl>

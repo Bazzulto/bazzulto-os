@@ -1,264 +1,283 @@
 # CLAUDE.md — Bazzulto OS (AArch64 / QEMU virt)
 
-## Project overview
+Hobby operating system for AArch64, built to professional standards: correct
+boot assumptions, documented hardware contracts, clear subsystem boundaries.
+Kernel and native userspace are Rust; C programs run on a patched musl libc.
 
-This repository contains a hobby operating system for AArch64, but the goal is
-to build it with professional standards: correct boot assumptions, documented
-hardware contracts, and scalable subsystem boundaries.
+## Boot path
 
-The current boot path is:
+QEMU `virt` → UEFI (`edk2-aarch64-code.fd`) → Limine → `bazzulto.elf` (Rust
+kernel, EL1) → `bzinit` (PID 1) → `bzdisplayd`, `permissiond`, `sh`.
 
-1. QEMU `virt`
-2. UEFI firmware (`edk2-aarch64-code.fd`)
-3. Limine
-4. `bazzulto.elf`
-5. `_start` in `kernel/arch/arm64/boot/start.S`
-6. `kernel_main()` in `kernel/arch/arm64/boot/main.c`
+This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
+(`disk.img`, label `BAZZULTO`); `disk2.img` is mounted at `/home/user`.
 
-This is not a raw `-kernel` boot flow. Any guidance that assumes direct QEMU
-kernel entry is outdated unless the repo is changed to match.
+## Layout
 
-## Current repository shape
+- `kernel/src/` — `arch/arm64` (boot, exceptions), `memory`, `scheduler`,
+  `process`, `systemcalls`, `loader` (ELF, PT_INTERP), `vdso`, `fs` (VFS, Btrfs,
+  FAT32, procfs, devfs, tmpfs, BAFS submodule), `ipc`, `permission` (Binary
+  Permission Model), `platform/qemu_virt` (GIC, timer, virtio), `drivers`.
+- `userspace/system/` — `bzinit`, `bzdisplayd`, `permissiond`, `bzctl`,
+  `bzpermctl`.
+- `userspace/programs/` — `sh`, `coreutils`, `edit` (text editor), `sh-tests`
+  and `coreutils-tests` (host unit tests).
+- `userspace/libraries/bsl/` — Bazzulto Standard Library 1.0 (Rust):
+  `Bazzulto.System` (syscalls, process, threads, time, env, diagnostics),
+  `Bazzulto.IO`, `Bazzulto.Display`, `Bazzulto.Concurrency` (Mutex, Condvar,
+  RwLock), `bsl-tests` (host unit tests).
+- `userspace/libraries/libbsl/` — `libbsl.so.1`, the C ABI shared library.
+- `userspace/libraries/libc/` — `musl` submodule (never edit it) and
+  `patches/musl/`, an overlay copied onto it by `make musl-patch`.
+- `tests/` — `libc/` and `dynlink/` C programs, `bsl/` (one Rust program per
+  BSL module, installed in `/data/test`), `run_qemu.py` regression runner.
+- `tools/` — `mkfs_btrfs`, `mkfatimg` (host tools that build the disk images).
+- `docs/` — roadmaps, `DEBT.md` (pending work only), feature specs.
 
-### Boot / arch
+## Build and test
 
-- `kernel/arch/arm64/boot/start.S`
-- `kernel/arch/arm64/boot/main.c`
-- `kernel/arch/arm64/linker.ld`
-- `kernel/arch/arm64/exceptions/`
-- `kernel/arch/arm64/timer.c`
-
-### Memory
-
-- `kernel/memory/physical_memory.c`
-- `kernel/memory/virtual_memory.c`
-- `kernel/memory/heap.c`
-- `kernel/memory/MEMORY.md`
-
-### Scheduling
-
-- `kernel/scheduler/scheduler.c`
-- `kernel/scheduler/context_switch.S`
-
-### Drivers
-
-- `kernel/drivers/console/console.c`
-
-### Public headers
-
-- `include/bazzulto/*.h`
-
-## Toolchain and build
-
-The current Makefile uses:
-
-- Compiler: `aarch64-elf-gcc`
-- Linker: `aarch64-elf-ld`
-- Freestanding C11
-- `-mgeneral-regs-only`
-- No libc, no POSIX, no hosted assumptions
-
-Supported build commands in the repo today:
+Toolchain: `scripts/setup-macos.sh`, or Homebrew `qemu xorriso aarch64-elf-gcc
+rustup`. The Rust nightly is pinned in `rust-toolchain.toml`; `cargo` is taken
+from `PATH` (override with `make CARGO=...`).
 
 ```bash
-make
-make clean
-make run
+make            # kernel + userspace + musl (first time) + disk images
+make test       # sh/coreutils/BSL unit tests on the host, then the QEMU regression suite
+make test-bsl   # BSL host tests, then only the "bsl:" QEMU cases
+make run        # QEMU with a window
+make debug-run  # QEMU headless, serial on stdio
+make musl       # rebuild musl after changing patches/musl/
+make iso        # bazzulto.iso (bootloader + kernel; still needs the disk images)
+make test-iso   # the regression suite booted from the ISO
 ```
 
-Do not mention `make debug`, `make dump`, or other targets unless they are
-actually added to `Makefile`.
+`make test` must pass before a change is considered done. It boots headless,
+types commands through the QEMU monitor and reads the serial log, where the
+kernel mirrors every write to fd 1 / fd 2 as `[stdout]` / `[stderr]` lines
+(`sys_write` in `systemcalls/io.rs`). Add cases to `CASES` in
+`tests/run_qemu.py`; `CASE_PREFIX=<name prefix>` runs a subset. A program outside `/system/bin` triggers the Binary
+Permission Model prompt and needs the `"yes"` option; `"interrupt"` presses
+Ctrl-C while the command runs and `"end-of-file"` presses Ctrl-D. The mirror also shows output that was
+redirected to a file, so assert on what a later command reads back.
+
+Run a single sh unit test crate from the repo root (not from `userspace/`,
+whose cargo config forces the bare-metal target):
+`cargo test --manifest-path userspace/Cargo.toml -p sh-tests`.
+The BSL API docs must build without warnings:
+`cargo doc --no-deps --target aarch64-unknown-none --manifest-path
+userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
+-p bazzulto-concurrency`.
+
+## Contracts that are easy to break
+
+- **System calls come only from the vDSO**: vDSO slot N (`0x1000 + N*8`) is
+  `svc #N; ret`, and the syscall number is the SVC immediate. An `svc`
+  anywhere else kills the process with SIGSYS (logged as `[svc] SIGSYS`).
+  Userspace branches to the slot (`blr`); musl's assembly that used to trap
+  (`clone`, `vfork`, `__unmapself`, `__restore_rt`, `__syscall_cp_asm`) is
+  patched in `patches/musl/src/` to do so, keeping x30 in x17 where the stack
+  cannot be used. Signal handlers return to the sigreturn slot (23).
+- **Syscall ABI is frozen** (`vdso/abi_verify.rs`): never renumber.
+- **TPIDR_EL0** is set by userspace without a syscall; the scheduler saves it
+  on every switch-out.
+- **Threads** have no page table of their own: every address-space access goes
+  through `Scheduler::current_address_space[_mut]()`, never
+  `current_process()`.
+- **Physical frames are reference counted** (`PhysicalAllocator`): a frame
+  leaves a page table only through `free_page`, which frees it when its last
+  mapping goes. Drop a `PageTable` only after it left TTBR0 (`exit_group`
+  clears TTBR0, `exec` activates the new table first): it is freed at the
+  next allocator entry. See `kernel/src/memory/README.md`.
+- **User memory from the kernel** goes only through `copy_from_user`,
+  `copy_to_user`, `get_user`, `put_user` and the string helpers in
+  `systemcalls/mod.rs`, never through a slice or a dereference of a user
+  pointer. Their two access instructions (`arch/arm64/user_access.rs`) are the
+  only ones whose fault becomes `EFAULT`; any other kernel fault halts. A fault
+  on a user page is served on demand only while the scheduler lock is not
+  held, so copy before or after `with_scheduler`, never inside it.
+- **Wait status** is POSIX-encoded: exit code in bits 15:8, death by signal N
+  as N in bits 6:0 (the kernel stores it as exit code `-N`).
+- **Signal masks** use bit `n` for signal `n` in the kernel and bit `n-1` in
+  user `sigset_t`; they are shifted at the syscall boundary.
+- **FP/SIMD state**: `vectors.S` parks v0–v31, FPCR and FPSR directly below
+  the `ExceptionFrame` on every entry from EL0 and on EL1 IRQs
+  (`FP_STATE_BYTES`). `fork` copies that block for the child and signal
+  delivery copies it to and from the user signal frame. Anything that builds
+  a kernel stack to return to EL0 must account for it. A new image starts
+  with it zeroed: `exec` clears the block and
+  `process_entry_trampoline_el0` clears the registers, so no program sees
+  another's v0–v31.
+- **Kernel stacks are 64 KiB** (`KERNEL_STACK_SIZE`) with an unmapped guard
+  page below; rustc's inline stack probes make every frame touch it in
+  order. Keep large buffers (argv, ELF images, Btrfs nodes) on the heap:
+  the deepest syscall measured in the suite uses about 8 KiB. `check_kernel_stack` in
+  `vectors.S` tests SP with `AT S1E1W` on every exception taken at EL1 and
+  reports a stack in its guard page as "kernel stack overflow" from a
+  per-CPU emergency stack; it borrows `TPIDRRO_EL0` (zeroed again) and
+  `PAR_EL1`, so neither may be used elsewhere.
+- **Exception return runs with IRQs masked**: `restore_exception_frame[_el0]`
+  in `vectors.S` sets `DAIF.I` before writing `ELR_EL1`/`SPSR_EL1`, because a
+  handler may return with IRQs unmasked and an IRQ there would overwrite them.
+- **exec arguments**: argv and envp together may take `ARG_MAX` = 128 KiB
+  (`loader::ARG_MAX`, each string plus its NUL and 8-byte pointer); beyond
+  that exec fails with E2BIG and `sh` reports "Argument list too long", 126.
+- **The terminal belongs to one process group**: the one set with
+  `tcsetpgrp` (`TIOCSPGRP`; `setfgpid` wraps it). Ctrl-C / Ctrl-Z go to that
+  group, and a read of the terminal from another group of the same session
+  sends SIGTTIN to the reader's group. `fork` keeps the parent's group; the
+  interactive shell leads its own group, ignores SIGTSTP/SIGTTIN/SIGTTOU and
+  runs every job (a command, or a process that runs a pipeline) in a group
+  of its own.
+- **Stops happen on the way back to EL0**: a stop signal with the default
+  action is acted on in `deliver_pending_signals` (`Scheduler::stop_current`),
+  never by the sender. SIGCONT and SIGKILL resume a stopped process.
+- **Blocking calls return EINTR** when `Process::has_actionable_signal()`,
+  which includes stop signals; `dispatch` restarts the call (ELR back to the
+  SVC, x0 restored) when the process was only stopped and continued. A new
+  blocking call must check it too, or the process cannot stop there.
+- **Btrfs writes are transactions**: every change goes through
+  `BtrfsVolume::apply` (`fs/btrfs/tree.rs`), which rewrites the path to each
+  touched leaf at new addresses and commits through the superblock. Blocks
+  are freed with `free_after_commit`, never directly. Free space exists only
+  in memory, rebuilt at mount.
+- **New files belong to their creator**: after `create`/`mkdir` call
+  `give_to_current_process`; check the parent directory with
+  `current_process_may` first.
+- **The working directory is a path**, `Process::cwd_path`, and the VFS
+  resolves only absolute paths: a system call passes every user path
+  through `resolve_to_absolute` (`systemcalls/vfs.rs`) before
+  `vfs_resolve`/`vfs_resolve_parent`. Do not walk a relative path from a
+  directory inode: it does not enter volumes mounted below it
+  (`/home/user`) and cannot climb `..` out of its own. `cwd_path` and the
+  path an open directory keeps for `fchdir` (`InoFile::directory_path`)
+  are canonical; a `rename` of a directory rewrites both in every process.
+- **`..` is physical**: the walk (`MountTable::walk_components`) checks
+  that each component before `..` exists and is a directory, and pops the
+  directories it entered, so `..` after a symlink is the target's parent.
+  Never fold `..` as text.
+- **Path resolution follows a final symlink**; use `vfs_resolve_no_follow`
+  for lstat, readlink and rename.
+- **BSL errors and paths**: fallible BSL calls return `Err(-errno)`. Paths
+  and names cross to the kernel through `bazzulto_system::c_string`, which
+  undoes the `name_bytes` mapping and never truncates; names, arguments and
+  environment read back are decoded with `name_bytes`, so nothing is lost.
+  `bazzulto_system::raw` and `vdso` are provisional; the rest is frozen 1.0
+  (`BSL_VERSION`, `BZL_VERSION` in `include/bazzulto/diagnostics.h`).
+- **BSL futex wakes wake all**: kernel futex keys are virtual addresses
+  shared across processes, so every BSL wake (`futex::wake_all`, Mutex,
+  Condvar, RwLock) wakes all waiters and they re-check. `Thread::spawn`
+  maps the stack with the thread-ID word in its first page
+  (`CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID`); `join` waits for the
+  kernel to clear it before unmapping.
+- **BSL `raw_open`** takes `(name, flags, mode)`; the kernel ABI has an unused
+  length argument in between, which the wrapper fills in.
+- **Policy records**: `permissiond` and `bzpermctl` share
+  `/system/config/policies/<hash>`; the hash is `crypto/binary_hash.rs`
+  (identity v2: ELF header, program headers and `PT_LOAD` contents),
+  compiled into both the kernel and `bzpermctl`. Changing what it hashes
+  changes the `BZID` tag and orphans every record.
+- **Tier 1 is the canonical path**: `exec` and `spawn` classify the file
+  that runs by its path after `vfs_resolve_with_path` (links, `.` and `..`
+  resolved), never by the text the caller passed.
+- **Display escape sequences**: `bzdisplayd` handles only `ESC[2J`,
+  `ESC[H`, `ESC[<row>;<col>H`, `ESC[K`, `ESC[<n>C`/`D`, `ESC[7m`/`ESC[m`,
+  `ESC[?25l`/`h` and `ESC[?1049h`/`l` (alternate screen: `h` saves the
+  text grid and cursor and shows a blank screen, `l` brings them back),
+  wraps lines like a VT100 (deferred), and drops everything else. A
+  full-screen program (`edit`, `less`) enters the alternate screen at start
+  and leaves it on every exit path, panic and SIGHUP/SIGINT/SIGQUIT/SIGTERM
+  included; after a foreground job dies of any signal, `sh` restores the
+  terminal mode and writes `ESC[?1049l ESC[?25h ESC[m` (SIGKILL). It reports its text grid with `TIOCSWINSZ` at start;
+  the kernel console's own size is not what is on screen.
+- **sh quoting**: the lexer keeps quoting as marker characters inside
+  `Token::Word` (`lexer.rs` "Quote markers"); `expand.rs` consumes them.
 
 ## Verified machine facts for QEMU `virt`
 
-These values were verified from the QEMU-generated DTB for this repo's machine
-configuration (`qemu-system-aarch64 -machine virt,dumpdtb=...`):
+From the QEMU-generated DTB (`-machine virt,dumpdtb=...`):
 
-- RAM base: `0x40000000`
-- GIC Distributor: `0x08000000`
-- GIC CPU interface: `0x08010000`
-- GICv2M frame: `0x08020000`
-- PL011 UART: `0x09000000`
-- PL031 RTC: `0x09010000`
-- fw_cfg: `0x09020000`
-- GPIO: `0x09030000`
+- RAM base `0x40000000`
+- GIC distributor `0x08000000`, CPU interface `0x08010000`, GICv2M `0x08020000`
+- PL011 UART `0x09000000`, PL031 RTC `0x09010000`, fw_cfg `0x09020000`
 - virtio-mmio window starts at `0x0A000000`
 
-The dumped DTB also reports:
+Code that hardcodes an MMIO address must cite these facts or the QEMU source.
 
-- `compatible = "arm,cortex-a15-gic"` for the interrupt controller
-- `compatible = "arm,armv8-timer", "arm,armv7-timer"` for the architected timer
-- `compatible = "arm,pl011", "arm,primecell"` for UART
+## Documentation
 
-If any code hardcodes QEMU `virt` MMIO addresses, it should either cite these
-facts or point to the QEMU source / DTB that defines them.
+Bazzulto is an academic project: the code is written to be learned from. Use the `bazzulto-docs` skill (`.claude/skills/bazzulto-docs/SKILL.md`).
 
-## Current implemented subsystems
+- **Comments are didactic**, like an annotated textbook (xv6 style). This overrides any global "minimal comments" preference for this repository.
+- **Documentation is part of done.** Update the subsystem README, the walkthrough or the spec in the same change as the code.
+- **Start reading at `ARCHITECTURE.md`.**
 
-### Boot
+## Standards for low-level code
 
-- `_start` sets up a local stack and calls `kernel_main()`
-- Limine requests currently used:
-  - framebuffer
-  - HHDM
-  - memmap
-  - kernel address
-  - bootloader info
+Source hierarchy: ARM ARM (`DDI 0487`), GIC spec (`IHI 0048`), PL011 TRM
+(`DDI 0183`), QEMU `hw/arm/virt.c`, Limine protocol, POSIX.1-2017, Linux as
+the reference for the musl-facing ABI.
 
-### Console
-
-- Current console output uses the Limine framebuffer
-- There is no early serial console yet
-- The repo is therefore weaker for bring-up debugging than a PL011-first design
-
-### Physical memory
-
-- A simple free-list page allocator exists
-- It consumes `LIMINE_MEMMAP_USABLE` pages from the Limine memmap
-- It stores free-list nodes through the HHDM
-
-### Virtual memory
-
-- The kernel currently builds a TTBR1-only page table
-- It maps:
-  - the kernel image
-  - HHDM-backed physical regions
-  - GIC MMIO regions
-- A heap region is later grown by mapping additional pages
-
-### Exceptions
-
-- VBAR_EL1 is installed
-- A 16-entry AArch64 vector table exists
-- The asm entry path saves GP registers plus ELR/SPSR/ESR/FAR
-- The C side decodes EC (Exception Class) via `ec_name()` and prints the full frame
-
-### Scheduler
-
-- Round-robin scheduler with EL0 user processes
-- Context switch saves callee-saved registers and SP
-- `fork`: `scheduler_fork_process` deep-copies TTBR0 via `virtual_memory_deep_copy_table`;
-  child resumes via `fork_child_resume` asm trampoline
-- `exec`: `scheduler_free_user_address_space` frees old TTBR0; new image loaded
-  via `elf_loader_build_image`; exception frame patched in-place
-
-### VFS / File System
-
-- ramfs (read-only; 128 files, 255-byte names)
-- Per-process FD table (64 slots, fd 0-2 = stdin/stdout/stderr)
-- Kernel pipes: 4096-byte ring buffer, yield-spin blocking, ref-count lifetime
-- `dup` / `dup2` with pipe ref-count management
-- `close_all_fds` on process exit
-
-### Syscall Surface (17 syscalls)
-
-0=exit, 1=write, 2=read, 3=yield, 4=open, 5=close, 6=seek,
-7=spawn, 8=list, 9=wait, 10=pipe, 11=dup, 12=dup2,
-13=mmap, 14=munmap, 15=fork, 16=exec
-
-### User Memory
-
-- Stack ASLR: `aslr_stack_offset()` using `CNTPCT_EL0` + page table pointer, 0–255 pages
-- Stack guard page: unmapped page below the stack bottom
-- Anonymous mmap: bump-pointer from `MMAP_USER_BASE = 0x200000000`, up to 16 regions/process
-
-### Userspace libc
-
-- `string.h`: standard + `memchr`, `strstr`, `strspn`, `strcspn`, `strpbrk`, `strtok_r`, `strtok`
-- `stdlib.h`: `strtol`/`strtoll`/`strtoul`/`strtoull`, `atoi`/`atol`/`atoll`, `abs`/`labs`/`llabs`
-- `stdio.h`: `printf`, `sprintf`, `fprintf`, `puts`, `putchar`
-
-### Timer / interrupts
-
-- The current timer path uses the architected physical timer
-- The current interrupt path targets the GIC CPU interface + distributor model
-- This area exists, but still requires stricter spec verification
-
-## Current audit status
-
-This section is important: not everything currently implemented should be
-treated as architecturally correct just because it compiles.
-
-### Verified as internally consistent
-
-- Limine request layout and linker section placement
-- Exception frame layout between asm and C
-- Scheduler/context-switch struct offsets
-- QEMU `virt` MMIO base addresses listed above
-
-### Not yet fully verified against primary specs
-
-- Full page descriptor bit layout for leaf entries (bits [11:0], [63:52] flags)
-- GICv2 programming details for PPIs vs SPIs
-- Timer interrupt routing assumptions (PPI INTID 30)
-- Exact boot-state assumptions inherited from Limine at entry
-
-Until the remaining items are checked against primary sources, treat them as provisional.
+- Do not guess register meanings, descriptor layouts or reset state. If a
+  value cannot be verified from a source, say so.
+- Document every system register write; name or cite every magic number.
+- When debugging an exception, decode `ESR_EL1` first and correlate `ELR_EL1`
+  with `objdump` / `addr2line` before proposing a fix. Treat the exception as
+  a symptom.
+- Use full, verbose names for files, functions, macros and variables.
+- Remove debug traces before finishing; record pending work in `docs/DEBT.md`.
 
 
-## Documentation standards for this repo
+<!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
+## Beads Issue Tracker
 
-When changing low-level code, prefer the following source hierarchy:
+This project uses **bd (beads)** for issue tracking. Run `bd prime` to see full workflow context and commands.
 
-1. ARM ARM / Architecture Reference Manual (`DDI 0487`)
-2. GIC Architecture Specification (`IHI 0048`)
-3. PL011 TRM (`DDI 0183`)
-4. QEMU source for `hw/arm/virt.c`
-5. Limine protocol header / Limine documentation
+### Quick Reference
 
-Do not guess register meanings, descriptor layouts, or reset-state assumptions.
+```bash
+bd ready              # Find available work
+bd show <id>          # View issue details
+bd update <id> --claim  # Claim work
+bd close <id>         # Complete work
+```
 
-### Required behavior when editing low-level code
+### Rules
 
-- Every system register write should be documented
-- Every magic number should either be derived from a named macro or cited
-- If a mapping depends on `TCR_EL1`, `MAIR_EL1`, or descriptor format, document
-  the dependency chain, not just the final constant
-- If an exception is being debugged, decode `ESR_EL1` before proposing a fix
-- If a value cannot be verified from a real source, say so explicitly
+- Use `bd` for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
+- Run `bd prime` for detailed command reference and session close protocol
+- Use `bd remember` for persistent knowledge — do NOT use MEMORY.md files
 
-### Preferred local documentation layout
+**Architecture in one line:** issues live in a local Dolt DB; sync uses `refs/dolt/data` on your git remote; `.beads/issues.jsonl` is a passive export. See https://github.com/gastownhall/beads/blob/main/docs/core-concepts/sync-concepts.md for details and anti-patterns.
 
-- `/docs/` for imported references and notes
-- `/docs/wiki/` for internal project notes
-- `/docs/wiki/exceptions-log.md` for exception investigations and root causes
+## Agent Context Profiles
 
-## Current coding expectations
+The managed Beads block is task-tracking guidance, not permission to override repository, user, or orchestrator instructions.
 
-- Use simple, explicit C
-- No libc calls
-- No hidden runtime assumptions
-- Prefer named constants over raw literals
-- Keep assembly readable and conservative
-- Match header declarations and asm struct layouts exactly
-- When adding files, update `Makefile`
-- Always use full, verbose names for files, functions, macros, and variables. Never abbreviate.
+- **Conservative (default)**: Use `bd` for task tracking. Do not run git commits, git pushes, or Dolt remote sync unless explicitly asked. At handoff, report changed files, validation, and suggested next commands.
+- **Minimal**: Keep tool instruction files as pointers to `bd prime`; use the same conservative git policy unless active instructions say otherwise.
+- **Team-maintainer**: Only when the repository explicitly opts in, agents may close beads, run quality gates, commit, and push as part of session close. A current "do not commit" or "do not push" instruction still wins.
 
-## Practical guidance for future work
+## Session Completion
 
-If working on MMU, exceptions, timer, or boot:
+This protocol applies when ending a Beads implementation workflow. It is subordinate to explicit user, repository, and orchestrator instructions.
 
-- Start by checking the existing code against the spec, not by patching symptoms
-- Trace dependencies downward:
-  - linker placement
-  - boot entry state
-  - page-table format
-  - MAIR/TCR contract
-  - mapped MMIO reachability
-  - exception decoding
-- Treat each exception as a symptom first, not the bug itself
+1. **File issues for remaining work** - Create beads for anything that needs follow-up
+2. **Run quality gates** (if code changed) - Tests, linters, builds
+3. **Update issue status** - Close finished work, update in-progress items
+4. **Handle git/sync by active profile**:
+   ```bash
+   # Conservative/minimal/default: report status and proposed commands; wait for approval.
+   git status
 
-If working on debugging:
+   # Team-maintainer opt-in only, unless current instructions forbid it:
+   git pull --rebase
+   git push
+   git status
+   ```
+5. **Hand off** - Summarize changes, validation, issue status, and any blocked sync/commit/push step
 
-- Prefer adding deterministic logs over adding more moving parts
-- Keep serial output in mind as a future bring-up improvement
-- Correlate `ELR_EL1` with `objdump` and symbol addresses
-
-## References already present in the repo
-
-- `docs/ARM Instruction Set.pdf`
-
-Note:
-that PDF is not sufficient as the sole architectural reference for the current
-AArch64 EL1/MMU/GIC work. Use it only as supplemental material unless the needed
-topic is explicitly covered.
+**Critical rules:**
+- Explicit user or orchestrator instructions override this Beads block.
+- Do not commit or push without clear authority from the active profile or the current user request.
+- If a required sync or push is blocked, stop and report the exact command and error.
+<!-- END BEADS INTEGRATION -->

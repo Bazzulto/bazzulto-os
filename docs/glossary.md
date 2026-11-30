@@ -1,0 +1,219 @@
+# Glossary
+
+Terms used across the Bazzulto code and documentation, in alphabetical order.
+Each entry says what the term means here and links to where it is used.
+For the overall map, see [ARCHITECTURE.md](../ARCHITECTURE.md); for the boot path, see [boot-to-shell](explanation/walkthroughs/boot-to-shell.md).
+
+**AArch64.**
+The 64-bit execution state of the ARMv8-A architecture, and the only one Bazzulto supports.
+The reference is the ARM Architecture Reference Manual (ARM ARM, DDI 0487).
+
+**AP / BSP (application processor / bootstrap processor).**
+The BSP is the CPU core that runs `kernel_main`; the APs are the other cores.
+The BSP wakes each AP through Limine, and each AP enters [`kernel/src/smp/mod.rs`](../kernel/src/smp/mod.rs) `ap_entry`.
+
+**ASLR (address space layout randomization).**
+Placing the stack, the mmap area and the dynamic linker at random offsets, so attackers cannot predict addresses.
+See [`kernel/src/loader/mod.rs`](../kernel/src/loader/mod.rs) `aslr_page_offset` and `Process::new` in [`kernel/src/process/mod.rs`](../kernel/src/process/mod.rs).
+
+**auxv (auxiliary vector).**
+Key/value pairs the kernel writes on a new process's stack after `argv` and `envp`, such as `AT_BASE` (where the dynamic linker was loaded).
+Written by `build_argv_on_stack` in [`kernel/src/loader/mod.rs`](../kernel/src/loader/mod.rs).
+
+**BAFS.**
+A Bazzulto filesystem developed as a git submodule in [`kernel/src/fs/bafs/`](../kernel/src/fs/bafs/README.md), with a kernel driver in [`kernel/src/fs/bafs_driver.rs`](../kernel/src/fs/bafs_driver.rs).
+It is not the root filesystem; the kernel mounts BAFS partitions under `/mnt`.
+
+**Binary Permission Model (BPM).**
+Bazzulto's rule that a program gets access only to what it was granted: path patterns (such as `//user:/**`) and actions (such as `MountFilesystem`).
+A program outside `/system/bin` triggers a prompt answered by `permissiond`.
+Kernel side: [`kernel/src/permission/`](../kernel/src/permission/README.md) and [`kernel/src/systemcalls/bpm.rs`](../kernel/src/systemcalls/bpm.rs); spec: [Binary Permission Model](specs/binary-permission-model.md).
+
+**Bazzulto Path Model.**
+Bazzulto's own path syntax, such as `//dev:diska:1/` (first partition of the first disk) or `//home:user/`, used beside POSIX paths.
+It appears in [`userspace/config/disk-mounts`](../userspace/config/disk-mounts) and is translated in [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs).
+
+**BSL (Bazzulto Standard Library).**
+The Rust library that native userspace programs link instead of Rust's `std`: `Bazzulto.System` (raw syscalls, start-up), `Bazzulto.IO`, `Bazzulto.Concurrency`, `Bazzulto.Display`.
+See [`userspace/libraries/bsl/`](../userspace/libraries/bsl/README.md); programs start with `bazzulto_system::init_with_args_envp`.
+
+**Btrfs.**
+A copy-on-write B-tree filesystem, originally from Linux, used for the root disk (`disk.img`, label `BAZZULTO`) and the home disk (`disk2.img`).
+The driver is in [`kernel/src/fs/btrfs/`](../kernel/src/fs/btrfs/); the images are built by [`tools/mkfs_btrfs`](../tools/README.md).
+
+**Btrfs chunk.**
+A mapping from a range of Btrfs logical addresses to a physical location on disk.
+Every tree pointer is a logical address, so the driver translates it through `ChunkMap` in [`kernel/src/fs/btrfs/chunk.rs`](../kernel/src/fs/btrfs/chunk.rs).
+
+**Btrfs leaf / node.**
+A Btrfs tree block: a node holds keys and pointers to child blocks, a leaf holds keys and item data.
+Searched by `search_slot` and read by `get_item_data` in [`kernel/src/fs/btrfs/btree.rs`](../kernel/src/fs/btrfs/btree.rs).
+
+**Btrfs superblock.**
+The fixed-position block (64 KiB into the partition) that names the root trees and holds the magic `_BHRfS_M`, the label and the chunk bootstrap array.
+See `BtrfsSuperblock` in [`kernel/src/fs/btrfs/ondisk.rs`](../kernel/src/fs/btrfs/ondisk.rs) and `read_superblock` in [`kernel/src/fs/btrfs/superblock.rs`](../kernel/src/fs/btrfs/superblock.rs).
+
+**Btrfs transaction.**
+One atomic change to the filesystem: every touched tree block is rewritten at a new address, and the new roots become live when the superblock is written.
+All writes go through `BtrfsVolume::apply` in [`kernel/src/fs/btrfs/tree.rs`](../kernel/src/fs/btrfs/tree.rs); old blocks are released with `free_after_commit`, never directly.
+
+**Capability.**
+A bit in `Process::capabilities` that allows a privileged operation: `CAP_DISPLAY` (map the framebuffer) and `CAP_SETCAP` (grant capabilities).
+Defined in [`kernel/src/process/mod.rs`](../kernel/src/process/mod.rs); service files grant them with `capabilities = [...]`.
+
+**Context switch.**
+Saving one execution context's callee-saved registers and stack pointer and loading another's.
+Implemented by `context_switch` in [`kernel/src/process/context_switch.S`](../kernel/src/process/context_switch.S), called from `Scheduler::schedule_on_core`.
+
+**Copy-on-write (CoW).**
+After `fork`, parent and child share the same physical pages, marked read-only; the first write faults and the kernel copies the page for the writer.
+The software bit `PAGE_COW` in the page-table entry marks such a page, and a per-frame reference count says when the last sharer is gone. See `handle_page_fault` in [`kernel/src/memory/mod.rs`](../kernel/src/memory/mod.rs) and `cow_copy_user` in [`kernel/src/memory/virtual_memory.rs`](../kernel/src/memory/virtual_memory.rs).
+
+**devfs / procfs / tmpfs.**
+Filesystems that exist only in memory: `devfs` at `/dev` (devices), `procfs` at `/proc` (process and kernel information), `tmpfs` for temporary files and the boot-time root.
+Mounted by `vfs_init` in [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs).
+
+**Display pipe.**
+The pipe `bzinit` creates at boot: `bzdisplayd` reads its read end on fd 0, and services with `display_output = "true"` write to its write end on fd 1 and fd 2.
+See `DisplayPipe` in [`userspace/system/bzinit/src/supervisor.rs`](../userspace/system/bzinit/src/supervisor.rs).
+
+**DTB (device tree blob).**
+A binary description of the hardware (memory, interrupt controller, devices) that the firmware passes to the kernel.
+Parsed by `parse_dtb` in [`kernel/src/platform/dtb.rs`](../kernel/src/platform/dtb.rs).
+
+**EL0 / EL1 (Exception Level 0 / 1).**
+AArch64 privilege levels: user programs run at EL0, the kernel at EL1.
+The CPU moves to EL1 on an exception (syscall, fault, interrupt) and back to EL0 with `eret`.
+
+**ELR_EL1 (Exception Link Register, EL1).**
+Holds the address to return to after an exception taken to EL1: the faulting instruction, or the one after an `svc`.
+Saved as `ExceptionFrame::elr`; correlate it with `objdump` or `addr2line` when debugging.
+
+**`eret` (exception return).**
+The instruction that restores PSTATE from SPSR_EL1 and jumps to ELR_EL1.
+A new process reaches EL0 this way, through `process_entry_trampoline_el0` in [`kernel/src/process/context_switch.S`](../kernel/src/process/context_switch.S).
+
+**ESP (EFI System Partition).**
+The FAT partition from which UEFI firmware loads boot programs.
+Here it is the [`esp/`](../esp/) directory, holding Limine (`EFI/BOOT/BOOTAA64.EFI`), `limine.conf` and `bazzulto.elf`.
+
+**ESR_EL1 (Exception Syndrome Register, EL1).**
+Says why an exception happened: bits 31:26 are the exception class (EC), bits 24:0 the instruction-specific syndrome (ISS).
+Decode it first when debugging a crash; see `esr_exception_class` in [`kernel/src/arch/arm64/exceptions/mod.rs`](../kernel/src/arch/arm64/exceptions/mod.rs).
+
+**ExceptionFrame.**
+The block of saved user registers (`x0`-`x30`, `sp`, `elr`, `spsr`, `esr`, `far`) that the vector code pushes on the kernel stack on every exception.
+Defined in [`kernel/src/arch/arm64/exceptions/mod.rs`](../kernel/src/arch/arm64/exceptions/mod.rs); its layout must match `vectors.S` and `context_switch.S`.
+
+**FP/SIMD state.**
+The floating-point and vector registers `v0`-`v31` plus FPCR and FPSR.
+`vectors.S` saves them directly below the `ExceptionFrame` (`FP_STATE_BYTES` in [`kernel/src/arch/arm64/exceptions/mod.rs`](../kernel/src/arch/arm64/exceptions/mod.rs)).
+
+**Futex (fast user-space mutex).**
+A syscall that lets a thread sleep until a word in user memory changes (`FUTEX_WAIT`) and wake sleepers (`FUTEX_WAKE`); locks are taken in user space without a syscall when uncontended.
+Implemented by `sys_futex` in [`kernel/src/systemcalls/threads.rs`](../kernel/src/systemcalls/threads.rs).
+
+**GIC (Generic Interrupt Controller).**
+ARM's interrupt controller: the distributor routes interrupts, and the CPU interface (GICv2) or redistributor (GICv3) delivers them to a core.
+See [`kernel/src/platform/qemu_virt/gicv2.rs`](../kernel/src/platform/qemu_virt/gicv2.rs) and [`gicv3.rs`](../kernel/src/platform/qemu_virt/gicv3.rs); spec IHI 0048.
+
+**HHDM (Higher Half Direct Map).**
+A mapping of all physical memory at one fixed virtual offset, set up by Limine and rebuilt by `memory_init`.
+Physical address `p` is reachable at `p + hhdm_offset`.
+
+**Idle process.**
+The kernel task `Pid::IDLE` (index 0) that runs `wfe` when no process is ready.
+Created by `Scheduler::init` in [`kernel/src/scheduler/mod.rs`](../kernel/src/scheduler/mod.rs).
+
+**INTID (interrupt ID).**
+The number the GIC gives an interrupt source; the EL1 physical timer is INTID 30 (`INTID_TIMER` in [`kernel/src/platform/qemu_virt/gicv2.rs`](../kernel/src/platform/qemu_virt/gicv2.rs)).
+
+**Limine.**
+The bootloader that loads the kernel. The kernel declares requests (framebuffer, memory map, HHDM, SMP, ...) in `.limine_requests`, and Limine fills in the responses before jumping to `_start`.
+Configured in [`esp/limine.conf`](../esp/limine.conf); structures in [`kernel/src/limine/`](../kernel/src/limine/README.md).
+
+**MMIO (memory-mapped I/O).**
+Device registers accessed as memory addresses, such as the PL011 at `0x09000000`.
+The kernel maps them as Device-nGnRnE memory in `memory_init`.
+
+**musl.**
+A small C standard library. Bazzulto keeps it as an unmodified submodule and applies an overlay from `userspace/libraries/libc/patches/musl/`; see [`userspace/libraries/libc/`](../userspace/libraries/libc/README.md).
+
+**PID 1 (init).**
+The first user process, `bzinit`, started by the kernel; it starts all services and adopts orphaned processes.
+See `set_init_pid` in [`kernel/src/scheduler/mod.rs`](../kernel/src/scheduler/mod.rs) and [`userspace/system/bzinit/`](../userspace/system/bzinit/README.md).
+
+**PL011.**
+The ARM UART (serial port) on QEMU `virt` at `0x09000000`; the kernel's first output and the `[stdout]`/`[stderr]` debug mirror go there.
+Driver: [`kernel/src/drivers/uart.rs`](../kernel/src/drivers/uart.rs); spec DDI 0183.
+
+**PL031.**
+The ARM real-time clock on QEMU `virt` at `0x09010000`, read once at boot for the wall-clock time.
+Driver: [`kernel/src/platform/qemu_virt/rtc.rs`](../kernel/src/platform/qemu_virt/rtc.rs).
+
+**Process group / session.**
+A process group is a set of processes that receive terminal signals together (Ctrl-C, Ctrl-Z); a session is a set of process groups sharing one controlling terminal.
+The shell puts each job in its own group. See `sys_setpgid` and `sys_setsid` in [`kernel/src/systemcalls/scheduler.rs`](../kernel/src/systemcalls/scheduler.rs).
+
+**PT_INTERP.**
+An ELF program header that names the dynamic linker. When present, the kernel loads that program too and starts the process there.
+See `load_elf` in [`kernel/src/loader/mod.rs`](../kernel/src/loader/mod.rs); the musl linker is installed as `/system/lib/ld-bazzulto.so.1`.
+
+**ramfb.**
+A QEMU device (`-device ramfb`) that gives the firmware a simple framebuffer in RAM. edk2 exposes it through UEFI, Limine hands it to the kernel, and `bzdisplayd` draws on it.
+
+**Service file.**
+A `[Service]` file in `/system/config/services/` that tells `bzinit` how to run one program: `binary`, `after`, `restart`, `capabilities`, `user`, `display_output`, `is_display_server`.
+Sources: [`userspace/config/services/`](../userspace/config/services/); parser: `ServiceDefinition::from_bytes` in [`userspace/system/bzinit/src/service.rs`](../userspace/system/bzinit/src/service.rs).
+
+**Signal mask.**
+The set of signals a process blocks. The kernel uses bit `n` for signal `n`; user `sigset_t` uses bit `n-1`, and the syscalls shift between them.
+See `sys_sigprocmask` in [`kernel/src/systemcalls/signals.rs`](../kernel/src/systemcalls/signals.rs).
+
+**SPSR_EL1 (Saved Program Status Register, EL1).**
+Holds the processor state (exception level, interrupt masks, flags) at the moment of the exception; `eret` restores it.
+A value of 0 means "return to EL0 with interrupts enabled".
+
+**SVC (supervisor call).**
+The instruction `svc #imm` that a user program executes to make a syscall.
+The syscall number is the immediate, or `x8` when the immediate is 0; dispatched by `dispatch` in [`kernel/src/systemcalls/mod.rs`](../kernel/src/systemcalls/mod.rs).
+
+**Ticket lock.**
+A spinlock where each waiter takes a numbered ticket and enters when its number is served, so waiters enter in arrival order (FIFO).
+The kernel's `SpinLock` in [`kernel/src/sync/spinlock.rs`](../kernel/src/sync/spinlock.rs).
+
+**TPIDR_EL0.**
+A register user code may write without a syscall, used as the thread pointer for thread-local storage.
+The scheduler saves it on every switch-out ([`kernel/src/scheduler/mod.rs`](../kernel/src/scheduler/mod.rs)).
+
+**TTBR0_EL1 / TTBR1_EL1 (Translation Table Base Registers).**
+TTBR1_EL1 points at the kernel page table (addresses starting `0xFFFF...`); TTBR0_EL1 points at the current process's page table.
+TTBR0 walks are enabled by `PageTable::enable_user_space` in [`kernel/src/memory/virtual_memory.rs`](../kernel/src/memory/virtual_memory.rs).
+
+**TTY / PTY (terminal / pseudo-terminal).**
+The TTY is the kernel terminal fed by the virtio keyboard: it handles line editing, echo, Ctrl-C and the foreground process group (`TIOCSPGRP`).
+A PTY is a master/slave pair that lets a program act as a terminal for another.
+See [`kernel/src/drivers/tty.rs`](../kernel/src/drivers/tty.rs) and [`kernel/src/drivers/pty.rs`](../kernel/src/drivers/pty.rs).
+
+**UEFI / edk2.**
+UEFI is the firmware interface that loads the bootloader; edk2 is the open-source implementation QEMU runs (`edk2-aarch64-code.fd`, set by `UEFI_FW` in the [`Makefile`](../Makefile)).
+
+**VBAR_EL1 (Vector Base Address Register).**
+Holds the address of the exception vector table (`exception_vectors` in `vectors.S`).
+Written by `exceptions_init` in [`kernel/src/arch/arm64/exceptions/mod.rs`](../kernel/src/arch/arm64/exceptions/mod.rs).
+
+**vDSO (virtual dynamic shared object).**
+A page of kernel-provided code mapped into every process; slot N is `svc #N; ret`. A second, data page holds values such as the boot time, so `clock_gettime` needs no syscall.
+See [`kernel/src/vdso/`](../kernel/src/vdso/README.md); the numbering is frozen by `abi_verify.rs`.
+
+**VFS (virtual file system).**
+The layer that gives every filesystem the same interface (inodes, paths, mounts) and routes each path to the right mount.
+See [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs) `vfs_init`, `vfs_mount`, and [`kernel/src/fs/vfs.rs`](../kernel/src/fs/vfs.rs).
+
+**virtio / virtio-mmio.**
+A standard interface for virtual devices; on QEMU `virt` the devices sit in 32 MMIO slots starting at `0x0A000000`.
+Bazzulto uses virtio-blk (disks) and virtio-keyboard; see [`kernel/src/platform/qemu_virt/virtio_mmio.rs`](../kernel/src/platform/qemu_virt/virtio_mmio.rs).
+
+**Wait status.**
+The integer `wait` returns: exit code in bits 15:8, or the killing signal in bits 6:0, as POSIX encodes it.
+See `sys_wait` in [`kernel/src/systemcalls/process.rs`](../kernel/src/systemcalls/process.rs).
