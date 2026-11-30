@@ -156,6 +156,9 @@ pub struct UnixSocket {
     pub state: SocketState,
     /// Filesystem path this socket is bound to (server sockets only).
     pub bound_path: Option<String>,
+    /// The on-disk inode `bind` created, when the path is on a disk file
+    /// system (`Inode::btrfs_identity`). `connect` finds the socket by it.
+    pub bound_identity: Option<(usize, u64)>,
     /// For connected SOCK_STREAM sockets: index of the peer in SOCKET_TABLE.
     pub peer_index: Option<usize>,
     /// Incoming byte buffer (data sent by the peer, consumed by recv).
@@ -185,6 +188,7 @@ impl UnixSocket {
             socket_type,
             state: SocketState::Unbound,
             bound_path: None,
+            bound_identity: None,
             peer_index: None,
             receive_buffer: SocketBuffer::new(SOCKET_BUFFER_SIZE),
             ancillary_fds: VecDeque::new(),
@@ -272,6 +276,14 @@ pub struct SocketInode {
     inode_number: u64,
     /// Index of the corresponding entry in SOCKET_TABLE.
     pub table_index: usize,
+    /// True for the inode behind file descriptors: when the last one is
+    /// closed (the Arc dropped) the socket is released. False for the name
+    /// `bind` leaves in a tmpfs directory, which only leads to the socket.
+    owns_slot: bool,
+    /// For a name: `UnixSocket::inode_number` of the socket it was bound to.
+    /// Once that socket is closed its slot can be reused, and the name must
+    /// not lead to the newcomer.
+    bound_socket: u64,
 }
 
 // SAFETY: single-core, IRQs disabled during all accesses.
@@ -283,8 +295,74 @@ impl SocketInode {
         Arc::new(Self {
             inode_number: alloc_inode_number(),
             table_index,
+            owns_slot: true,
+            bound_socket: 0,
         })
     }
+
+    /// The directory entry `bind` creates: it finds the socket, but closing
+    /// the socket does not wait for the name to go, nor the other way round.
+    unsafe fn name(table_index: usize) -> Arc<Self> {
+        let bound_socket = with_socket_table(|table| {
+            table.entries[table_index].as_ref().map_or(0, |socket| socket.inode_number)
+        });
+        Arc::new(Self {
+            inode_number: alloc_inode_number(),
+            table_index,
+            owns_slot: false,
+            bound_socket,
+        })
+    }
+}
+
+/// The last descriptor of a socket was closed: free its slot so the table
+/// does not fill up, and tell the other end. A connected peer reads end of
+/// file and gets EPIPE on write; connections queued on a listening socket
+/// but never accepted are closed the same way. A name bound to the socket
+/// stays, as on Linux, and `connect` to it now fails with ECONNREFUSED.
+impl Drop for SocketInode {
+    fn drop(&mut self) {
+        if self.owns_slot {
+            // SAFETY: descriptors are closed from syscall context with IRQs
+            // disabled, like every other socket operation.
+            unsafe { release_socket(self.table_index) };
+        }
+    }
+}
+
+unsafe fn release_socket(index: usize) {
+    let mut to_wake: Vec<Pid> = Vec::new();
+    // Sockets leave the table here but are dropped only after the table is
+    // released: their queued SCM_RIGHTS descriptors may hold other sockets,
+    // whose own Drop must be free to enter the table.
+    let released: Vec<UnixSocket> = with_socket_table(|table| {
+        let mut released = Vec::new();
+        let Some(socket) = table.entries[index].take() else { return released };
+        let mut closing = alloc::vec![socket];
+        for pending in closing[0].accept_queue.drain(..).collect::<Vec<_>>() {
+            if let Some(pending_socket) = table.entries[pending].take() {
+                closing.push(pending_socket);
+            }
+        }
+        for socket in closing {
+            if let Some(peer) = socket.peer_index.and_then(|peer| table.entries[peer].as_mut()) {
+                peer.peer_index = None;
+                peer.shutdown_read = true;
+                to_wake.extend(peer.receive_waiters.drain(..));
+            }
+            to_wake.extend(socket.receive_waiters.iter().chain(socket.accept_waiters.iter()).copied());
+            released.push(socket);
+        }
+        released
+    });
+    if !to_wake.is_empty() {
+        crate::scheduler::with_scheduler(|scheduler| {
+            for pid in to_wake {
+                scheduler.unblock(pid);
+            }
+        });
+    }
+    drop(released);
 }
 
 impl Inode for SocketInode {
@@ -299,10 +377,10 @@ impl Inode for SocketInode {
         InodeStat {
             inode_number: self.inode_number,
             size: 0,
-            // S_IFSOCK | 0o666 would be 0o140666 in POSIX mode bits.
-            // We encode it identically to CharDevice (0o020666) for simplicity;
-            // userspace in this kernel does not distinguish socket mode bits.
-            mode: 0o020666,
+            // S_IFSOCK | 0o666. The type bits also tell a disk directory's
+            // `link_child` to write a socket inode for it.
+            // Reference: POSIX.1-2017 <sys/stat.h> S_IFSOCK.
+            mode: 0o140666,
             nlinks: 1,
             uid: 0,
             gid: 0,
@@ -310,6 +388,18 @@ impl Inode for SocketInode {
     }
 
     fn ipc_table_index(&self) -> Option<(u8, usize)> {
+        if !self.owns_slot {
+            // SAFETY: called from syscall context with IRQs disabled.
+            let same_socket = unsafe {
+                with_socket_table(|table| {
+                    table.entries[self.table_index].as_ref()
+                        .is_some_and(|socket| socket.inode_number == self.bound_socket)
+                })
+            };
+            if !same_socket {
+                return None;
+            }
+        }
         Some((2, self.table_index))
     }
 
@@ -341,6 +431,56 @@ impl Inode for SocketInode {
     fn unlink(&self, _name: &str) -> Result<(), FsError> {
         Err(FsError::NotDirectory)
     }
+}
+
+// ---------------------------------------------------------------------------
+// BoundSocketInode — a socket inode on a disk file system
+// ---------------------------------------------------------------------------
+
+/// What a lookup of a socket inode on Btrfs returns. The disk keeps only the
+/// name and metadata (`bind` writes an `S_IFSOCK` inode); the socket is the
+/// one whose `bound_identity` is this inode. When that socket is closed, or
+/// after a reboot, no socket matches and `connect` fails with ECONNREFUSED,
+/// as on Linux.
+pub struct BoundSocketInode {
+    backing: Arc<dyn Inode>,
+}
+
+impl BoundSocketInode {
+    pub fn attached(backing: Arc<dyn Inode>) -> Arc<dyn Inode> {
+        Arc::new(Self { backing })
+    }
+}
+
+impl Inode for BoundSocketInode {
+    fn inode_type(&self) -> InodeType { InodeType::CharDevice }
+    fn stat(&self) -> InodeStat { self.backing.stat() }
+
+    fn ipc_table_index(&self) -> Option<(u8, usize)> {
+        let identity = self.backing.btrfs_identity()?;
+        // SAFETY: called from syscall context with IRQs disabled.
+        let index = unsafe {
+            with_socket_table(|table| {
+                table.entries.iter().position(|entry| {
+                    entry.as_ref().is_some_and(|socket| socket.bound_identity == Some(identity))
+                })
+            })
+        }?;
+        Some((2, index))
+    }
+
+    // A socket file is not opened and read like a file (Linux: ENXIO).
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> { Err(FsError::NotSupported) }
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, FsError> { Err(FsError::NotSupported) }
+    fn truncate(&self, _new_size: u64) -> Result<(), FsError> { Err(FsError::NotSupported) }
+    fn lookup(&self, _name: &str) -> Option<Arc<dyn Inode>> { None }
+    fn readdir(&self, _index: usize) -> Option<DirEntry> { None }
+    fn create(&self, _name: &str) -> Result<Arc<dyn Inode>, FsError> { Err(FsError::NotDirectory) }
+    fn mkdir(&self, _name: &str) -> Result<Arc<dyn Inode>, FsError> { Err(FsError::NotDirectory) }
+    fn unlink(&self, _name: &str) -> Result<(), FsError> { Err(FsError::NotDirectory) }
+    fn set_mode(&self, mode: u64) -> Result<(), FsError> { self.backing.set_mode(mode) }
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> { self.backing.set_owner(uid, gid) }
+    fn btrfs_identity(&self) -> Option<(usize, u64)> { self.backing.btrfs_identity() }
 }
 
 // ---------------------------------------------------------------------------
@@ -380,6 +520,42 @@ unsafe fn get_socket_table_index(fd: i32) -> Option<usize> {
     None
 }
 
+/// Block the caller on one of a socket's waiter lists until data, a
+/// connection or a shutdown wakes it, then let it re-check the socket.
+///
+/// Returns false without blocking when the caller has a signal to act on,
+/// so the call ends with EINTR and the process can be interrupted or
+/// stopped (the EINTR contract in CLAUDE.md). After waking, the caller
+/// takes its own PID out of the list: a signal wake-up leaves it behind,
+/// and a later pop would then "wake" a process blocked somewhere else.
+///
+/// # Safety
+/// Must be called with IRQs disabled.
+unsafe fn block_on_socket(table_index: usize, waiters: fn(&mut UnixSocket) -> &mut VecDeque<Pid>) -> bool {
+    crate::scheduler::with_scheduler(|scheduler| {
+        if scheduler.current_process().map_or(false, |process| process.has_actionable_signal()) {
+            return false;
+        }
+        let current_pid = scheduler.current_pid();
+        // SAFETY: the socket table is a separate cell and does not re-enter
+        // with_scheduler; IRQs stay disabled.
+        unsafe {
+            with_socket_table(|table| {
+                if let Some(socket) = &mut table.entries[table_index] {
+                    waiters(socket).push_back(current_pid);
+                }
+            });
+            scheduler.block_current();
+            with_socket_table(|table| {
+                if let Some(socket) = &mut table.entries[table_index] {
+                    waiters(socket).retain(|pid| *pid != current_pid);
+                }
+            });
+        }
+        true
+    })
+}
+
 /// Low-level receive: copy data from socket's receive buffer into `buf`.
 ///
 /// Blocks if the buffer is empty and the socket is not shut down.
@@ -405,18 +581,9 @@ unsafe fn socket_receive_bytes(table_index: usize, buf: &mut [u8]) -> Result<usi
             Some(outcome) => return outcome,
             None => {
                 // Buffer is empty.  Block until data arrives or shutdown.
-                crate::scheduler::with_scheduler(|scheduler| {
-                    let current_pid = scheduler.current_pid();
-                    unsafe {
-                        with_socket_table(|table| {
-                            if let Some(socket) = &mut table.entries[table_index] {
-                                socket.receive_waiters.push_back(current_pid);
-                            }
-                        });
-                    }
-                    // SAFETY: IRQs disabled; switches to next ready process.
-                    unsafe { scheduler.block_current() };
-                });
+                if !block_on_socket(table_index, |socket| &mut socket.receive_waiters) {
+                    return Err(FsError::Interrupted);
+                }
                 // Re-check after being unblocked.
             }
         }
@@ -474,6 +641,7 @@ unsafe fn socket_send_bytes(table_index: usize, buf: &[u8]) -> Result<usize, FsE
 ///
 /// Reference: Linux `<sys/un.h>`, POSIX.1-2017 §2.10.12.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct SockaddrUn {
     /// Address family — must be AF_UNIX (1).
     sun_family: u16,
@@ -488,6 +656,20 @@ fn sockaddr_un_path(addr: &SockaddrUn) -> &[u8] {
     let nul_pos = addr.sun_path.iter().position(|&b| b == 0)
         .unwrap_or(addr.sun_path.len());
     &addr.sun_path[..nul_pos]
+}
+
+/// Write the AF_UNIX address of `path` (unnamed when `None`) and its length
+/// to user space.
+unsafe fn copy_sockaddr_un_to_user(addr_ptr: u64, addr_len_ptr: u64, path: Option<&str>) -> Result<(), i64> {
+    let mut address = SockaddrUn { sun_family: 1, sun_path: [0u8; 108] }; // AF_UNIX
+    let mut address_length = 2u32; // just sun_family
+    if let Some(path) = path {
+        let copy_len = path.len().min(107);
+        address.sun_path[..copy_len].copy_from_slice(&path.as_bytes()[..copy_len]);
+        address_length = (2 + copy_len + 1) as u32; // family + path + NUL
+    }
+    crate::systemcalls::put_user(addr_ptr as *mut SockaddrUn, address)?;
+    crate::systemcalls::put_user(addr_len_ptr as *mut u32, address_length)
 }
 
 // ---------------------------------------------------------------------------
@@ -509,6 +691,7 @@ const ENOMEM: i64 = -12;
 const EMFILE: i64 = -24;
 const ESRCH: i64 = -3;
 const EFAULT: i64 = -14;
+const EINTR: i64 = -4;
 
 /// sys_socket — create a Unix domain socket, return an fd.
 ///
@@ -545,7 +728,8 @@ pub unsafe fn sys_socket(domain: i32, socket_type_flags: i32, _protocol: i32) ->
     let socket_inode = SocketInode::new(table_index);
     let descriptor = crate::fs::vfs::FileDescriptor::InoFile {
         inode: socket_inode,
-        position: 0,
+        position: crate::fs::vfs::FileOffset::new(0),
+        directory_path: None,
     };
 
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
@@ -582,8 +766,11 @@ pub unsafe fn sys_bind(sockfd: i32, addr_ptr: u64, addr_len: usize) -> i64 {
         None => return EBADF,
     };
 
-    // Read sockaddr_un from user space.
-    let addr_bytes = core::slice::from_raw_parts(addr_ptr as *const u8, addr_len);
+    let mut addr_buffer = [0u8; SOCKADDR_UN_SIZE];
+    let addr_bytes = &mut addr_buffer[..addr_len];
+    if let Err(error) = crate::systemcalls::copy_from_user(addr_ptr as *const u8, addr_bytes) {
+        return error;
+    }
     if addr_bytes[0] != 1 || addr_bytes[1] != 0 {
         // sun_family must be AF_UNIX = 1 (little-endian u16).
         return EINVAL;
@@ -604,26 +791,22 @@ pub unsafe fn sys_bind(sockfd: i32, addr_ptr: u64, addr_len: usize) -> i64 {
         s
     };
 
-    // Resolve the parent directory and link the socket inode.
-    let (parent_inode, file_name) = match crate::fs::vfs_resolve_parent(path_str) {
-        Ok(pair) => pair,
-        Err(error) => return error.to_errno(),
+    // Create the name like any other new file (relative to the working
+    // directory, checked against the parent, owned by the caller). On a disk
+    // file system the socket is found again through the inode created.
+    let created = match crate::systemcalls::make_special_node(path_str, SocketInode::name(table_index), 0o777) {
+        Ok(created) => created,
+        Err(-17) => return EADDRINUSE, // EEXIST
+        Err(error) => return error,
     };
-
-    // Build the inode that will sit in the VFS.
-    let vfs_inode = SocketInode::new(table_index);
-
-    match parent_inode.link_child(&file_name, vfs_inode) {
-        Ok(()) => {}
-        Err(FsError::AlreadyExists) => return EADDRINUSE,
-        Err(error) => return error.to_errno(),
-    }
+    let bound_identity = created.btrfs_identity();
 
     // Update the socket's state.
     with_socket_table(|table| {
         if let Some(socket) = &mut table.entries[table_index] {
             socket.state = SocketState::Bound;
             socket.bound_path = Some(path_owned);
+            socket.bound_identity = bound_identity;
         }
     });
 
@@ -699,21 +882,8 @@ pub unsafe fn sys_accept(
                 });
 
                 if let Some(path) = peer_path {
-                    if crate::systemcalls::validate_user_pointer(addr_ptr, SOCKADDR_UN_SIZE)
-                        && crate::systemcalls::validate_user_pointer(addr_len_ptr, 4)
-                    {
-                        let addr_out = addr_ptr as *mut SockaddrUn;
-                        // SAFETY: validated above.
-                        let addr_ref = &mut *addr_out;
-                        addr_ref.sun_family = 1; // AF_UNIX
-                        addr_ref.sun_path = [0u8; 108];
-                        let path_bytes = path.as_bytes();
-                        let copy_len = path_bytes.len().min(107);
-                        addr_ref.sun_path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-
-                        let actual_len = 2 + copy_len + 1; // family + path + NUL
-                        *(addr_len_ptr as *mut u32) = actual_len as u32;
-                    }
+                    // Best effort: a bad address pointer must not lose the dequeued connection.
+                    let _ = copy_sockaddr_un_to_user(addr_ptr, addr_len_ptr, Some(&path));
                 }
             }
 
@@ -721,7 +891,8 @@ pub unsafe fn sys_accept(
             let new_inode = SocketInode::new(server_side_index);
             let descriptor = crate::fs::vfs::FileDescriptor::InoFile {
                 inode: new_inode,
-                position: 0,
+                position: crate::fs::vfs::FileOffset::new(0),
+                directory_path: None,
             };
 
             let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
@@ -739,18 +910,9 @@ pub unsafe fn sys_accept(
         }
 
         // No connection in queue — block.
-        crate::scheduler::with_scheduler(|scheduler| {
-            let current_pid = scheduler.current_pid();
-            unsafe {
-                with_socket_table(|table| {
-                    if let Some(socket) = &mut table.entries[listening_index] {
-                        socket.accept_waiters.push_back(current_pid);
-                    }
-                });
-            }
-            // SAFETY: IRQs disabled; switches to next ready process.
-            unsafe { scheduler.block_current() };
-        });
+        if !block_on_socket(listening_index, |socket| &mut socket.accept_waiters) {
+            return EINTR;
+        }
     }
 }
 
@@ -772,8 +934,11 @@ pub unsafe fn sys_connect(sockfd: i32, addr_ptr: u64, addr_len: usize) -> i64 {
         None => return EBADF,
     };
 
-    // Read the target path from user space.
-    let addr_bytes = core::slice::from_raw_parts(addr_ptr as *const u8, addr_len);
+    let mut addr_buffer = [0u8; SOCKADDR_UN_SIZE];
+    let addr_bytes = &mut addr_buffer[..addr_len];
+    if let Err(error) = crate::systemcalls::copy_from_user(addr_ptr as *const u8, addr_bytes) {
+        return error;
+    }
     let path_bytes = &addr_bytes[2..]; // skip sun_family
     let nul_pos = path_bytes.iter().position(|&b| b == 0).unwrap_or(path_bytes.len());
     let path_str = match core::str::from_utf8(&path_bytes[..nul_pos]) {
@@ -783,7 +948,8 @@ pub unsafe fn sys_connect(sockfd: i32, addr_ptr: u64, addr_len: usize) -> i64 {
 
     // Resolve path in VFS to find the listening socket's inode.
     // SAFETY: called from syscall context with IRQs disabled.
-    let server_inode = match unsafe { crate::fs::vfs_resolve(path_str, None) } {
+    let server_path = crate::systemcalls::resolve_to_absolute(path_str);
+    let server_inode = match unsafe { crate::fs::vfs_resolve(&server_path) } {
         Ok(inode) => inode,
         Err(_) => return ECONNREFUSED,
     };
@@ -860,10 +1026,13 @@ pub unsafe fn sys_send(sockfd: i32, buf_ptr: u64, length: usize, _flags: i32) ->
         None => return EBADF,
     };
 
-    // SAFETY: pointer validated above.
-    let data = core::slice::from_raw_parts(buf_ptr as *const u8, length);
+    // The peer buffer never takes more than SOCKET_BUFFER_SIZE bytes per call.
+    let data = match crate::systemcalls::copy_bytes_from_user(buf_ptr as *const u8, length.min(SOCKET_BUFFER_SIZE)) {
+        Ok(data) => data,
+        Err(error) => return error,
+    };
 
-    match socket_send_bytes(table_index, data) {
+    match socket_send_bytes(table_index, &data) {
         Ok(n) => n as i64,
         Err(error) => error.to_errno(),
     }
@@ -885,11 +1054,17 @@ pub unsafe fn sys_recv(sockfd: i32, buf_ptr: u64, length: usize, _flags: i32) ->
         None => return EBADF,
     };
 
-    // SAFETY: pointer validated above.
-    let buf = core::slice::from_raw_parts_mut(buf_ptr as *mut u8, length);
+    // A read never returns more than SOCKET_BUFFER_SIZE bytes.
+    let mut buf = match crate::systemcalls::bounce_buffer_for_user(buf_ptr as *mut u8, length.min(SOCKET_BUFFER_SIZE)) {
+        Ok(buf) => buf,
+        Err(error) => return error,
+    };
 
-    match socket_receive_bytes(table_index, buf) {
-        Ok(n) => n as i64,
+    match socket_receive_bytes(table_index, &mut buf) {
+        Ok(n) => match crate::systemcalls::copy_to_user(buf_ptr as *mut u8, &buf[..n]) {
+            Ok(()) => n as i64,
+            Err(error) => error,
+        },
         Err(error) => error.to_errno(),
     }
 }
@@ -951,27 +1126,10 @@ pub unsafe fn sys_getsockname(sockfd: i32, addr_ptr: u64, addr_len_ptr: u64) -> 
         table.entries[table_index].as_ref()?.bound_path.clone()
     });
 
-    let addr_out = addr_ptr as *mut SockaddrUn;
-    // SAFETY: validated above.
-    let addr_ref = &mut *addr_out;
-    addr_ref.sun_family = 1; // AF_UNIX
-
-    match bound_path {
-        Some(path) => {
-            addr_ref.sun_path = [0u8; 108];
-            let path_bytes = path.as_bytes();
-            let copy_len = path_bytes.len().min(107);
-            addr_ref.sun_path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-            let actual_len = 2 + copy_len + 1;
-            *(addr_len_ptr as *mut u32) = actual_len as u32;
-        }
-        None => {
-            addr_ref.sun_path = [0u8; 108];
-            *(addr_len_ptr as *mut u32) = 2u32; // just sun_family
-        }
+    match copy_sockaddr_un_to_user(addr_ptr, addr_len_ptr, bound_path.as_deref()) {
+        Ok(()) => 0,
+        Err(error) => error,
     }
-
-    0
 }
 
 /// sys_getpeername — write the peer socket's bound address into user space.
@@ -998,27 +1156,13 @@ pub unsafe fn sys_getpeername(sockfd: i32, addr_ptr: u64, addr_len_ptr: u64) -> 
         peer_socket.bound_path.clone()
     });
 
-    let addr_out = addr_ptr as *mut SockaddrUn;
-    // SAFETY: validated above.
-    let addr_ref = &mut *addr_out;
-    addr_ref.sun_family = 1; // AF_UNIX
-
     match peer_path {
-        Some(path) => {
-            addr_ref.sun_path = [0u8; 108];
-            let path_bytes = path.as_bytes();
-            let copy_len = path_bytes.len().min(107);
-            addr_ref.sun_path[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-            let actual_len = 2 + copy_len + 1;
-            *(addr_len_ptr as *mut u32) = actual_len as u32;
-        }
-        None => {
-            // Not connected.
-            return ENOTCONN;
-        }
+        Some(path) => match copy_sockaddr_un_to_user(addr_ptr, addr_len_ptr, Some(&path)) {
+            Ok(()) => 0,
+            Err(error) => error,
+        },
+        None => ENOTCONN, // not connected
     }
-
-    0
 }
 
 /// sys_socketpair — create two connected sockets without bind/listen/accept.
@@ -1093,10 +1237,10 @@ pub unsafe fn sys_socketpair(
         Some(arc) => {
             let mut guard = arc.lock();
             let fd_a = guard.install(
-                crate::fs::vfs::FileDescriptor::InoFile { inode: inode_a, position: 0 }
+                crate::fs::vfs::FileDescriptor::InoFile { inode: inode_a, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
             );
             let fd_b = guard.install(
-                crate::fs::vfs::FileDescriptor::InoFile { inode: inode_b, position: 0 }
+                crate::fs::vfs::FileDescriptor::InoFile { inode: inode_b, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
             );
             (fd_a, fd_b)
         }
@@ -1107,12 +1251,10 @@ pub unsafe fn sys_socketpair(
         return EMFILE;
     }
 
-    // SAFETY: sv_ptr validated above.
-    let sv_out = sv_ptr as *mut i32;
-    *sv_out = fd_a;
-    *sv_out.add(1) = fd_b;
-
-    0
+    match crate::systemcalls::put_user(sv_ptr as *mut [i32; 2], [fd_a, fd_b]) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,45 +1294,48 @@ const CMSGHDR_SIZE: usize = 16;
 ///
 /// Total: 56 bytes.
 pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
-    use crate::systemcalls::validate_user_pointer;
+    use crate::systemcalls::{copy_from_user, validate_user_pointer};
     const EBADF: i64 = -9;
     const EFAULT: i64 = -14;
     const EINVAL: i64 = -22;
 
-    const MSGHDR_SIZE: usize = 56;
-    if !validate_user_pointer(msg_ptr, MSGHDR_SIZE) {
-        return EFAULT;
+    let mut message_header = [0u8; MSGHDR_SIZE];
+    if let Err(error) = copy_from_user(msg_ptr as *const u8, &mut message_header) {
+        return error;
     }
-    let msg = msg_ptr as *const u8;
 
     // Parse msg_iov and msg_iovlen to get the data payload.
-    let iov_ptr = core::ptr::read_unaligned(msg.add(16) as *const u64);
-    let iov_len = core::ptr::read_unaligned(msg.add(24) as *const u64) as usize;
+    let iov_ptr = read_u64_at(&message_header, 16);
+    let iov_len = read_u64_at(&message_header, 24) as usize;
 
-    // Gather the data from the iov array into a single buffer.
+    // Gather the data from the iov array into a single buffer. The peer
+    // buffer takes at most SOCKET_BUFFER_SIZE bytes, so copy no more.
     let mut data_buf: Vec<u8> = Vec::new();
     if iov_len > 0 && iov_ptr != 0 {
-        // struct iovec { void *iov_base; size_t iov_len; } = 16 bytes each
-        if !validate_user_pointer(iov_ptr, iov_len * 16) {
-            return EFAULT;
-        }
+        let iov_array = match copy_iovec_array_from_user(iov_ptr, iov_len) {
+            Ok(array) => array,
+            Err(error) => return error,
+        };
         for i in 0..iov_len {
-            let iov_entry = (iov_ptr as *const u8).add(i * 16);
-            let base = core::ptr::read_unaligned(iov_entry as *const u64);
-            let len = core::ptr::read_unaligned(iov_entry.add(8) as *const u64) as usize;
+            let base = read_u64_at(&iov_array, i * IOVEC_SIZE);
+            let len = read_u64_at(&iov_array, i * IOVEC_SIZE + 8) as usize;
             if len > 0 && base != 0 {
                 if !validate_user_pointer(base, len) {
                     return EFAULT;
                 }
-                let slice = core::slice::from_raw_parts(base as *const u8, len);
-                data_buf.extend_from_slice(slice);
+                let copy_length = len.min(SOCKET_BUFFER_SIZE - data_buf.len());
+                let old_length = data_buf.len();
+                data_buf.resize(old_length + copy_length, 0);
+                if let Err(error) = copy_from_user(base as *const u8, &mut data_buf[old_length..]) {
+                    return error;
+                }
             }
         }
     }
 
     // Parse ancillary data (msg_control / msg_controllen) for SCM_RIGHTS.
-    let control_ptr = core::ptr::read_unaligned(msg.add(32) as *const u64);
-    let control_len = core::ptr::read_unaligned(msg.add(40) as *const u64) as usize;
+    let control_ptr = read_u64_at(&message_header, 32);
+    let control_len = read_u64_at(&message_header, 40) as usize;
 
     let mut fds_to_pass: Vec<crate::fs::vfs::FileDescriptor> = Vec::new();
 
@@ -1199,10 +1344,13 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
             return EFAULT;
         }
         // Walk the cmsg chain.  For v1.0 we only support a single cmsg.
-        let cmsg = control_ptr as *const u8;
-        let cmsg_len = core::ptr::read_unaligned(cmsg as *const u64) as usize;
-        let cmsg_level = core::ptr::read_unaligned(cmsg.add(8) as *const i32);
-        let cmsg_type = core::ptr::read_unaligned(cmsg.add(12) as *const i32);
+        let mut control_header = [0u8; CMSGHDR_SIZE];
+        if let Err(error) = copy_from_user(control_ptr as *const u8, &mut control_header) {
+            return error;
+        }
+        let cmsg_len = read_u64_at(&control_header, 0) as usize;
+        let cmsg_level = read_i32_at(&control_header, 8);
+        let cmsg_type = read_i32_at(&control_header, 12);
 
         // SECURITY: clamp cmsg_len to control_len to prevent out-of-bounds reads.
         // A malicious user could set cmsg_len > control_len in the msghdr.
@@ -1213,6 +1361,15 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
             let fd_count = fd_data_len / 4; // each fd is an i32
             if fd_count > SCM_MAX_FD {
                 return EINVAL;
+            }
+
+            // Copied before the fd table lock is taken.
+            let mut passed_fd_bytes = [0u8; SCM_MAX_FD * 4];
+            if let Err(error) = copy_from_user(
+                (control_ptr as usize + CMSGHDR_SIZE) as *const u8,
+                &mut passed_fd_bytes[..fd_count * 4],
+            ) {
+                return error;
             }
 
             // Duplicate each fd from the sender's FdTable.
@@ -1227,9 +1384,7 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
             let guard = fd_table_arc.lock();
 
             for i in 0..fd_count {
-                let passed_fd = core::ptr::read_unaligned(
-                    cmsg.add(CMSGHDR_SIZE + i * 4) as *const i32
-                );
+                let passed_fd = read_i32_at(&passed_fd_bytes, i * 4);
                 if passed_fd < 0 {
                     return EBADF;
                 }
@@ -1282,7 +1437,7 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
         // Wake any blocked receivers.
         if let Some(waiter_pid) = peer.receive_waiters.pop_front() {
             crate::scheduler::with_scheduler(|scheduler| {
-                scheduler.make_ready(waiter_pid);
+                scheduler.unblock(waiter_pid);
             });
         }
 
@@ -1294,61 +1449,83 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
 ///
 /// Receives data and optionally retrieves passed file descriptors.
 pub unsafe fn sys_recvmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
-    use crate::systemcalls::validate_user_pointer;
+    use crate::systemcalls::{copy_from_user, copy_to_user, put_user, validate_user_pointer};
     const EBADF: i64 = -9;
     const EFAULT: i64 = -14;
+    const ENOMEM: i64 = -12;
 
-    const MSGHDR_SIZE: usize = 56;
-    if !validate_user_pointer(msg_ptr, MSGHDR_SIZE) {
-        return EFAULT;
+    let mut message_header = [0u8; MSGHDR_SIZE];
+    if let Err(error) = copy_from_user(msg_ptr as *const u8, &mut message_header) {
+        return error;
     }
-    let msg = msg_ptr as *mut u8;
+    let controllen_ptr = (msg_ptr + 40) as *mut u64;
 
     // Parse msg_iov.
-    let iov_ptr = core::ptr::read_unaligned(msg.add(16) as *const u64);
-    let iov_len = core::ptr::read_unaligned(msg.add(24) as *const u64) as usize;
+    let iov_ptr = read_u64_at(&message_header, 16);
+    let iov_len = read_u64_at(&message_header, 24) as usize;
 
     let socket_index = match get_socket_table_index(fd) {
         Some(idx) => idx,
         None => return EBADF,
     };
 
-    // Read data from socket's receive buffer into the iov.
+    // Collect the user destinations before any data is consumed.
+    let mut destinations: Vec<(u64, usize)> = Vec::new();
+    let mut total_destination_length: usize = 0;
+    if iov_len > 0 && iov_ptr != 0 {
+        let iov_array = match copy_iovec_array_from_user(iov_ptr, iov_len) {
+            Ok(array) => array,
+            Err(error) => return error,
+        };
+        for i in 0..iov_len {
+            let base = read_u64_at(&iov_array, i * IOVEC_SIZE);
+            let len = read_u64_at(&iov_array, i * IOVEC_SIZE + 8) as usize;
+            if len > 0 && base != 0 {
+                if !validate_user_pointer(base, len) {
+                    return EFAULT;
+                }
+                if destinations.try_reserve(1).is_err() {
+                    return ENOMEM;
+                }
+                destinations.push((base, len));
+                total_destination_length = total_destination_length.saturating_add(len);
+            }
+        }
+    }
+
+    // A read never returns more than SOCKET_BUFFER_SIZE bytes.
+    let mut received = alloc::vec![0u8; total_destination_length.min(SOCKET_BUFFER_SIZE)];
+
+    // Read data from socket's receive buffer into the kernel buffer.
     let bytes_read = with_socket_table(|table| -> i64 {
         let socket = match &mut table.entries[socket_index] {
             Some(s) => s,
             None => return EBADF,
         };
-
-        let mut total_read: usize = 0;
-        if iov_len > 0 && iov_ptr != 0 {
-            if !validate_user_pointer(iov_ptr, iov_len * 16) {
-                return EFAULT;
-            }
-            for i in 0..iov_len {
-                let iov_entry = (iov_ptr as *const u8).add(i * 16);
-                let base = core::ptr::read_unaligned(iov_entry as *const u64);
-                let len = core::ptr::read_unaligned(iov_entry.add(8) as *const u64) as usize;
-                if len > 0 && base != 0 {
-                    if !validate_user_pointer(base, len) {
-                        return EFAULT;
-                    }
-                    let dst = core::slice::from_raw_parts_mut(base as *mut u8, len);
-                    total_read += socket.receive_buffer.read(dst);
-                }
-            }
-        }
-        total_read as i64
+        socket.receive_buffer.read(&mut received) as i64
     });
 
     if bytes_read < 0 {
         return bytes_read; // error from inner closure
     }
 
+    // Scatter the data over the iov entries in order.
+    let mut remaining = &received[..bytes_read as usize];
+    for &(base, len) in &destinations {
+        if remaining.is_empty() {
+            break;
+        }
+        let chunk_length = len.min(remaining.len());
+        if let Err(error) = copy_to_user(base as *mut u8, &remaining[..chunk_length]) {
+            return error;
+        }
+        remaining = &remaining[chunk_length..];
+    }
+
     // Install any SCM_RIGHTS fds from the ancillary queue into the receiver's FdTable
     // and write them into msg_control.
-    let control_ptr = core::ptr::read_unaligned(msg.add(32) as *const u64);
-    let control_len = core::ptr::read_unaligned(msg.add(40) as *const u64) as usize;
+    let control_ptr = read_u64_at(&message_header, 32);
+    let control_len = read_u64_at(&message_header, 40) as usize;
 
     let ancillary_fds = with_socket_table(|table| -> Option<Vec<crate::fs::vfs::FileDescriptor>> {
         let socket = table.entries[socket_index].as_mut()?;
@@ -1363,54 +1540,65 @@ pub unsafe fn sys_recvmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
         });
 
         if let Some(arc) = fd_table_arc {
-            let mut guard = arc.lock();
             let mut new_fds: Vec<i32> = Vec::with_capacity(fds.len());
-            for descriptor in fds {
-                let new_fd = guard.install(descriptor);
-                new_fds.push(new_fd);
+            {
+                let mut guard = arc.lock();
+                for descriptor in fds {
+                    new_fds.push(guard.install(descriptor));
+                }
             }
 
             // Write the cmsg header + fd array into msg_control if there's space.
             let needed = CMSGHDR_SIZE + new_fds.len() * 4;
             if control_ptr != 0 && control_len >= needed {
                 if validate_user_pointer(control_ptr, needed) {
-                    let out = control_ptr as *mut u8;
-                    // cmsg_len
-                    core::ptr::write_unaligned(out as *mut u64, needed as u64);
-                    // cmsg_level = SOL_SOCKET
-                    core::ptr::write_unaligned(out.add(8) as *mut i32, SOL_SOCKET);
-                    // cmsg_type = SCM_RIGHTS
-                    core::ptr::write_unaligned(out.add(12) as *mut i32, SCM_RIGHTS);
-                    // fd array
-                    for (i, &new_fd) in new_fds.iter().enumerate() {
-                        core::ptr::write_unaligned(
-                            out.add(CMSGHDR_SIZE + i * 4) as *mut i32,
-                            new_fd,
-                        );
+                    let mut control_message: Vec<u8> = Vec::with_capacity(needed);
+                    control_message.extend_from_slice(&(needed as u64).to_ne_bytes()); // cmsg_len
+                    control_message.extend_from_slice(&SOL_SOCKET.to_ne_bytes());      // cmsg_level
+                    control_message.extend_from_slice(&SCM_RIGHTS.to_ne_bytes());      // cmsg_type
+                    for new_fd in &new_fds {
+                        control_message.extend_from_slice(&new_fd.to_ne_bytes());
+                    }
+                    if let Err(error) = copy_to_user(control_ptr as *mut u8, &control_message) {
+                        return error;
                     }
                     // Update msg_controllen to actual bytes written.
-                    core::ptr::write_unaligned(
-                        (msg as *mut u8).add(40) as *mut u64,
-                        needed as u64,
-                    );
+                    if let Err(error) = put_user(controllen_ptr, needed as u64) {
+                        return error;
+                    }
                 }
-            } else {
-                // No space for ancillary data — set controllen to 0.
-                core::ptr::write_unaligned(
-                    (msg as *mut u8).add(40) as *mut u64,
-                    0u64,
-                );
+            } else if let Err(error) = put_user(controllen_ptr, 0u64) {
+                // No space for ancillary data — controllen is set to 0.
+                return error;
             }
         }
-    } else {
-        // No ancillary data — clear controllen.
-        if validate_user_pointer(msg_ptr + 40, 8) {
-            core::ptr::write_unaligned(
-                (msg as *mut u8).add(40) as *mut u64,
-                0u64,
-            );
-        }
+    } else if let Err(error) = put_user(controllen_ptr, 0u64) {
+        // No ancillary data — controllen is cleared.
+        return error;
     }
 
     bytes_read
+}
+
+/// `sizeof(struct msghdr)` on AArch64 Linux (layout above `sys_sendmsg`).
+const MSGHDR_SIZE: usize = 56;
+/// `sizeof(struct iovec)` = 16: `void *iov_base; size_t iov_len;`.
+const IOVEC_SIZE: usize = 16;
+
+fn read_u64_at(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+fn read_i32_at(bytes: &[u8], offset: usize) -> i32 {
+    i32::from_ne_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+/// Copy a user `struct iovec` array of `count` entries into a kernel buffer.
+unsafe fn copy_iovec_array_from_user(iov_ptr: u64, count: usize) -> Result<Vec<u8>, i64> {
+    const EFAULT: i64 = -14;
+    let length = count.checked_mul(IOVEC_SIZE).ok_or(EFAULT)?;
+    if !crate::systemcalls::validate_user_pointer(iov_ptr, length) {
+        return Err(EFAULT);
+    }
+    crate::systemcalls::copy_bytes_from_user(iov_ptr as *const u8, length)
 }

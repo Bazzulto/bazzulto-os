@@ -217,6 +217,8 @@ pub mod numbers {
     pub const BPM_REGISTER:     u64 = 167;  // sys_register_permissiond
     pub const BPM_READ_REQUEST: u64 = 168;  // permissiond reads next request
     pub const BPM_RESPOND:      u64 = 169;  // permissiond submits decision
+    pub const UTIMENSAT:        u64 = 170;
+    pub const SETHOSTNAME:      u64 = 171;
 }
 
 use numbers::*;
@@ -226,6 +228,12 @@ use numbers::*;
 // ---------------------------------------------------------------------------
 
 mod process;
+pub(crate) use process::kill_current_process;
+
+/// Deliver one pending signal to the current process before it returns to EL0.
+pub(crate) unsafe fn deliver_pending_signals(frame: *mut ExceptionFrame) {
+    signals::deliver_pending_signals(frame);
+}
 mod io;
 mod memory;
 mod signals;
@@ -246,9 +254,11 @@ use self::memory::*;
 use self::signals::*;
 use self::time::*;
 use self::scheduler::*;
-// Re-export terminal_foreground_pgid for external callers (e.g., drivers/tty.rs).
-pub use self::scheduler::terminal_foreground_pgid;
+// Terminal job control, used by drivers/tty.rs.
+pub use self::scheduler::{session_has_terminal, terminal_foreground_pgid, terminal_read_check};
 use self::vfs::*;
+// Named sockets are created by ipc/socket.rs through the same path as FIFOs.
+pub(crate) use self::vfs::{make_special_node, resolve_to_absolute};
 use self::terminal::*;
 use self::threads::*;
 use self::identity::*;
@@ -263,6 +273,7 @@ const EPERM:    i64 = -1;
 const ENOENT:   i64 = -2;
 const ESRCH:    i64 = -3;
 const EINTR:    i64 = -4;
+const E2BIG:    i64 = -7;
 const ENOEXEC:  i64 = -8;
 const EBADF:    i64 = -9;
 const ECHILD:   i64 = -10;
@@ -270,11 +281,14 @@ const EAGAIN:   i64 = -11;
 const ENOMEM:   i64 = -12;
 const EACCES:   i64 = -13;
 const EFAULT:   i64 = -14;
+const EIO:      i64 = -5;
 const EEXIST:   i64 = -17;
 const ENOTDIR:  i64 = -20;
 const EINVAL:   i64 = -22;
 const EMFILE:   i64 = -24;
+const ENOTTY:   i64 = -25;
 const EPIPE:    i64 = -32;
+const ENAMETOOLONG: i64 = -36;
 const ENOSYS:   i64 = -38;
 const ESPIPE:   i64 = -29;
 
@@ -368,42 +382,6 @@ unsafe impl Sync for FutexTable {}
 static FUTEX_TABLE: FutexTable = FutexTable(UnsafeCell::new(BTreeMap::new()));
 
 // ---------------------------------------------------------------------------
-// SharedRegionTable — tracking for MAP_SHARED | MAP_ANONYMOUS regions
-// ---------------------------------------------------------------------------
-
-/// Metadata for a MAP_SHARED | MAP_ANONYMOUS mapping.
-///
-/// On fork(), regions present in this table are mapped directly into both
-/// parent and child with the same physical pages (no CoW), so writes by one
-/// process are immediately visible to the other.
-///
-/// `phys_base` is a placeholder; actual physical frames are tracked by the
-/// process page table.  The table is used here only to identify which virtual
-/// address ranges are shared so the fork path can skip CoW marking.
-pub struct SharedRegion {
-    /// Physical base address of the first page (informational; may be 0).
-    pub phys_base: u64,
-    /// Number of 4 KiB pages in the region.
-    pub page_count: usize,
-    /// Number of processes currently mapping this region.
-    pub reference_count: u32,
-}
-
-struct SharedRegionTable(UnsafeCell<BTreeMap<u64, SharedRegion>>);
-
-// SAFETY: Single-core, IRQs disabled during kernel operations.
-unsafe impl Sync for SharedRegionTable {}
-
-static SHARED_REGION_TABLE: SharedRegionTable =
-    SharedRegionTable(UnsafeCell::new(BTreeMap::new()));
-
-/// Return true if `virtual_address` is the base of a MAP_SHARED | MAP_ANONYMOUS region.
-pub fn is_shared_anonymous_region(virtual_address: u64) -> bool {
-    let table = unsafe { &*SHARED_REGION_TABLE.0.get() };
-    table.contains_key(&virtual_address)
-}
-
-// ---------------------------------------------------------------------------
 // User pointer validation
 // ---------------------------------------------------------------------------
 
@@ -415,9 +393,10 @@ pub fn is_shared_anonymous_region(virtual_address: u64) -> bool {
 ///   2. `ptr + len` does not overflow u64.
 ///   3. `ptr + len <= USER_ADDR_LIMIT` (2^48 on AArch64 with T0SZ=16).
 ///
-/// This does NOT verify that the pages are mapped — that is enforced by the
-/// hardware MMU. Its purpose is to reject clearly invalid pointers before
-/// dereferencing them in the kernel.
+/// This does NOT verify that the pages are mapped: another thread can unmap
+/// them at any moment. The copy routines below find out by trying, and turn
+/// a fault into EFAULT (`arch::arm64::user_access`). Never dereference a
+/// user pointer directly, even after this check.
 ///
 /// Reference: Linux arch/arm64/include/asm/uaccess.h `access_ok()`.
 #[inline]
@@ -431,96 +410,131 @@ pub(crate) fn validate_user_pointer(ptr: u64, len: usize) -> bool {
 
 /// Copy `kernel_dst.len()` bytes from user address `user_src` into `kernel_dst`.
 ///
-/// Returns `Ok(())` on success or `Err(EFAULT)` if the pointer range is invalid.
-///
-/// This is the canonical way to read user memory from syscall handlers.
-/// All direct `core::slice::from_raw_parts(user_ptr, len)` patterns should be
-/// replaced with this function for consistency and security.
+/// Returns `Err(EFAULT)` if the range is outside user space or a page in it
+/// is not readable by the process. Together with `copy_to_user` this is the
+/// only way the kernel reads or writes user memory; touches user memory, so
+/// it must not run inside `with_scheduler`.
 ///
 /// Reference: Linux `copy_from_user()` (arch/arm64/include/asm/uaccess.h).
-#[inline]
 pub(crate) unsafe fn copy_from_user(user_src: *const u8, kernel_dst: &mut [u8]) -> Result<(), i64> {
     let len = kernel_dst.len();
     if len == 0 {
         return Ok(());
     }
-    if !validate_user_pointer(user_src as u64, len) {
+    if !validate_user_pointer(user_src as u64, len)
+        || !crate::arch::arm64::user_access::copy_bytes_from_user(kernel_dst, user_src)
+    {
         return Err(EFAULT);
     }
-    let src_slice = core::slice::from_raw_parts(user_src, len);
-    kernel_dst.copy_from_slice(src_slice);
     Ok(())
 }
 
-/// Copy `kernel_src` bytes to user address `user_dst`.
+/// Copy `kernel_src` to user address `user_dst`.
 ///
-/// Returns `Ok(())` on success or `Err(EFAULT)` if the pointer range is invalid.
-///
-/// This is the canonical way to write to user memory from syscall handlers.
-/// All direct `core::slice::from_raw_parts_mut(user_ptr, len)` patterns should
-/// be replaced with this function for consistency and security.
+/// Returns `Err(EFAULT)` if the range is outside user space or a page in it
+/// is not writable by the process. Bytes before the faulting page may have
+/// been written already.
 ///
 /// Reference: Linux `copy_to_user()` (arch/arm64/include/asm/uaccess.h).
-#[inline]
 pub(crate) unsafe fn copy_to_user(user_dst: *mut u8, kernel_src: &[u8]) -> Result<(), i64> {
     let len = kernel_src.len();
     if len == 0 {
         return Ok(());
     }
-    if !validate_user_pointer(user_dst as u64, len) {
+    if !validate_user_pointer(user_dst as u64, len)
+        || !crate::arch::arm64::user_access::copy_bytes_to_user(user_dst, kernel_src)
+    {
         return Err(EFAULT);
     }
-    let dst_slice = core::slice::from_raw_parts_mut(user_dst, len);
-    dst_slice.copy_from_slice(kernel_src);
     Ok(())
 }
 
 /// Read a single value of type T from user address space.
 ///
-/// Returns `Ok(value)` or `Err(EFAULT)` if the pointer is invalid.
-#[inline]
+/// `T` must be plain data that is valid for every bit pattern (integers,
+/// `#[repr(C)]` structs of integers): the bytes come from the process.
 pub(crate) unsafe fn get_user<T: Copy>(user_ptr: *const T) -> Result<T, i64> {
-    if !validate_user_pointer(user_ptr as u64, core::mem::size_of::<T>()) {
-        return Err(EFAULT);
-    }
-    Ok(core::ptr::read_volatile(user_ptr))
+    let mut value = core::mem::MaybeUninit::<T>::uninit();
+    let bytes = core::slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, core::mem::size_of::<T>());
+    copy_from_user(user_ptr as *const u8, bytes)?;
+    Ok(value.assume_init())
 }
 
 /// Write a single value of type T to user address space.
-///
-/// Returns `Ok(())` or `Err(EFAULT)` if the pointer is invalid.
-#[inline]
 pub(crate) unsafe fn put_user<T: Copy>(user_ptr: *mut T, value: T) -> Result<(), i64> {
-    if !validate_user_pointer(user_ptr as u64, core::mem::size_of::<T>()) {
-        return Err(EFAULT);
-    }
-    core::ptr::write_volatile(user_ptr, value);
-    Ok(())
+    let bytes = core::slice::from_raw_parts(&value as *const T as *const u8, core::mem::size_of::<T>());
+    copy_to_user(user_ptr as *mut u8, bytes)
 }
 
-/// Copy a NUL-terminated string from user address space into `buf`.
+/// Copy `length` bytes from user memory into a new heap buffer (the source
+/// of a `write`, a socket message, ...). ENOMEM when the heap is exhausted.
+pub(crate) unsafe fn copy_bytes_from_user(user_src: *const u8, length: usize) -> Result<alloc::vec::Vec<u8>, i64> {
+    if !validate_user_pointer(user_src as u64, length) && length != 0 {
+        return Err(EFAULT);
+    }
+    let mut buffer = alloc::vec::Vec::new();
+    buffer.try_reserve_exact(length).map_err(|_| ENOMEM)?;
+    buffer.resize(length, 0);
+    copy_from_user(user_src, &mut buffer)?;
+    Ok(buffer)
+}
+
+/// A zeroed heap buffer for data on its way to user memory (the target of
+/// a `read`): fill it, then `copy_to_user`. Checks the user range first so
+/// that a bad pointer fails before any data is consumed.
+pub(crate) unsafe fn bounce_buffer_for_user(user_dst: *mut u8, length: usize) -> Result<alloc::vec::Vec<u8>, i64> {
+    if !validate_user_pointer(user_dst as u64, length) && length != 0 {
+        return Err(EFAULT);
+    }
+    let mut buffer = alloc::vec::Vec::new();
+    buffer.try_reserve_exact(length).map_err(|_| ENOMEM)?;
+    buffer.resize(length, 0);
+    Ok(buffer)
+}
+
+/// Longest path a syscall accepts, NUL included (POSIX.1-2017 <limits.h>, Linux value).
+const PATH_MAX: usize = 4096;
+
+/// Copy a NUL-terminated string from user space onto the kernel heap, at
+/// most `limit` bytes before the NUL. Returns the bytes before the NUL.
 ///
-/// Returns `Some(len)` where `len` is the number of bytes written to `buf`
-/// (not counting the NUL terminator), or `None` if the pointer is invalid
-/// or the string exceeds 511 bytes.
-pub(crate) unsafe fn copy_user_cstr(ptr: *const u8, buf: &mut [u8; 512]) -> Option<usize> {
-    const PAGE_SIZE: u64 = 4096;
-    if (ptr as u64) < PAGE_SIZE || (ptr as u64) >= crate::process::USER_ADDR_LIMIT {
-        return None;
+/// Reads up to the end of one page at a time: a string that ends just
+/// before an unmapped page is valid, so the copy must not read past it.
+pub(crate) unsafe fn copy_string_from_user(ptr: *const u8, limit: usize) -> Result<alloc::vec::Vec<u8>, i64> {
+    const PAGE_SIZE: usize = 4096;
+    if !validate_user_pointer(ptr as u64, 1) {
+        return Err(EFAULT);
     }
-    let mut i = 0usize;
+    let mut string = alloc::vec::Vec::new();
+    string.try_reserve_exact(limit.min(PATH_MAX)).map_err(|_| ENOMEM)?;
+    let mut chunk = [0u8; 256];
     loop {
-        if i >= 511 {
-            return None;
+        if string.len() >= limit {
+            return Err(ENAMETOOLONG);
         }
-        let byte = core::ptr::read_volatile(ptr.add(i));
-        if byte == 0 {
-            buf[i] = 0;
-            return Some(i);
+        let address = ptr as usize + string.len();
+        let to_page_end = PAGE_SIZE - address % PAGE_SIZE;
+        let length = to_page_end.min(chunk.len()).min(limit - string.len());
+        copy_from_user(address as *const u8, &mut chunk[..length])?;
+        if let Some(nul) = chunk[..length].iter().position(|&byte| byte == 0) {
+            string.try_reserve(nul).map_err(|_| ENOMEM)?;
+            string.extend_from_slice(&chunk[..nul]);
+            return Ok(string);
         }
-        buf[i] = byte;
-        i += 1;
+        string.try_reserve(length).map_err(|_| ENOMEM)?;
+        string.extend_from_slice(&chunk[..length]);
     }
+}
+
+/// Copy a NUL-terminated path from user space onto the kernel heap.
+///
+/// Returns the bytes before the NUL. EFAULT for a pointer outside user space
+/// or an unreadable page, ENAMETOOLONG when no NUL is found within PATH_MAX
+/// bytes, ENOMEM when the heap is exhausted (fallible reserve: the
+/// infallible path panics on OOM). Touches user memory, so it must not run
+/// inside `with_scheduler`.
+pub(crate) unsafe fn copy_path_from_user(ptr: *const u8) -> Result<alloc::vec::Vec<u8>, i64> {
+    copy_string_from_user(ptr, PATH_MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -540,16 +554,6 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
     let arg3 = unsafe { (*frame).x[3] };
     let arg4 = unsafe { (*frame).x[4] };
     let arg5 = unsafe { (*frame).x[5] };
-
-    // Increment per-process kernel time counter.  Each syscall counts as one
-    // tick regardless of actual duration.  Used by getrusage() ru_stime.
-    unsafe {
-        crate::scheduler::with_scheduler(|scheduler| {
-            if let Some(process) = scheduler.current_process_mut() {
-                process.sys_time_ticks = process.sys_time_ticks.saturating_add(1);
-            }
-        });
-    }
 
     let return_value: i64 = unsafe {
         match syscall_number {
@@ -697,7 +701,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             PIPE2            => posix_abi::sys_pipe2(arg0 as *mut i32, arg1 as i32),
             DUP3             => posix_abi::sys_dup3(arg0 as i32, arg1 as i32, arg2 as i32),
             FCNTL            => posix_abi::sys_fcntl(arg0 as i32, arg1 as i32, arg2),
-            MPROTECT         => posix_abi::sys_mprotect(arg0, arg1 as usize, arg2 as i32),
+            MPROTECT         => memory::sys_mprotect(arg0, arg1 as usize, arg2 as i32),
             ACCESS           => posix_abi::sys_access(arg0 as *const u8, arg1 as i32),
             READLINK         => posix_abi::sys_readlink(arg0 as *const u8, arg1 as *mut u8, arg2 as usize),
             CLOCK_NANOSLEEP  => posix_abi::sys_clock_nanosleep(arg0 as i32, arg1 as i32, arg2 as *const u64, arg3 as *mut u64),
@@ -741,6 +745,8 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             BPM_REGISTER     => bpm::sys_register_permissiond(),
             BPM_READ_REQUEST => bpm::sys_bpm_read_request(arg0 as *mut u8, arg1 as usize),
             BPM_RESPOND      => bpm::sys_bpm_respond(arg0 as u32, arg1 as u32, arg2 as *const u8, arg3 as usize),
+            UTIMENSAT        => identity::sys_utimensat(arg0 as i32, arg1 as *const u8, arg2 as *const u64, arg3 as i32),
+            SETHOSTNAME      => sys_sethostname(arg0 as *const u8, arg1 as usize),
             _          => ENOSYS,
         }
     };
@@ -754,5 +760,53 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
     }
 
     // Deliver any pending signals to the current process before returning to user.
-    unsafe { signals::deliver_pending_signals(frame) };
+    let elr = unsafe { (*frame).elr };
+    let stopped = unsafe { signals::deliver_pending_signals(frame) };
+
+    // A call cut short only to stop the process runs again once it is
+    // continued, as Linux does with ERESTARTSYS when no handler ran: point ELR
+    // back at the 4-byte SVC and give it its first argument again.
+    if return_value == EINTR && stopped && unsafe { (*frame).elr } == elr {
+        unsafe {
+            (*frame).elr = elr - 4;
+            (*frame).x[0] = arg0;
+        }
+    }
+}
+
+/// `st_dev` of an inode: distinguishes the mounted volumes, since inode
+/// numbers are only unique inside one of them.
+fn device_number(inode: &dyn crate::fs::Inode) -> u64 {
+    inode.btrfs_identity().map_or(0, |(volume, _)| (volume as u64 >> 4) & 0xffff_ffff)
+}
+
+/// Store times at `out[offset..]` as consecutive (seconds, nanoseconds)
+/// pairs of 64-bit words.
+fn write_stat_times(out: &mut [u8], offset: usize, times: &[crate::fs::FileTime]) {
+    for (index, &(seconds, nanoseconds)) in times.iter().enumerate() {
+        let at = offset + index * 16;
+        out[at..at + 8].copy_from_slice(&seconds.to_le_bytes());
+        out[at + 8..at + 16].copy_from_slice(&(nanoseconds as u64).to_le_bytes());
+    }
+}
+
+/// POSIX permission check of the calling process against an inode's stat.
+pub(super) unsafe fn current_process_may(stat: &crate::fs::InodeStat, access: u32) -> bool {
+    crate::scheduler::with_scheduler(|scheduler| match scheduler.current_process() {
+        Some(process) => crate::fs::vfs_check_access(
+            stat, process.euid, process.egid,
+            &process.supplemental_groups, process.ngroups, access,
+        ).is_ok(),
+        None => true,
+    })
+}
+
+/// Make the calling process the owner of an inode it has just created.
+pub(super) unsafe fn give_to_current_process(inode: &dyn crate::fs::Inode) {
+    let owner = crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process().map(|process| (process.euid, process.egid))
+    });
+    if let Some((uid, gid)) = owner {
+        let _ = inode.set_owner(uid, gid);
+    }
 }

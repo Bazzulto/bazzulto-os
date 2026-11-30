@@ -98,7 +98,10 @@ pub(super) unsafe fn sys_futex(
     match operation & 0x7F { // mask off FUTEX_PRIVATE_FLAG (0x80)
         FUTEX_WAIT => {
             // Read the current value at uaddr.
-            let current_value = *(uaddr as *const u32);
+            let current_value = match get_user(uaddr as *const u32) {
+                Ok(current_value) => current_value,
+                Err(error) => return error,
+            };
             if current_value != value {
                 // Value changed before we could sleep — report and let caller retry.
                 return EAGAIN;
@@ -181,7 +184,8 @@ pub(super) unsafe fn sys_epoll_create1(_flags: i32) -> i64 {
     let mut guard = fd_table_arc.lock();
     let descriptor = crate::fs::vfs::FileDescriptor::InoFile {
         inode: epoll_instance,
-        position: 0,
+        position: crate::fs::vfs::FileOffset::new(0),
+        directory_path: None,
     };
     let new_fd = guard.install(descriptor);
     if new_fd < 0 { EMFILE as i64 } else { new_fd as i64 }
@@ -210,10 +214,10 @@ pub(super) unsafe fn sys_epoll_ctl(epfd: i32, operation: i32, watched_fd: i32, e
         if !validate_user_pointer(event_ptr, core::mem::size_of::<crate::fs::epoll::EpollEvent>()) {
             return EINVAL;
         }
-        // SAFETY: event_ptr is validated above.
-        let raw_event = core::ptr::read_unaligned(
-            event_ptr as *const crate::fs::epoll::EpollEvent,
-        );
+        let raw_event = match get_user(event_ptr as *const crate::fs::epoll::EpollEvent) {
+            Ok(event) => event,
+            Err(error) => return error,
+        };
         (raw_event.events, raw_event.data)
     };
 
@@ -330,13 +334,11 @@ pub(super) unsafe fn sys_epoll_wait(
 
         if ready_count > 0 {
             // Copy ready events to the user buffer.
-            let output_ptr = events_ptr as *mut crate::fs::epoll::EpollEvent;
-            for event_index in 0..ready_count {
-                // SAFETY: events_ptr is validated; index within bounds.
-                core::ptr::write_unaligned(
-                    output_ptr.add(event_index),
-                    core::ptr::read_unaligned(&event_buffer[event_index]),
-                );
+            let ready_bytes = core::slice::from_raw_parts(
+                event_buffer.as_ptr() as *const u8, ready_count * event_size,
+            );
+            if let Err(error) = copy_to_user(events_ptr as *mut u8, ready_bytes) {
+                return error;
             }
             return ready_count as i64;
         }
@@ -431,15 +433,18 @@ pub(super) unsafe fn sys_framebuffer_map(out: *mut u64) -> i64 {
     }
 
     // Write descriptor to user buffer.
-    let out_slice = core::slice::from_raw_parts_mut(out, 8);
-    out_slice[0] = mapped_va as u64;
-    out_slice[1] = info.width;
-    out_slice[2] = info.height;
-    out_slice[3] = info.stride;
-    out_slice[4] = info.bpp as u64;
-    out_slice[5] = ((info.red_mask_size   as u64) << 8) | info.red_mask_shift   as u64;
-    out_slice[6] = ((info.green_mask_size as u64) << 8) | info.green_mask_shift as u64;
-    out_slice[7] = ((info.blue_mask_size  as u64) << 8) | info.blue_mask_shift  as u64;
-
-    0
+    let descriptor: [u64; 8] = [
+        mapped_va as u64,
+        info.width,
+        info.height,
+        info.stride,
+        info.bpp as u64,
+        ((info.red_mask_size   as u64) << 8) | info.red_mask_shift   as u64,
+        ((info.green_mask_size as u64) << 8) | info.green_mask_shift as u64,
+        ((info.blue_mask_size  as u64) << 8) | info.blue_mask_shift  as u64,
+    ];
+    match put_user(out as *mut [u64; 8], descriptor) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }

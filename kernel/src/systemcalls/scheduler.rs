@@ -2,22 +2,87 @@
 //
 // Syscalls: nice, getpriority, setpriority, getrlimit, setrlimit,
 //           getpgrp, setpgid, getsid, setsid, tcgetpgrp, tcsetpgrp
-// Public:   terminal_foreground_pgid
+// Public:   terminal_foreground_pgid, terminal_read_check
 
 use super::*;
+use core::sync::atomic::{AtomicU32, Ordering};
 
-/// Kernel-global foreground process group ID for the terminal.
-///
-/// Set by `tcsetpgrp()`; read by `tcgetpgrp()` and used by the TTY driver
-/// to route SIGINT/SIGTSTP to the foreground group.
-///
-/// Initial value 0 = no foreground group set.
-static TERMINAL_FOREGROUND_PGID: core::sync::atomic::AtomicU32 =
-    core::sync::atomic::AtomicU32::new(0);
+/// Foreground process group of the terminal, set by `tcsetpgrp()`; 0 until
+/// the first call. TTY input and Ctrl-C / Ctrl-Z / Ctrl-\ go to this group.
+static TERMINAL_FOREGROUND_PGID: AtomicU32 = AtomicU32::new(0);
+
+/// Session that set the foreground group: the terminal is the controlling
+/// terminal of this session only, so other sessions (services such as
+/// permissiond) read it without job-control checks.
+static TERMINAL_SESSION_ID: AtomicU32 = AtomicU32::new(0);
 
 /// Return the foreground process group ID for the terminal.
 pub fn terminal_foreground_pgid() -> u32 {
-    TERMINAL_FOREGROUND_PGID.load(core::sync::atomic::Ordering::Relaxed)
+    TERMINAL_FOREGROUND_PGID.load(Ordering::Relaxed)
+}
+
+/// Whether a process of session `session_id` has the terminal as its
+/// controlling terminal, so a person may be sitting at it. Background jobs
+/// of the shell's session count; services that `spawn` started each lead a
+/// session of their own and do not. Nothing has a terminal until the shell
+/// first calls `tcsetpgrp`.
+pub fn session_has_terminal(session_id: u32) -> bool {
+    let terminal_session = TERMINAL_SESSION_ID.load(Ordering::Relaxed);
+    terminal_session != 0 && terminal_session == session_id
+}
+
+/// Job-control check before a read of the terminal: 0 lets the read go on.
+/// A background process of the terminal's session gets SIGTTIN for its group
+/// and EINTR (the read runs again once the group is continued), or EIO when
+/// it ignores or blocks SIGTTIN.
+///
+/// Reference: POSIX.1-2017 §11.1.4 "Terminal Access Control".
+pub fn terminal_read_check() -> i64 {
+    const SIGTTIN: u8 = 21;
+    const EIO: i64 = -5;
+    let foreground_pgid = terminal_foreground_pgid();
+    let session_id = TERMINAL_SESSION_ID.load(Ordering::Relaxed);
+    unsafe {
+        crate::scheduler::with_scheduler(|scheduler| {
+            let (pgid, sid, ignores_sigttin) = match scheduler.current_process() {
+                Some(process) => (
+                    process.pgid,
+                    process.sid,
+                    process.signal_mask & (1 << SIGTTIN) != 0
+                        || matches!(process.signal_handlers[SIGTTIN as usize],
+                                    crate::process::SignalAction::Ignore),
+                ),
+                None => return 0,
+            };
+            if foreground_pgid == 0 || sid != session_id || pgid == foreground_pgid {
+                0
+            } else if ignores_sigttin {
+                EIO
+            } else {
+                scheduler.send_signal_to_group(pgid, SIGTTIN);
+                EINTR
+            }
+        })
+    }
+}
+
+/// Make `pgid` the terminal's foreground group. It must be a process group
+/// of the caller's session.
+///
+/// Reference: POSIX.1-2017 tcsetpgrp(3).
+pub(super) unsafe fn set_terminal_foreground_pgid(pgid: u32) -> i64 {
+    crate::scheduler::with_scheduler(|scheduler| {
+        let session_id = match scheduler.current_process() {
+            Some(process) => process.sid,
+            None => return ESRCH,
+        };
+        if !scheduler.processes().any(|process| process.pgid == pgid && process.sid == session_id) {
+            return EPERM;
+        }
+        TERMINAL_SESSION_ID.store(session_id, Ordering::Relaxed);
+        TERMINAL_FOREGROUND_PGID.store(pgid, Ordering::Relaxed);
+        0
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -105,11 +170,11 @@ pub(super) unsafe fn sys_getrlimit(resource: u32, rlim_ptr: *mut u64) -> i64 {
     });
 
     match limit_value {
-        Some(val) => {
-            *rlim_ptr         = val; // rlim_cur
-            *rlim_ptr.add(1)  = val; // rlim_max (same as soft)
-            0
-        }
+        // rlim_cur, rlim_max (same as soft).
+        Some(val) => match put_user(rlim_ptr as *mut [u64; 2], [val, val]) {
+            Ok(()) => 0,
+            Err(error) => error,
+        },
         None => EINVAL,
     }
 }
@@ -127,8 +192,11 @@ pub(super) unsafe fn sys_setrlimit(resource: u32, rlim_ptr: *const u64) -> i64 {
         return EINVAL;
     }
     // Read soft limit (rlim_cur) at offset 0; hard limit (rlim_max) at offset 8.
-    let rlim_cur = *rlim_ptr;
-    let _rlim_max = *rlim_ptr.add(1); // hard limit — accepted but ignored for now
+    // The hard limit (rlim_max) is accepted but ignored for now.
+    let [rlim_cur, _rlim_max] = match get_user(rlim_ptr as *const [u64; 2]) {
+        Ok(limits) => limits,
+        Err(error) => return error,
+    };
 
     crate::scheduler::with_scheduler(|scheduler| {
         if let Some(process) = scheduler.current_process_mut() {
@@ -241,20 +309,18 @@ pub(super) unsafe fn sys_setsid() -> i64 {
 // ---------------------------------------------------------------------------
 // sys_tcgetpgrp / sys_tcsetpgrp — terminal foreground process group
 //
-// Simplified: we maintain a single global foreground PGID per TTY.
-// The `fd` argument is accepted but ignored (single TTY).
+// There is a single terminal, so the `fd` argument is not consulted.
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_tcgetpgrp(_fd: i32) -> i64 {
-    TERMINAL_FOREGROUND_PGID.load(core::sync::atomic::Ordering::Relaxed) as i64
+    terminal_foreground_pgid() as i64
 }
 
 pub(super) unsafe fn sys_tcsetpgrp(_fd: i32, pgid: i32) -> i64 {
     if pgid <= 0 {
         return EINVAL;
     }
-    TERMINAL_FOREGROUND_PGID.store(pgid as u32, core::sync::atomic::Ordering::Relaxed);
-    0
+    set_terminal_foreground_pgid(pgid as u32)
 }
 
 // ---------------------------------------------------------------------------

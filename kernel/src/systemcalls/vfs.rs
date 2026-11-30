@@ -2,7 +2,7 @@
 //
 // Syscalls: chdir, getcwd, umask, mkdir, rmdir, rename, getdents64,
 //           truncate_fd, fsync, mkfifo, mount, getmounts
-// Helpers:  copy_user_path, normalize_cwd_path, resolve_to_absolute
+// Helpers:  resolve_to_absolute, change_working_directory, follow_renamed_directory
 
 use super::*;
 
@@ -34,62 +34,46 @@ const POLLNVAL: u16 = 0x0020;
 // Phase 9 — VFS syscalls
 // ---------------------------------------------------------------------------
 
-/// Helper: copy a user-supplied path into a kernel buffer.
-///
-/// Returns `None` if the pointer is invalid or the bytes are not valid UTF-8.
-pub(super) unsafe fn copy_user_path<'a>(
-    name_ptr: *const u8,
-    name_len: usize,
-    buf: &'a mut [u8; 512],
-) -> Option<&'a str> {
-    if !validate_user_pointer(name_ptr as u64, name_len) || name_len > 511 {
-        return None;
-    }
-    core::ptr::copy_nonoverlapping(name_ptr, buf.as_mut_ptr(), name_len);
-    buf[name_len] = 0;
-    core::str::from_utf8(&buf[..name_len]).ok()
-}
-
 // ---------------------------------------------------------------------------
 // sys_chdir — change working directory
+//
+// The working directory is the path string `Process::cwd_path` and nothing
+// else (see its comment). chdir resolves the new path exactly the way every
+// other system call will resolve a relative path afterwards, through
+// `resolve_to_absolute` and the mount table, so a directory chdir accepts is
+// the directory that `open`, `mkdir`, `rename` and `chmod` then use.
+//
+// The path stored is the canonical one the walk produced: no `.`, `..` or
+// symbolic links. chdir is physical, as POSIX requires of the system call
+// (the shell's `cd -L` is a shell feature; Bazzulto's sh does `cd -P`).
+// So `cd link; cd ..` lands in the parent of the link's target.
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_chdir(path_ptr: *const u8) -> i64 {
-    let mut buf = [0u8; 512];
-    let path_len = match copy_user_cstr(path_ptr, &mut buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let buf = match copy_path_from_user(path_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let path = match core::str::from_utf8(&buf[..path_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
-
-    // Resolve path to inode.
-    let cwd_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process().and_then(|p| p.cwd.clone())
-    });
-    let inode = match crate::fs::vfs_resolve(path, cwd_arc.as_ref()) {
-        Ok(inode) => inode,
+    let path_text = crate::fs::decode_name_bytes(&buf);
+    let (canonical_path, inode) = match crate::fs::vfs_resolve_with_path(&resolve_to_absolute(path_text.as_str())) {
+        Ok(found) => found,
         Err(err) => return err.to_errno(),
     };
+    change_working_directory(canonical_path, &inode)
+}
 
+/// Make the directory `inode`, whose canonical path is `canonical_path`,
+/// the working directory of the current process (chdir, fchdir).
+pub(super) unsafe fn change_working_directory(
+    canonical_path: alloc::string::String,
+    inode: &alloc::sync::Arc<dyn crate::fs::Inode>,
+) -> i64 {
     if inode.inode_type() != crate::fs::InodeType::Directory {
         return -20; // ENOTDIR
     }
-
     crate::scheduler::with_scheduler(|scheduler| {
         if let Some(process) = scheduler.current_process_mut() {
-            process.cwd = Some(inode);
-            // Update stored path string.
-            if path.starts_with('/') {
-                // Absolute path — normalize and store directly.
-                process.cwd_path = normalize_cwd_path(path);
-            } else {
-                // Relative path — append to current cwd_path.
-                let base = process.cwd_path.clone();
-                process.cwd_path = normalize_cwd_path(&alloc::format!("{}/{}", base.trim_end_matches('/'), path));
-            }
+            process.cwd_path = canonical_path;
             0
         } else {
             ESRCH
@@ -97,50 +81,91 @@ pub(super) unsafe fn sys_chdir(path_ptr: *const u8) -> i64 {
     })
 }
 
-/// Normalize an absolute path string: collapse `//`, `/./`, and `/../`.
-/// Always returns an absolute path starting with `/`.
-pub(super) fn normalize_cwd_path(path: &str) -> alloc::string::String {
-    let mut components: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
-    for component in path.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => { components.pop(); }
-            other => components.push(other),
-        }
+/// Turn a user path into an absolute path for the mount table: a relative
+/// path is put after the process's `cwd_path`.
+///
+/// The result is also made canonical as far as it exists: every component
+/// but the last is resolved physically (`vfs_resolve_parent_with_path`), so
+/// callers that compare the text (`/dev/ptmx`, kernel-exec-only paths, the
+/// Binary Permission Model) see one spelling for one file. The last
+/// component is kept as written, which is what lstat, readlink, rename,
+/// unlink and create need. When the walk fails, the joined text is returned
+/// unchanged, `..` included, so that the caller's own resolution fails with
+/// the same error. Folding `..` as text here would make `missing/..`
+/// succeed.
+pub(crate) fn resolve_to_absolute(path: &str) -> alloc::string::String {
+    let joined = if path.starts_with('/') {
+        alloc::string::String::from(path)
+    } else {
+        let cwd = unsafe { crate::scheduler::with_scheduler(|scheduler| {
+            scheduler.current_process()
+                .map(|p| p.cwd_path.clone())
+                .unwrap_or_else(|| alloc::string::String::from("/"))
+        }) };
+        alloc::format!("{}/{}", cwd.trim_end_matches('/'), path)
+    };
+    match unsafe { crate::fs::vfs_resolve_parent_with_path(&joined) } {
+        Ok((_, parent_path, name)) => join_path(&parent_path, &name),
+        Err(_) => joined,
     }
-    if components.is_empty() {
-        return alloc::string::String::from("/");
-    }
-    let mut result = alloc::string::String::from("/");
-    result.push_str(&components.join("/"));
-    result
 }
 
-/// Resolve `path` to an absolute path.
-///
-/// - If `path` starts with `/` it is returned unchanged (already absolute).
-/// - Otherwise the process's `cwd_path` is prepended, then `normalize_cwd_path`
-///   is applied to collapse `.`, `..`, and double slashes.
-///
-/// The returned `String` is always absolute (starts with `/`).
-pub(super) fn resolve_to_absolute(path: &str) -> alloc::string::String {
-    if path.starts_with('/') {
-        return normalize_cwd_path(path);
+/// `parent/name`, where the name `"."` stands for the parent itself (how
+/// `vfs_resolve_parent_with_path` reports `/` and mount points).
+fn join_path(parent_path: &str, name: &str) -> alloc::string::String {
+    if name == "." {
+        alloc::string::String::from(parent_path)
+    } else if parent_path == "/" {
+        alloc::format!("/{}", name)
+    } else {
+        alloc::format!("{}/{}", parent_path, name)
     }
-    let cwd = unsafe { crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| p.cwd_path.clone())
-            .unwrap_or_else(|| alloc::string::String::from("/"))
-    }) };
-    normalize_cwd_path(&alloc::format!("{}/{}", cwd.trim_end_matches('/'), path))
+}
+
+/// After the directory at canonical path `old_path` was renamed to
+/// `new_path`, rewrite every path that went through it: the working
+/// directory of every process and the path remembered by every open
+/// directory (`FileDescriptor::InoFile::directory_path`). Without this a
+/// process inside the directory, or holding it open for fchdir, would keep
+/// the old name, which no longer exists or is now another file. POSIX:
+/// the working directory and an open directory follow the directory.
+///
+/// Threads of one process share a descriptor table, so each table is
+/// rewritten once (a second pass could rewrite a path twice when the new
+/// name starts with the old one).
+unsafe fn follow_renamed_directory(old_path: &str, new_path: &str) {
+    let rename_in = |path: &mut alloc::string::String| {
+        let below = path.len() > old_path.len()
+            && path.starts_with(old_path)
+            && path.as_bytes()[old_path.len()] == b'/';
+        if path.as_str() == old_path || below {
+            *path = alloc::format!("{}{}", new_path, &path[old_path.len()..]);
+        }
+    };
+    crate::scheduler::with_scheduler(|scheduler| {
+        let mut tables_done: alloc::vec::Vec<*const ()> = alloc::vec::Vec::new();
+        for process in scheduler.processes_mut() {
+            rename_in(&mut process.cwd_path);
+            let table = &process.file_descriptor_table;
+            let table_address = alloc::sync::Arc::as_ptr(table) as *const ();
+            if tables_done.contains(&table_address) {
+                continue;
+            }
+            tables_done.push(table_address);
+            table.lock().for_each_directory_path(|path| rename_in(path));
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
 // sys_getcwd — return working directory path
 
 pub(super) unsafe fn sys_getcwd(buf_ptr: *mut u8, buf_len: usize) -> i64 {
-    if !validate_user_pointer(buf_ptr as u64, buf_len) || buf_len == 0 {
+    if buf_len == 0 {
         return EINVAL;
+    }
+    if !validate_user_pointer(buf_ptr as u64, buf_len) {
+        return EFAULT;
     }
 
     let cwd_path = crate::scheduler::with_scheduler(|scheduler| {
@@ -149,12 +174,16 @@ pub(super) unsafe fn sys_getcwd(buf_ptr: *mut u8, buf_len: usize) -> i64 {
             .unwrap_or_else(|| alloc::string::String::from("/"))
     });
 
-    let path_bytes = cwd_path.as_bytes();
+    let path_bytes = crate::fs::encode_name_text(&cwd_path);
     // Write path bytes + NUL terminator into the user buffer.
     let copy_len = path_bytes.len().min(buf_len - 1);
-    core::ptr::copy_nonoverlapping(path_bytes.as_ptr(), buf_ptr, copy_len);
-    buf_ptr.add(copy_len).write(0); // NUL terminator
-    (copy_len + 1) as i64 // return length including NUL
+    let mut terminated = path_bytes;
+    terminated.truncate(copy_len);
+    terminated.push(0); // NUL terminator
+    match copy_to_user(buf_ptr, &terminated) {
+        Ok(()) => (copy_len + 1) as i64, // return length including NUL
+        Err(error) => error,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,15 +219,12 @@ pub(super) unsafe fn sys_umask(mask: u32) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_mkdir(path_ptr: *const u8, mode: u32) -> i64 {
-    let mut buf = [0u8; 512];
-    let path_len = match copy_user_cstr(path_ptr, &mut buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let buf = match copy_path_from_user(path_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let path_raw = match core::str::from_utf8(&buf[..path_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let path_raw_text = crate::fs::decode_name_bytes(&buf);
+    let path_raw = path_raw_text.as_str();
 
     let path_abs = resolve_to_absolute(path_raw);
     let path = path_abs.as_str();
@@ -233,6 +259,7 @@ pub(super) unsafe fn sys_mkdir(path_ptr: *const u8, mode: u32) -> i64 {
     match parent.mkdir(&dir_name) {
         Ok(inode) => {
             let _ = inode.set_mode(effective_mode);
+            super::give_to_current_process(&*inode);
             0
         }
         Err(err) => err.to_errno(),
@@ -244,17 +271,15 @@ pub(super) unsafe fn sys_mkdir(path_ptr: *const u8, mode: u32) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_rmdir(path_ptr: *const u8) -> i64 {
-    let mut buf = [0u8; 512];
-    let path_len = match copy_user_cstr(path_ptr, &mut buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let buf = match copy_path_from_user(path_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let path = match core::str::from_utf8(&buf[..path_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let path_text = crate::fs::decode_name_bytes(&buf);
+    let path = path_text.as_str();
 
-    let (parent, dir_name) = match crate::fs::vfs_resolve_parent(path) {
+    let path_abs = resolve_to_absolute(path);
+    let (parent, dir_name) = match crate::fs::vfs_resolve_parent(&path_abs) {
         Ok(pair) => pair,
         Err(err) => return err.to_errno(),
     };
@@ -282,6 +307,8 @@ pub(super) unsafe fn sys_rmdir(path_ptr: *const u8) -> i64 {
     if target.inode_type() != crate::fs::InodeType::Directory {
         return -20; // ENOTDIR
     }
+    // Held across the unlink, it would keep the directory as an orphan.
+    drop(target);
 
     match parent.unlink(&dir_name) {
         Ok(()) => 0,
@@ -297,30 +324,29 @@ pub(super) unsafe fn sys_rename(
     old_ptr: *const u8,
     new_ptr: *const u8,
 ) -> i64 {
-    let mut old_buf = [0u8; 512];
-    let mut new_buf = [0u8; 512];
-    let old_len = match copy_user_cstr(old_ptr, &mut old_buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let old_buf = match copy_path_from_user(old_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let old_path = match core::str::from_utf8(&old_buf[..old_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
+    let old_path_text = crate::fs::decode_name_bytes(&old_buf);
+    let old_path = old_path_text.as_str();
+    let new_buf = match copy_path_from_user(new_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let new_len = match copy_user_cstr(new_ptr, &mut new_buf) {
-        Some(l) => l,
-        None => return EINVAL,
-    };
-    let new_path = match core::str::from_utf8(&new_buf[..new_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let new_path_text = crate::fs::decode_name_bytes(&new_buf);
+    let new_path = new_path_text.as_str();
 
-    // Resolve source.
-    let source_inode = match crate::fs::vfs_resolve(old_path, None) {
+    let (old_path_abs, new_path_abs) = (resolve_to_absolute(old_path), resolve_to_absolute(new_path));
+    let (old_path, new_path) = (old_path_abs.as_str(), new_path_abs.as_str());
+
+    // Resolve source. A symbolic link is renamed itself, not its target.
+    let source_inode = match crate::fs::vfs_resolve_no_follow(old_path) {
         Ok(inode) => inode,
         Err(err) => return err.to_errno(),
     };
+
+    let is_directory = source_inode.inode_type() == crate::fs::InodeType::Directory;
 
     // Resolve source parent to unlink.
     let (old_parent, old_name) = match crate::fs::vfs_resolve_parent(old_path) {
@@ -334,16 +360,38 @@ pub(super) unsafe fn sys_rename(
         Err(err) => return err.to_errno(),
     };
 
-    // Link source inode at new location.
-    if let Err(err) = new_parent.link_child(&new_name, source_inode) {
-        return err.to_errno();
+    // POSIX rename(2): write and search permission on both directories.
+    let parent_access = crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EXECUTE;
+    if !super::current_process_may(&old_parent.stat(), parent_access)
+        || !super::current_process_may(&new_parent.stat(), parent_access)
+    {
+        return EACCES;
     }
 
-    // Unlink from old location.
-    match old_parent.unlink(&old_name) {
-        Ok(()) => 0,
-        Err(err) => err.to_errno(),
+    // One atomic step where the filesystem offers it (Btrfs); otherwise
+    // link at the new name, then unlink the old one.
+    match old_parent.rename_child(&old_name, &new_parent, &new_name) {
+        Ok(()) => {}
+        Err(crate::fs::FsError::NotSupported) => {
+            match new_parent.link_child(&new_name, source_inode) {
+                Ok(()) => {}
+                // The destination filesystem cannot take an inode of another one.
+                Err(crate::fs::FsError::NotSupported) => return -18, // EXDEV
+                Err(err) => return err.to_errno(),
+            }
+            if let Err(err) = old_parent.unlink(&old_name) {
+                return err.to_errno();
+            }
+        }
+        Err(err) => return err.to_errno(),
     }
+    // old_path and new_path are canonical up to their last name
+    // (resolve_to_absolute), which is how cwd_path and remembered
+    // directory paths spell them.
+    if is_directory {
+        follow_renamed_directory(old_path, new_path);
+    }
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -363,9 +411,11 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
     if fd < 0 {
         return EBADF;
     }
-    if !validate_user_pointer(buf_ptr as u64, buf_len) {
-        return EINVAL;
-    }
+    // Records are built in a kernel buffer and copied out at the end.
+    let mut records = match bounce_buffer_for_user(buf_ptr, buf_len) {
+        Ok(buffer) => buffer,
+        Err(error) => return error,
+    };
 
     // Get the inode and current position from the InoFile descriptor.
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
@@ -374,10 +424,10 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
     });
     let maybe = fd_table_arc.as_ref().and_then(|arc| {
         let guard = arc.lock();
-        if let Some(crate::fs::vfs::FileDescriptor::InoFile { inode, position }) =
+        if let Some(crate::fs::vfs::FileDescriptor::InoFile { inode, position, .. }) =
             guard.get(fd as usize)
         {
-            Some((inode.clone(), *position as usize))
+            Some((inode.clone(), position.get() as usize))
         } else {
             None
         }
@@ -400,9 +450,8 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
             Some(e) => e,
             None => break,
         };
-        index += 1;
 
-        let name_bytes = entry.name.as_bytes();
+        let name_bytes = crate::fs::encode_name_text(&entry.name);
         // Header: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) = 19 bytes.
         const HEADER_SIZE: usize = 19;
         let record_size = (HEADER_SIZE + name_bytes.len() + 1 + 7) & !7;
@@ -413,11 +462,12 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
             }
             break;
         }
+        index += 1;
 
-        let record_ptr = buf_ptr.add(written);
-        (record_ptr as *mut u64).write_unaligned(entry.inode_number);
-        (record_ptr.add(8) as *mut u64).write_unaligned(index as u64);
-        (record_ptr.add(16) as *mut u16).write_unaligned(record_size as u16);
+        let record = &mut records[written..written + record_size];
+        record[0..8].copy_from_slice(&entry.inode_number.to_le_bytes());
+        record[8..16].copy_from_slice(&(index as u64).to_le_bytes());
+        record[16..18].copy_from_slice(&(record_size as u16).to_le_bytes());
         let dtype: u8 = match entry.inode_type {
             crate::fs::InodeType::Directory   => 4,
             crate::fs::InodeType::RegularFile => 8,
@@ -427,11 +477,16 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
             // DT_LNK = 10 (Linux d_type value for symbolic links).
             crate::fs::InodeType::Symlink     => 10,
         };
-        record_ptr.add(18).write(dtype);
-        core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), record_ptr.add(19), name_bytes.len());
-        record_ptr.add(19 + name_bytes.len()).write(0);
+        record[18] = dtype;
+        record[19..19 + name_bytes.len()].copy_from_slice(&name_bytes);
+        record[19 + name_bytes.len()..].fill(0); // NUL and padding
 
         written += record_size;
+    }
+
+    // The position moves only once the records reached the caller.
+    if let Err(error) = copy_to_user(buf_ptr, &records[..written]) {
+        return error;
     }
 
     // Update position in the FD table.
@@ -440,7 +495,7 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
         if let Some(crate::fs::vfs::FileDescriptor::InoFile { position, .. }) =
             guard.get_mut(fd as usize)
         {
-            *position = index as u64;
+            position.set(index as u64);
         }
     }
 
@@ -458,18 +513,15 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_truncate(path_ptr: *const u8, length: u64) -> i64 {
-    let mut buf = [0u8; 512];
-    let path_len = match copy_user_cstr(path_ptr, &mut buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let buf = match copy_path_from_user(path_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let path = match core::str::from_utf8(&buf[..path_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let path_text = crate::fs::decode_name_bytes(&buf);
+    let path = path_text.as_str();
 
     let abs_path = resolve_to_absolute(path);
-    let inode = match crate::fs::vfs_resolve(&abs_path, None) {
+    let inode = match crate::fs::vfs_resolve(&abs_path) {
         Ok(i) => i,
         Err(e) => return e.to_errno(),
     };
@@ -552,42 +604,57 @@ pub(super) unsafe fn sys_fsync(fd: i32) -> i64 {
     }
 }
 
+/// Create a named FIFO or socket at `path`, the way every new name is made:
+/// the path is taken relative to the working directory, the caller must be
+/// allowed to add an entry to the parent, and the node belongs to the caller
+/// with `mode` less the umask.
+///
+/// `node` is the in-memory object to link. A tmpfs directory stores it as
+/// is; a Btrfs directory writes an `S_IFIFO`/`S_IFSOCK` inode to disk
+/// instead and hands back a node that finds `node`'s kind of object by that
+/// inode (`fs::fifo`, `ipc::socket`). Returns what a lookup of the new name
+/// now gives, or a negative errno (`EEXIST` when the name is taken).
+pub(crate) unsafe fn make_special_node(
+    path: &str,
+    node: alloc::sync::Arc<dyn crate::fs::Inode>,
+    mode: u32,
+) -> Result<alloc::sync::Arc<dyn crate::fs::Inode>, i64> {
+    const PARENT_MODIFY_ACCESS: u32 = crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EXECUTE;
+    let absolute = resolve_to_absolute(path);
+    let (parent, name) = crate::fs::vfs_resolve_parent(&absolute).map_err(|error| error.to_errno())?;
+    if !current_process_may(&parent.stat(), PARENT_MODIFY_ACCESS) {
+        return Err(EACCES);
+    }
+    parent.link_child(&name, node).map_err(|error| error.to_errno())?;
+    let created = parent.lookup(&name).ok_or(EIO)?;
+    let umask = crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process().map(|process| process.umask).unwrap_or(0o022)
+    });
+    let file_type = created.stat().mode as u32 & 0o170000;
+    let _ = created.set_mode((file_type | (mode & 0o777 & !umask)) as u64);
+    give_to_current_process(&*created);
+    Ok(created)
+}
+
 /// `mkfifo(path_ptr, mode) → i64`
 ///
-/// Creates a FIFO inode at the given absolute path in the VFS.
-/// Subsequent `open()` calls on the same path will share the same ring buffer.
-/// The `mode` argument is accepted per Linux mkfifo(2) ABI but currently ignored
-/// (FifoInode does not store a mode field).
-///
-/// Returns 0 on success, negative errno on error.
+/// Creates a named pipe. Every `open()` of it shares one ring buffer
+/// (`fs::fifo`). Returns 0 on success, negative errno on error.
 ///
 /// # Safety
 /// `path_ptr` must be a valid user-space NUL-terminated string pointer.
-pub(super) unsafe fn sys_mkfifo(path_ptr: *const u8, _mode: u32) -> i64 {
-    let mut buf = [0u8; 512];
-    let path_len = match copy_user_cstr(path_ptr, &mut buf) {
-        Some(l) => l,
-        None => return EINVAL,
+pub(super) unsafe fn sys_mkfifo(path_ptr: *const u8, mode: u32) -> i64 {
+    let buf = match copy_path_from_user(path_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    if path_len == 0 {
-        return EINVAL;
+    if buf.is_empty() {
+        return ENOENT;
     }
-    let path = match core::str::from_utf8(&buf[..path_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
-
-    // Resolve the parent directory.
-    let (parent_inode, file_name) = match crate::fs::vfs_resolve_parent(path) {
-        Ok(pair) => pair,
-        Err(error) => return error.to_errno(),
-    };
-
-    // Create the FifoInode and link it into the parent directory.
-    let fifo_inode = crate::fs::fifo::FifoInode::new();
-    match parent_inode.link_child(&file_name, fifo_inode) {
-        Ok(()) => 0,
-        Err(error) => error.to_errno(),
+    let path_text = crate::fs::decode_name_bytes(&buf);
+    match make_special_node(path_text.as_str(), crate::fs::fifo::FifoInode::new(), mode) {
+        Ok(_) => 0,
+        Err(error) => error,
     }
 }
 
@@ -652,43 +719,17 @@ pub(super) unsafe fn sys_mount(
         return EPERM;
     }
 
-    // --- Read user strings via copy_user_cstr ---
-    let mut source_buf = [0u8; 257];
-    let source_len = {
-        // copy_user_cstr takes [u8; 512]; use a local buf of the right size.
-        let mut tmp = [0u8; 512];
-        match copy_user_cstr(source_ptr as *const u8, &mut tmp) {
-            Some(l) => { source_buf[..l].copy_from_slice(&tmp[..l]); l }
-            None => return EINVAL,
-        }
-    };
-    let mut target_buf = [0u8; 257];
-    let target_len = {
-        let mut tmp = [0u8; 512];
-        match copy_user_cstr(target_ptr as *const u8, &mut tmp) {
-            Some(l) => { target_buf[..l].copy_from_slice(&tmp[..l]); l }
-            None => return EINVAL,
-        }
-    };
-    let mut fstype_buf = [0u8; 17];
-    let fstype_len = {
-        let mut tmp = [0u8; 512];
-        match copy_user_cstr(fstype_ptr as *const u8, &mut tmp) {
-            Some(l) => {
-                let copy_len = l.min(16);
-                fstype_buf[..copy_len].copy_from_slice(&tmp[..copy_len]);
-                copy_len
-            }
-            None => return EINVAL,
-        }
-    };
+    let source_buf = match copy_path_from_user(source_ptr as *const u8) { Ok(b) => b, Err(e) => return e };
+    let target_buf = match copy_path_from_user(target_ptr as *const u8) { Ok(b) => b, Err(e) => return e };
+    let fstype_buf = match copy_path_from_user(fstype_ptr as *const u8) { Ok(b) => b, Err(e) => return e };
+    let fstype_len = fstype_buf.len().min(16);
 
-    if source_len == 0 || source_len > 256 { return EINVAL; }
-    if target_len == 0 || target_len > 256 { return EINVAL; }
+    if source_buf.is_empty() || source_buf.len() > 256 { return EINVAL; }
+    if target_buf.is_empty() || target_buf.len() > 256 { return EINVAL; }
     if fstype_len == 0 { return EINVAL; }
 
-    let source = match core::str::from_utf8(&source_buf[..source_len]) { Ok(s) => s, Err(_) => return EINVAL };
-    let target = match core::str::from_utf8(&target_buf[..target_len]) { Ok(s) => s, Err(_) => return EINVAL };
+    let source = match core::str::from_utf8(&source_buf) { Ok(s) => s, Err(_) => return EINVAL };
+    let target = match core::str::from_utf8(&target_buf) { Ok(s) => s, Err(_) => return EINVAL };
     let fstype = match core::str::from_utf8(&fstype_buf[..fstype_len]) { Ok(s) => s, Err(_) => return EINVAL };
 
     // --- Parse source: "//dev:disk{x}:{y}/" --------------------------------
@@ -876,15 +917,9 @@ pub(super) unsafe fn sys_getmounts(buf_ptr: *mut u8, buf_len: usize) -> i64 {
         return total_len as i64;
     }
 
-    // Pre-fault all demand pages in the user buffer before writing from EL1.
-    // EL1 data aborts do not go through the demand-paging handler; writing to
-    // an unmapped demand page from kernel context would halt the kernel.
-    if !crate::memory::fault_in_user_write_pages(buf_ptr as u64, total_len) {
-        return EINVAL;
-    }
-
     // Copy serialised data to userspace buffer.
-    core::ptr::copy_nonoverlapping(serialised.as_ptr(), buf_ptr, total_len);
-
-    total_len as i64
+    match copy_to_user(buf_ptr, &serialised[..total_len]) {
+        Ok(()) => total_len as i64,
+        Err(error) => error,
+    }
 }

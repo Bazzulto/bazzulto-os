@@ -9,6 +9,13 @@ use super::*;
 // sys_write
 // ---------------------------------------------------------------------------
 
+/// Largest piece of a read() or write() that goes through a kernel buffer
+/// at once. User memory is only touched by the copy routines, so the data
+/// is staged on the heap; a bigger write is done in pieces, a bigger read
+/// returns fewer bytes (POSIX allows a short read).
+/// ponytail: one heap buffer per call; keep a per-CPU buffer if it shows up.
+const USER_IO_CHUNK_BYTES: usize = 1024 * 1024;
+
 pub(super) unsafe fn sys_write(fd: i32, buffer_ptr: *const u8, length: usize) -> i64 {
     if fd < 0 {
         return EBADF;
@@ -17,15 +24,37 @@ pub(super) unsafe fn sys_write(fd: i32, buffer_ptr: *const u8, length: usize) ->
         // POSIX.1-2017 write(2): EFAULT if buf is outside the accessible address space.
         return EFAULT;
     }
-    // Debug: mirror fd=1 (stdout) and fd=2 (stderr) writes to UART.
-    if (fd == 1 || fd == 2) && length > 0 && length <= 512 {
-        let slice = core::slice::from_raw_parts(buffer_ptr, length);
+    let mut written = 0usize;
+    loop {
+        let piece_length = (length - written).min(USER_IO_CHUNK_BYTES);
+        let piece = match copy_bytes_from_user(buffer_ptr.add(written), piece_length) {
+            Ok(piece) => piece,
+            Err(error) => return if written > 0 { written as i64 } else { error },
+        };
+        let result = write_kernel_buffer(fd, &piece, length);
+        if result < 0 {
+            return if written > 0 { written as i64 } else { result };
+        }
+        written += result as usize;
+        if written >= length || (result as usize) < piece_length {
+            return written as i64;
+        }
+    }
+}
+
+/// One write() of bytes already in kernel memory. `requested_length` is
+/// the length of the whole user write, for the serial mirror.
+unsafe fn write_kernel_buffer(fd: i32, source_slice: &[u8], requested_length: usize) -> i64 {
+    // Debug: mirror fd=1 (stdout) and fd=2 (stderr) writes to UART. The
+    // limit lets a full-screen redraw through (tests/run_qemu.py reads the
+    // editor's screen here) while bulk copies stay out of the log.
+    if (fd == 1 || fd == 2) && requested_length > 0 && requested_length <= 8192 {
         if fd == 1 {
             crate::uart::puts("[stdout] ");
         } else {
             crate::uart::puts("[stderr] ");
         }
-        for &b in slice {
+        for &b in source_slice {
             if b == b'\n' {
                 if fd == 1 { crate::uart::puts("\n[stdout] "); } else { crate::uart::puts("\n[stderr] "); }
             } else if b >= 0x20 && b < 0x7f {
@@ -36,7 +65,6 @@ pub(super) unsafe fn sys_write(fd: i32, buffer_ptr: *const u8, length: usize) ->
         }
         crate::uart::puts("\n");
     }
-    let source_slice = core::slice::from_raw_parts(buffer_ptr, length);
 
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
         scheduler.current_process()
@@ -85,7 +113,21 @@ pub(super) unsafe fn sys_read(fd: i32, buffer_ptr: *mut u8, length: usize) -> i6
         // POSIX.1-2017 read(2): EFAULT if buf is outside the accessible address space.
         return EFAULT;
     }
-    let destination_slice = core::slice::from_raw_parts_mut(buffer_ptr, length);
+    let mut bounce = match bounce_buffer_for_user(buffer_ptr, length.min(USER_IO_CHUNK_BYTES)) {
+        Ok(buffer) => buffer,
+        Err(error) => return error,
+    };
+    let result = read_into_kernel_buffer(fd, &mut bounce);
+    if result > 0 {
+        if let Err(error) = copy_to_user(buffer_ptr, &bounce[..result as usize]) {
+            return error;
+        }
+    }
+    result
+}
+
+/// One read() into kernel memory; the caller copies the bytes out.
+unsafe fn read_into_kernel_buffer(fd: i32, destination_slice: &mut [u8]) -> i64 {
 
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
         scheduler.current_process()
@@ -172,24 +214,18 @@ pub(super) unsafe fn sys_yield() -> i64 {
 
 // ---------------------------------------------------------------------------
 // sys_open
+/// Creating or removing a name needs write and search permission on its directory.
+const PARENT_MODIFY_ACCESS: u32 = crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EXECUTE;
+
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i32, mode: u32) -> i64 {
-    let mut name_buf = [0u8; 512];
-    let name_len = match copy_user_cstr(name_ptr, &mut name_buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let name_buf = match copy_path_from_user(name_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let name_raw = match core::str::from_utf8(&name_buf[..name_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
-    // Debug: trace .so opens for dynamic linker debugging.
-    if name_raw.as_bytes().windows(3).any(|w| w == b".so") {
-        crate::uart::puts("[open] ");
-        crate::uart::puts(name_raw);
-        crate::uart::puts("\n");
-    }
+    let name_raw_text = crate::fs::decode_name_bytes(&name_buf);
+    let name_raw = name_raw_text.as_str();
     // Resolve relative paths (e.g. "./foo", "foo") to absolute before dispatch.
     // Scheme paths ("//proc:...") are always absolute and left unchanged.
     let name_abs_owned;
@@ -244,7 +280,7 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
             None => return EINVAL, // no PTY slots available
         };
         let master_inode = crate::drivers::pty::pty_master_inode(pty_index);
-        crate::fs::vfs::FileDescriptor::InoFile { inode: master_inode, position: 0 }
+        crate::fs::vfs::FileDescriptor::InoFile { inode: master_inode, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
     } else if let Some(pts_name) = name.strip_prefix("/dev/pts/") {
         // PTY slave: parse the index and return the slave fd.
         let pty_index: usize = match pts_name.parse() {
@@ -255,17 +291,14 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
             return ENOENT;
         }
         let slave_inode = crate::drivers::pty::pty_slave_inode(pty_index);
-        crate::fs::vfs::FileDescriptor::InoFile { inode: slave_inode, position: 0 }
+        crate::fs::vfs::FileDescriptor::InoFile { inode: slave_inode, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
     } else if name.starts_with('/') {
         // Absolute path: try ramfs first (service files, ELFs embedded at build
         // time), then fall back to VFS (tmpfs / devfs).
         if let Some(data) = crate::fs::ramfs_find(name) {
             crate::fs::vfs::FileDescriptor::RamFsFile { data, position: 0 }
         } else {
-            let cwd = crate::scheduler::with_scheduler(|scheduler| {
-                scheduler.current_process().and_then(|p| p.cwd.clone())
-            });
-            match crate::fs::vfs_resolve(name, cwd.as_ref()) {
+            match crate::fs::vfs_resolve(name) {
                 Ok(inode) => {
                     // DAC permission check (POSIX.1-2017 open(2)).
                     //
@@ -298,7 +331,7 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
                     if flags & O_TRUNC != 0 {
                         let _ = inode.truncate(0);
                     }
-                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: 0 }
+                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
                 }
                 Err(_) if flags & O_CREAT != 0 => {
                     // File does not exist and O_CREAT is set — create it.
@@ -313,12 +346,16 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
                         Ok(pair) => pair,
                         Err(_) => return ENOENT,
                     };
+                    if !super::current_process_may(&parent.stat(), PARENT_MODIFY_ACCESS) {
+                        return EACCES;
+                    }
                     let inode = match parent.create(&file_name) {
                         Ok(inode) => inode,
                         Err(e) => return e.to_errno(),
                     };
                     let _ = inode.set_mode(effective_mode);
-                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: 0 }
+                    super::give_to_current_process(&*inode);
+                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
                 }
                 Err(_) => return ENOENT,
             }
@@ -328,10 +365,7 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
         if let Some(data) = crate::fs::ramfs_find(name) {
             crate::fs::vfs::FileDescriptor::RamFsFile { data, position: 0 }
         } else {
-            let cwd = crate::scheduler::with_scheduler(|scheduler| {
-                scheduler.current_process().and_then(|p| p.cwd.clone())
-            });
-            match crate::fs::vfs_resolve(name, cwd.as_ref()) {
+            match crate::fs::vfs_resolve(name) {
                 Ok(inode) => {
                     // DAC check (same as absolute path branch above).
                     {
@@ -359,7 +393,7 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
                     if flags & O_TRUNC != 0 {
                         let _ = inode.truncate(0);
                     }
-                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: 0 }
+                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
                 }
                 Err(_) if flags & O_CREAT != 0 => {
                     let umask = crate::scheduler::with_scheduler(|scheduler| {
@@ -371,12 +405,16 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
                         Ok(pair) => pair,
                         Err(_) => return ENOENT,
                     };
+                    if !super::current_process_may(&parent.stat(), PARENT_MODIFY_ACCESS) {
+                        return EACCES;
+                    }
                     let inode = match parent.create(&file_name) {
                         Ok(inode) => inode,
                         Err(e) => return e.to_errno(),
                     };
                     let _ = inode.set_mode(effective_mode);
-                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: 0 }
+                    super::give_to_current_process(&*inode);
+                    crate::fs::vfs::FileDescriptor::InoFile { inode, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
                 }
                 Err(_) => return ENOENT,
             }
@@ -387,6 +425,27 @@ pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i
         scheduler.current_process()
             .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
     });
+    const O_APPEND: i32 = 0x400;
+    let descriptor = match descriptor {
+        crate::fs::vfs::FileDescriptor::InoFile { inode, position, directory_path }
+            if flags & O_APPEND != 0 && inode.inode_type() == crate::fs::InodeType::RegularFile =>
+        {
+            crate::fs::vfs::FileDescriptor::InoFile {
+                inode: crate::fs::inode::AppendInode::wrap(inode), position, directory_path,
+            }
+        }
+        // A directory remembers its canonical path for fchdir. `name` may
+        // end in a symbolic link that open followed, so resolve it again
+        // to the path of the directory itself.
+        crate::fs::vfs::FileDescriptor::InoFile { inode, position, .. }
+            if inode.inode_type() == crate::fs::InodeType::Directory && name.starts_with('/') =>
+        {
+            let directory_path = crate::fs::vfs_resolve_with_path(name).ok().map(|(path, _)| path);
+            crate::fs::vfs::FileDescriptor::InoFile { inode, position, directory_path }
+        }
+        other => other,
+    };
+
     let fd_table_arc = match fd_table_arc {
         Some(arc) => arc,
         None => return ESRCH,
@@ -412,7 +471,10 @@ pub(super) unsafe fn sys_list(buffer_ptr: *mut u8, buffer_length: usize) -> i64 
     if buffer_ptr as u64 >= crate::process::USER_ADDR_LIMIT {
         return EINVAL;
     }
-    let destination = core::slice::from_raw_parts_mut(buffer_ptr, buffer_length);
+    let mut destination = match bounce_buffer_for_user(buffer_ptr, buffer_length) {
+        Ok(buffer) => buffer,
+        Err(error) => return error,
+    };
     let mut written = 0usize;
 
     crate::fs::ramfs_list(|name| {
@@ -425,7 +487,10 @@ pub(super) unsafe fn sys_list(buffer_ptr: *mut u8, buffer_length: usize) -> i64 
         }
     });
 
-    written as i64
+    match copy_to_user(buffer_ptr, &destination[..written]) {
+        Ok(()) => written as i64,
+        Err(error) => error,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -434,9 +499,6 @@ pub(super) unsafe fn sys_list(buffer_ptr: *mut u8, buffer_length: usize) -> i64 
 
 
 pub(super) unsafe fn sys_pipe(fd_pair_ptr: *mut i32) -> i64 {
-    if fd_pair_ptr.is_null() {
-        return EINVAL;
-    }
     // Validate that both words of the int[2] are within user address space.
     // A single bounds check on `fd_pair_ptr` alone is insufficient — a pointer
     // near USER_ADDR_LIMIT could cause the second write to go out of bounds.
@@ -466,8 +528,14 @@ pub(super) unsafe fn sys_pipe(fd_pair_ptr: *mut i32) -> i64 {
         guard.close(read_fd as usize);
         return EMFILE as i64;
     }
-    *fd_pair_ptr = read_fd;
-    *fd_pair_ptr.add(1) = write_fd;
+    drop(guard);
+    // Like Linux, a pair the caller cannot receive is closed again.
+    if let Err(error) = put_user(fd_pair_ptr as *mut [i32; 2], [read_fd, write_fd]) {
+        let mut guard = fd_table_arc.lock();
+        guard.close(read_fd as usize);
+        guard.close(write_fd as usize);
+        return error;
+    }
     0
 }
 
@@ -517,52 +585,12 @@ pub(super) unsafe fn sys_dup2(source_fd: i32, destination_fd: i32) -> i64 {
 // sys_creat — create or truncate a file via VFS
 // ---------------------------------------------------------------------------
 
-/// creat(path, mode) — equivalent to open(path, O_CREAT|O_WRONLY|O_TRUNC, mode).
-/// Always truncates. Linux ABI: arg0=path, arg1=mode. name_length removed.
-pub(super) unsafe fn sys_creat(name_ptr: *const u8, _mode: u32) -> i64 {
-    let mut name_buf = [0u8; 512];
-    let name_len = match copy_user_cstr(name_ptr, &mut name_buf) {
-        Some(l) => l,
-        None => return EINVAL,
-    };
-    let name_raw = match core::str::from_utf8(&name_buf[..name_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
-
-    // Resolve relative paths against cwd before VFS lookup.
-    let name_abs = resolve_to_absolute(name_raw);
-    let name = name_abs.as_str();
-
-    // Resolve or create via VFS. Always truncate (Linux creat() semantics).
-    let inode = match crate::fs::vfs_resolve(name, None) {
-        Ok(existing) => {
-            // File exists: always truncate per Linux creat(2) = O_CREAT|O_WRONLY|O_TRUNC.
-            let _ = existing.truncate(0);
-            existing
-        }
-        Err(_) => {
-            // File does not exist: create it.
-            let (parent, file_name) = match crate::fs::vfs_resolve_parent(name) {
-                Ok(pair) => pair,
-                Err(error) => return error.to_errno(),
-            };
-            match parent.create(&file_name) {
-                Ok(new_inode) => new_inode,
-                Err(error) => return error.to_errno(),
-            }
-        }
-    };
-
-    let descriptor = crate::fs::vfs::FileDescriptor::InoFile { inode, position: 0 };
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let fd_table_arc = match fd_table_arc { Some(arc) => arc, None => return ESRCH };
-    let mut guard = fd_table_arc.lock();
-    let fd = guard.install(descriptor);
-    if fd < 0 { EMFILE as i64 } else { fd as i64 }
+/// creat(path, mode) is exactly open(path, O_CREAT|O_WRONLY|O_TRUNC, mode)
+/// (POSIX.1-2017 creat()), so it is one: a second copy of the create path
+/// would drift from open's, as this one once did by ignoring `mode`.
+pub(super) unsafe fn sys_creat(name_ptr: *const u8, mode: u32) -> i64 {
+    const O_WRONLY: i32 = 0x1;
+    sys_open(name_ptr, 0, O_CREAT | O_WRONLY | O_TRUNC, mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -570,15 +598,12 @@ pub(super) unsafe fn sys_creat(name_ptr: *const u8, _mode: u32) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_unlink(name_ptr: *const u8) -> i64 {
-    let mut name_buf = [0u8; 512];
-    let name_len = match copy_user_cstr(name_ptr, &mut name_buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let name_buf = match copy_path_from_user(name_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let name_raw = match core::str::from_utf8(&name_buf[..name_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let name_raw_text = crate::fs::decode_name_bytes(&name_buf);
+    let name_raw = name_raw_text.as_str();
 
     let name_abs = resolve_to_absolute(name_raw);
     let name = name_abs.as_str();
@@ -598,6 +623,9 @@ pub(super) unsafe fn sys_unlink(name_ptr: *const u8) -> i64 {
                 }
             });
             if denied { return EACCES; }
+            if parent.lookup(&file_name).is_some_and(|child| child.inode_type() == crate::fs::InodeType::Directory) {
+                return crate::fs::FsError::IsDirectory.to_errno();
+            }
             match parent.unlink(&file_name) {
                 Ok(()) => 0,
                 Err(error) => error.to_errno(),
@@ -622,15 +650,12 @@ pub(super) unsafe fn sys_unlink(name_ptr: *const u8) -> i64 {
 //   offset 40:  u64  st_size
 //   offset 48:  u64  st_blksize
 //   offset 56:  u64  st_blocks (512-byte units)
-//   offset 64:  u64  st_atime_sec
-//   offset 72:  u64  st_atime_nsec
-//   offset 80:  u64  st_mtime_sec
-//   offset 88:  u64  st_mtime_nsec
-//   offset 96:  u64  st_ctime_sec
-//   offset 104: u64  st_ctime_nsec
-// Total: 128 bytes minimum.
+//   offset 64:  u64  padding
+//   offset 72:  u64  st_atime_sec, then st_atime_nsec, st_mtime_sec,
+//                    st_mtime_nsec, st_ctime_sec, st_ctime_nsec
+// Total: 128 bytes.
 //
-// Reference: Linux include/uapi/asm-generic/stat.h.
+// Reference: patches/musl/arch/aarch64/kstat.h (frozen ABI).
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
@@ -649,7 +674,7 @@ pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
         let table = process.file_descriptor_table.lock();
         match table.get(fd as usize) {
             Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. }) => {
-                Some((inode.stat(), inode.inode_type()))
+                Some((inode.stat(), super::device_number(&**inode), inode.times()))
             }
             Some(crate::fs::vfs::FileDescriptor::RamFsFile { data, .. }) => {
                 Some((crate::fs::InodeStat {
@@ -660,7 +685,7 @@ pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
                     nlinks: 1,
                     uid: 0,
                     gid: 0,
-                }, crate::fs::InodeType::RegularFile))
+                }, 0, [(0, 0); 3]))
             }
             Some(crate::fs::vfs::FileDescriptor::Pipe(_)) => {
                 Some((crate::fs::InodeStat {
@@ -671,7 +696,7 @@ pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
                     nlinks: 1,
                     uid: 0,
                     gid: 0,
-                }, crate::fs::InodeType::Fifo))
+                }, 0, [(0, 0); 3]))
             }
             Some(crate::fs::vfs::FileDescriptor::Tty) => {
                 Some((crate::fs::InodeStat {
@@ -682,21 +707,22 @@ pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
                     nlinks: 1,
                     uid: 0,
                     gid: 0,
-                }, crate::fs::InodeType::CharDevice))
+                }, 0, [(0, 0); 3]))
             }
             _ => None,
         }
     });
 
-    let (stat, _inode_type) = match inode_stat {
+    let (stat, device, times) = match inode_stat {
         Some(s) => s,
         None => return EBADF,
     };
 
-    // Zero the entire stat buffer, then fill the fields we know.
-    let out = core::slice::from_raw_parts_mut(stat_ptr, STAT_SIZE);
-    out.fill(0);
+    // Fill a zeroed kernel copy of the stat buffer, then copy it out.
+    let mut out_buffer = [0u8; STAT_SIZE];
+    let out = &mut out_buffer[..];
 
+    out[0..8].copy_from_slice(&device.to_le_bytes());
     // st_ino at offset 8.
     out[8..16].copy_from_slice(&stat.inode_number.to_le_bytes());
     // st_mode at offset 16 (u32).
@@ -714,8 +740,12 @@ pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
     // st_blocks at offset 56 (512-byte block units).
     let blocks_512 = (stat.size + 511) / 512;
     out[56..64].copy_from_slice(&blocks_512.to_le_bytes());
+    super::write_stat_times(out, 72, &times);
 
-    0
+    match copy_to_user(stat_ptr, &out_buffer) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }
 
 // ---------------------------------------------------------------------------

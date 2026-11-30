@@ -1,6 +1,6 @@
 // system.rs — System information and control syscall implementations.
 //
-// Syscalls: setfgpid, disk_info, getrandom, uname, sysinfo, getrusage,
+// Syscalls: setfgpid, disk_info, getrandom, uname, sethostname, sysinfo, getrusage,
 //           prctl, alarm, machine_reboot, machine_poweroff
 
 use super::*;
@@ -9,38 +9,24 @@ use super::*;
 // sys_setfgpid — set foreground process
 // ---------------------------------------------------------------------------
 
+/// `setfgpid(pid)`: make the process group of `pid` (0: the caller) the
+/// terminal's foreground group. Predates `tcsetpgrp`, which it now wraps.
 pub(super) unsafe fn sys_setfgpid(pid_arg: i32) -> i64 {
-    // Convention:
-    //   pid_arg > 0 — promote that PID to terminal foreground.
-    //   pid_arg == 0 — restore the calling process as foreground (used by
-    //                  shells after waiting on a child to recover input).
-    //   pid_arg < 0 — invalid.
-    //
-    // Rejecting 0 outright caused the shell to hang after any external
-    // command: the dead child stayed marked as foreground and the TTY
-    // never routed input back to the shell.
     if pid_arg < 0 {
         return EINVAL;
     }
-    crate::scheduler::with_scheduler(|scheduler| {
+    let pgid = crate::scheduler::with_scheduler(|scheduler| {
         let target_pid = if pid_arg == 0 {
             scheduler.current_pid()
         } else {
             crate::process::Pid::new(pid_arg as u16, 1)
         };
-        // Clear foreground from all processes, set on target.
-        for slot_index in 0..crate::scheduler::PID_MAX {
-            if let Some(process) = scheduler.process_mut(crate::process::Pid::new(slot_index as u16, 1)) {
-                process.is_foreground = false;
-            }
-        }
-        if let Some(process) = scheduler.process_mut(target_pid) {
-            process.is_foreground = true;
-            0i64
-        } else {
-            ESRCH
-        }
-    })
+        scheduler.process(target_pid).map(|process| process.pgid)
+    });
+    match pgid {
+        Some(pgid) => super::scheduler::set_terminal_foreground_pgid(pgid),
+        None => ESRCH,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -52,8 +38,10 @@ pub(super) unsafe fn sys_disk_info(buf_ptr: *mut u64) -> i64 {
         return EINVAL;
     }
     let capacity = crate::hal::disk::capacity();
-    *buf_ptr = capacity;
-    0
+    match put_user(buf_ptr, capacity) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -70,12 +58,11 @@ pub(super) unsafe fn sys_disk_info(buf_ptr: *mut u64) -> i64 {
 ///
 /// Reference: Linux sys_getrandom (random.c), POSIX.1-2017 §getentropy.
 pub(super) unsafe fn sys_getrandom(buf_ptr: *mut u8, len: usize, _flags: u32) -> i64 {
-    if buf_ptr.is_null()
-        || len == 0
-        || (buf_ptr as u64) >= crate::process::USER_ADDR_LIMIT
-        || (buf_ptr as u64).saturating_add(len as u64) > crate::process::USER_ADDR_LIMIT
-    {
+    if len == 0 {
         return EINVAL;
+    }
+    if !validate_user_pointer(buf_ptr as u64, len) {
+        return EFAULT;
     }
 
     let mut written = 0usize;
@@ -113,7 +100,10 @@ pub(super) unsafe fn sys_getrandom(buf_ptr: *mut u8, len: usize, _flags: u32) ->
         let remaining = len - written;
         let chunk = if remaining >= 8 { 8 } else { remaining };
         let state_bytes = state.to_le_bytes();
-        core::ptr::copy_nonoverlapping(state_bytes.as_ptr(), buf_ptr.add(written), chunk);
+        // Like Linux, report the bytes already delivered if a later page faults.
+        if let Err(error) = copy_to_user(buf_ptr.add(written), &state_bytes[..chunk]) {
+            return if written > 0 { written as i64 } else { error };
+        }
         written += chunk;
     }
 
@@ -127,28 +117,66 @@ pub(super) unsafe fn sys_getrandom(buf_ptr: *mut u8, len: usize, _flags: u32) ->
 //   [325..390] domainname
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe fn sys_uname(buf: *mut u8) -> i64 {
-    if !validate_user_pointer(buf as u64, 390) {
-        return EINVAL;
-    }
+/// Longest host name, as Linux HOST_NAME_MAX.
+const HOST_NAME_MAX: usize = 64;
 
+/// The node name reported by uname: (bytes, length).
+static HOST_NAME: crate::sync::SpinLock<([u8; HOST_NAME_MAX], usize)> = crate::sync::SpinLock::new({
+    let mut name = [0u8; HOST_NAME_MAX];
+    let default = b"bazzulto";
+    let mut index = 0;
+    while index < default.len() {
+        name[index] = default[index];
+        index += 1;
+    }
+    (name, default.len())
+});
+
+pub(super) unsafe fn sys_uname(buf: *mut u8) -> i64 {
     const FIELD_LEN: usize = 65;
+    // struct utsname: six NUL-terminated fields of 65 bytes, built here and
+    // copied out at once.
+    let mut utsname = [0u8; 6 * FIELD_LEN];
+    let (host_name, host_name_length) = *HOST_NAME.lock();
     let fields: [&[u8]; 6] = [
         b"Bazzulto",
-        b"bazzulto",
-        b"0.1.0",
-        b"Bazzulto 0.1.0 (AArch64)",
+        &host_name[..host_name_length],
+        bazzulto_release!().as_bytes(),
+        concat!("Bazzulto ", bazzulto_release!(), " (AArch64)").as_bytes(),
         b"aarch64",
         b"",
     ];
 
     for (i, field) in fields.iter().enumerate() {
-        let dst = buf.add(i * FIELD_LEN);
         let copy_len = field.len().min(FIELD_LEN - 1);
-        core::ptr::copy_nonoverlapping(field.as_ptr(), dst, copy_len);
-        *dst.add(copy_len) = 0; // NUL terminate
+        utsname[i * FIELD_LEN..i * FIELD_LEN + copy_len].copy_from_slice(&field[..copy_len]);
     }
 
+    match copy_to_user(buf, &utsname) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// sys_sethostname — set the node name uname reports (root only)
+//
+// Reference: Linux sethostname(2).
+// ---------------------------------------------------------------------------
+
+pub(super) unsafe fn sys_sethostname(name_ptr: *const u8, length: usize) -> i64 {
+    let euid = crate::scheduler::with_scheduler(|scheduler| scheduler.current_process().map_or(0, |process| process.euid));
+    if euid != 0 {
+        return EPERM;
+    }
+    if length > HOST_NAME_MAX {
+        return EINVAL;
+    }
+    let mut name = [0u8; HOST_NAME_MAX];
+    if let Err(error) = copy_from_user(name_ptr, &mut name[..length]) {
+        return error;
+    }
+    *HOST_NAME.lock() = (name, length);
     0
 }
 
@@ -165,7 +193,7 @@ pub(super) unsafe fn sys_uname(buf: *mut u8) -> i64 {
 
 pub(super) unsafe fn sys_sysinfo(info_ptr: *mut u64) -> i64 {
     if !validate_user_pointer(info_ptr as u64, 4 * 8) {
-        return EINVAL;
+        return EFAULT;
     }
 
     let uptime_seconds = crate::platform::qemu_virt::timer::current_tick()
@@ -176,23 +204,31 @@ pub(super) unsafe fn sys_sysinfo(info_ptr: *mut u64) -> i64 {
 
     let process_count = crate::scheduler::with_scheduler(|s| s.alive_process_count());
 
-    *info_ptr          = uptime_seconds;
-    *info_ptr.add(1)   = total_ram;
-    *info_ptr.add(2)   = free_ram;
-    *info_ptr.add(3)   = process_count as u64;
-
-    0
+    match put_user(info_ptr as *mut [u64; 4], [uptime_seconds, total_ram, free_ram, process_count as u64]) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }
 
 pub(super) unsafe fn sys_getrusage(who: i32, usage_ptr: *mut u64) -> i64 {
-    let _ = who;
-    if !validate_user_pointer(usage_ptr as u64, 4 * 8) {
+    // Reference: Linux getrusage(2) RUSAGE_SELF, RUSAGE_CHILDREN, RUSAGE_THREAD.
+    const RUSAGE_SELF: i32 = 0;
+    const RUSAGE_CHILDREN: i32 = -1;
+    const RUSAGE_THREAD: i32 = 1;
+    if who != RUSAGE_SELF && who != RUSAGE_CHILDREN && who != RUSAGE_THREAD {
         return EINVAL;
+    }
+    if !validate_user_pointer(usage_ptr as u64, 4 * 8) {
+        return EFAULT;
     }
 
     let (user_ticks, sys_ticks) = crate::scheduler::with_scheduler(|scheduler| {
         scheduler.current_process()
-            .map(|p| (p.user_ticks, p.sys_time_ticks))
+            .map(|p| if who == RUSAGE_CHILDREN {
+                (p.children_user_ticks, p.children_sys_ticks)
+            } else {
+                (p.user_ticks, p.sys_time_ticks)
+            })
             .unwrap_or((0, 0))
     });
 
@@ -202,18 +238,15 @@ pub(super) unsafe fn sys_getrusage(who: i32, usage_ptr: *mut u64) -> i64 {
     let user_seconds  = user_ticks / ticks_per_second;
     let user_useconds = (user_ticks % ticks_per_second)
         * (1_000_000 / ticks_per_second);
-    // sys_time_ticks counts one tick per syscall entry.  Reuse the same
-    // ticks_per_second denominator so both times are on the same scale.
     let sys_seconds   = sys_ticks / ticks_per_second;
     let sys_useconds  = (sys_ticks % ticks_per_second)
         * (1_000_000 / ticks_per_second);
 
-    *usage_ptr          = user_seconds;  // ru_utime.tv_sec
-    *usage_ptr.add(1)   = user_useconds; // ru_utime.tv_usec
-    *usage_ptr.add(2)   = sys_seconds;   // ru_stime.tv_sec
-    *usage_ptr.add(3)   = sys_useconds;  // ru_stime.tv_usec
-
-    0
+    // ru_utime.tv_sec, ru_utime.tv_usec, ru_stime.tv_sec, ru_stime.tv_usec.
+    match put_user(usage_ptr as *mut [u64; 4], [user_seconds, user_useconds, sys_seconds, sys_useconds]) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -233,8 +266,9 @@ pub(super) unsafe fn sys_prctl(option: i32, name_ptr: *const u8, name_len: usize
             }
             let copy_len = name_len.min(15);
             let mut name_buf = [0u8; 16];
-            core::ptr::copy_nonoverlapping(name_ptr, name_buf.as_mut_ptr(), copy_len);
-            name_buf[copy_len] = 0;
+            if let Err(error) = copy_from_user(name_ptr, &mut name_buf[..copy_len]) {
+                return error;
+            }
 
             crate::scheduler::with_scheduler(|scheduler| {
                 if let Some(process) = scheduler.current_process_mut() {
@@ -249,18 +283,16 @@ pub(super) unsafe fn sys_prctl(option: i32, name_ptr: *const u8, name_len: usize
             if !validate_user_pointer(name_ptr as u64, 16) {
                 return EINVAL;
             }
-            crate::scheduler::with_scheduler(|scheduler| {
-                if let Some(process) = scheduler.current_process() {
-                    core::ptr::copy_nonoverlapping(
-                        process.name.as_ptr(),
-                        name_ptr as *mut u8,
-                        16,
-                    );
-                    0
-                } else {
-                    ESRCH
-                }
-            })
+            let name = crate::scheduler::with_scheduler(|scheduler| {
+                scheduler.current_process().map(|process| process.name)
+            });
+            match name {
+                Some(name) => match copy_to_user(name_ptr as *mut u8, &name) {
+                    Ok(()) => 0,
+                    Err(error) => error,
+                },
+                None => ESRCH,
+            }
         }
         _ => EINVAL,
     }

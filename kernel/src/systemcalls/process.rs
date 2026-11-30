@@ -12,34 +12,56 @@ pub(super) unsafe fn sys_exit(exit_code: i32) -> i64 {
     sys_exit_raw(exit_code as i64)
 }
 
+/// exit(): ends the calling thread; for a single-threaded process (or the
+/// thread-group leader) it ends the whole process.
 pub(super) unsafe fn sys_exit_raw(exit_code_raw: i64) -> i64 {
-    let exit_code = exit_code_raw as i32;
-    let pid = crate::scheduler::with_scheduler(|s| s.current_pid());
-    let _ = exit_code; // exit code is consumed by scheduler.exit() below
+    let (is_thread, clear_child_tid) = crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process()
+            .map(|process| (process.is_thread, process.clear_child_tid))
+            .unwrap_or((false, 0))
+    });
+    if !is_thread {
+        return sys_exit_group_raw(exit_code_raw);
+    }
+    // CLONE_CHILD_CLEARTID: zero *ctid and wake one futex waiter. musl uses this
+    // to release its thread-list lock, which the exiting thread still holds.
+    // Reference: Linux clone(2), set_tid_address(2).
+    // A bad address is ignored, as on Linux: the thread exits anyway.
+    if clear_child_tid != 0 && put_user(clear_child_tid as *mut u32, 0).is_ok() {
+        super::threads::sys_futex(clear_child_tid, FUTEX_WAKE, 1, 0);
+    }
+    crate::scheduler::with_scheduler::<_, ()>(|scheduler| {
+        scheduler.exit((exit_code_raw & 0xFF) as i32);
+    });
+    0
+}
 
-    // If this is the permissiond process, clear the registration so a
-    // restart can re-register.
-    crate::permission::ipc_channel::unregister_permissiond(pid);
+pub(super) unsafe fn sys_exit_group_raw(exit_code_raw: i64) -> i64 {
+    // POSIX.1-2017 _exit(2): only the low 8 bits reach the parent. Negative
+    // codes are reserved for the kernel's "killed by signal" encoding.
+    terminate_current_process((exit_code_raw & 0xFF) as i32)
+}
 
-    // Grab the FD table Arc before entering the scheduler critical section.
+/// Terminate the current process as if killed by `signal_number`.
+pub(crate) unsafe fn kill_current_process(signal_number: u8) -> i64 {
+    terminate_current_process(-(signal_number as i32))
+}
+
+/// End the whole process (every thread) with `exit_code`. Does not return.
+unsafe fn terminate_current_process(exit_code: i32) -> i64 {
+    // Close all descriptors (shared by every thread) so pipe write-ends are
+    // released promptly; this is the only place fds are released on exit.
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
         scheduler.current_process()
             .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
     });
-    // Close all descriptors so pipe write-ends are released promptly.
-    // We always close: this is the only place fds are released on exit.
-    // The Arc count is at least 2 here (one in the process struct + the
-    // clone above), so the old `== 1` guard was always false — a bug that
-    // caused pipes to never receive EOF.
     if let Some(arc) = fd_table_arc {
         let mut guard = arc.lock();
         guard.close_all();
     }
     crate::scheduler::with_scheduler::<_, ()>(|scheduler| {
-        scheduler.exit(exit_code);
+        scheduler.exit_group(exit_code);
     });
-    // Never reached.
-    #[allow(unreachable_code)]
     0
 }
 
@@ -48,27 +70,31 @@ pub(super) unsafe fn sys_exit_raw(exit_code_raw: i64) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64 {
-    let mut name_buf = [0u8; 512];
-    let name_len = match copy_user_cstr(name_ptr, &mut name_buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let name_buf = match copy_path_from_user(name_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let name = match core::str::from_utf8(&name_buf[..name_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let name_text = crate::fs::decode_name_bytes(&name_buf);
+    let name = name_text.as_str();
 
     // Try VFS first (FAT32 disk), fall back to legacy ramfs for built-ins.
     // This mirrors the pattern used by sys_exec.
     // Also collect cwd_path so the child inherits the working directory.
-    let (cwd, parent_cwd_path) = crate::scheduler::with_scheduler(|scheduler| {
-        let cwd      = scheduler.current_process().and_then(|p| p.cwd.clone());
-        let cwd_path = scheduler.current_process()
+    let parent_cwd_path = crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process()
             .map(|p| p.cwd_path.clone())
-            .unwrap_or_else(|| alloc::string::String::from("/"));
-        (cwd, cwd_path)
+            .unwrap_or_else(|| alloc::string::String::from("/"))
     });
-    let vfs_inode = crate::fs::vfs_resolve(name, cwd.as_ref()).ok();
+    // The canonical path (no symbolic link, `.` or `..` left in it) names the
+    // file that really runs; the trust tier is decided on it, never on the
+    // text the caller passed (bz-hb4).
+    let (canonical_path, vfs_inode) =
+        match crate::fs::vfs_resolve_with_path(&super::vfs::resolve_to_absolute(name)) {
+            Ok((path, inode)) => (Some(path), Some(inode)),
+            Err(_) => (None, None),
+        };
+    // A built-in from the kernel's ramfs is found by its exact name.
+    let trust_path = canonical_path.as_deref().unwrap_or(name);
 
     // DAC execute permission check (POSIX.1-2017 exec(2)).
     if let Some(ref inode) = vfs_inode {
@@ -107,7 +133,7 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
         crate::scheduler::with_scheduler(|scheduler| {
             match scheduler.current_process() {
                 Some(p) => (
-                    p.environ.iter().map(|s| s.as_bytes().to_vec()).collect(),
+                    p.environ.iter().map(|s| crate::fs::encode_name_text(s)).collect(),
                     p.uid,
                     p.gid,
                 ),
@@ -198,6 +224,7 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
             length: loaded.stack_demand_top - loaded.stack_demand_base,
             demand: true,
             shared: false,
+            protection: crate::process::PROT_READ | crate::process::PROT_WRITE,
             backing: crate::process::MmapBacking::Anonymous,
         };
         child.mmap_regions.insert(loaded.stack_demand_base, stack_region);
@@ -205,14 +232,14 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
         child.capabilities = capability_mask;
         // Set initial program break for musl brk()/malloc().
         child.brk_base = loaded.brk_start;
+        child.set_name_from_path(name);
         child.brk_current = loaded.brk_start;
         // Inherit the parent's environment.
         child.environ = parent_environ.iter()
-            .filter_map(|v| core::str::from_utf8(v).ok().map(|s| alloc::string::String::from(s)))
+            .map(|v| crate::fs::decode_name_bytes(v))
             .collect();
 
         // Inherit the parent's working directory.
-        child.cwd      = cwd.clone();
         child.cwd_path = parent_cwd_path.clone();
 
         // POSIX identity: child inherits parent's UID/GID fields.
@@ -240,7 +267,7 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
             let (pp, pa) = parent_bpm.clone().unwrap_or_default();
             let has_perm_section = crate::permission::elf_has_bazzulto_permissions_section(elf_data);
             if let Some((new_perms, new_actions)) = crate::permission::resolve_exec_permissions(
-                name, has_perm_section, &pp, &pa, name,
+                trust_path, has_perm_section, &pp, &pa, name,
             ) {
                 child.granted_permissions = new_perms;
                 child.granted_actions = new_actions;
@@ -255,13 +282,6 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
         (*frame_ptr).elr = loaded.entry_point;
         (*frame_ptr).spsr = 0; // EL0 state
         (*frame_ptr).sp = loaded.initial_stack_pointer;
-        crate::uart::puts("[spawn] sp=");
-        crate::uart::put_hex(loaded.initial_stack_pointer);
-        crate::uart::puts(" demand=[");
-        crate::uart::put_hex(loaded.stack_demand_base);
-        crate::uart::puts(", ");
-        crate::uart::put_hex(loaded.stack_demand_top);
-        crate::uart::puts(")\r\n");
         // AArch64 SYSV ABI: x0 = argc, x1 = argv[] VA, x2 = envp[] VA.
         (*frame_ptr).x[0] = loaded.argc as u64;
         (*frame_ptr).x[1] = loaded.argv_va;
@@ -269,9 +289,6 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
 
         child.cpu_context.stack_pointer = frame_ptr as u64;
         child.cpu_context.link_register = crate::process::process_entry_trampoline_el0 as *const () as u64;
-
-        // Mark the new process as foreground.
-        child.is_foreground = true;
 
         scheduler.make_ready(child_pid);
         Some(child_pid)
@@ -287,59 +304,99 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
 // sys_wait — wait for a child process to exit
 // ---------------------------------------------------------------------------
 
+/// `wait4(pid, status, options, rusage)`: pid > 0 is that child, -1 any
+/// child, 0 any child in the caller's process group, < -1 any child in the
+/// group -pid. Besides exits it reports stops (WUNTRACED) and continues
+/// (WCONTINUED); a signal that would run a handler or stop the caller ends
+/// the wait with EINTR.
+///
+/// Reference: POSIX.1-2017 waitpid(2), sys/wait.h status encoding.
 pub(super) unsafe fn sys_wait(pid_arg: i32, status_ptr: *mut i32, options: i32, _rusage: u64) -> i64 {
-    // WNOHANG: do not block if no child has changed state yet.
-    // Linux value: 1.  Reference: POSIX.1-2017 waitpid(2) WNOHANG.
-    const WNOHANG: i32 = 1;
+    let mut status = 0;
+    let result = wait_for_child(pid_arg, &mut status, options);
+    // The child is reaped either way; like Linux, a status that cannot be
+    // stored makes the call fail with EFAULT.
+    if result > 0 && !status_ptr.is_null() {
+        if let Err(error) = put_user(status_ptr, status) {
+            return error;
+        }
+    }
+    result
+}
 
-    let for_pid = if pid_arg < 0 {
-        None // wait for any child
-    } else {
-        Some(crate::process::Pid::new(pid_arg as u16, 1))
+/// The wait itself, for `sys_wait` and `sys_waitid`: returns the pid index
+/// of the child that changed state (its status in `status_out`), 0 with
+/// WNOHANG when none did, or a negative errno.
+pub(super) unsafe fn wait_for_child(pid_arg: i32, status_out: &mut i32, options: i32) -> i64 {
+    use crate::process::JobControlReport;
+    use crate::scheduler::WaitTarget;
+    // Linux values, as musl's <sys/wait.h>.
+    const WNOHANG: i32 = 1;
+    const WUNTRACED: i32 = 2;
+    const WCONTINUED: i32 = 8;
+
+    let (current_pid, target) = crate::scheduler::with_scheduler(|scheduler| {
+        let caller_pgid = scheduler.current_process().map_or(0, |process| process.pgid);
+        let target = match pid_arg {
+            -1 => WaitTarget::Any,
+            0 => WaitTarget::Group(caller_pgid),
+            pid if pid < 0 => WaitTarget::Group(pid.unsigned_abs()),
+            pid => WaitTarget::Process(crate::process::Pid::new(pid as u16, 1)),
+        };
+        (scheduler.current_pid(), target)
+    });
+    let for_pid = match target {
+        WaitTarget::Process(pid) => Some(pid),
+        _ => None,
     };
 
     // POSIX.1-2017 wait(2): if the calling process has no existing unwaited-for
     // child processes, return ECHILD immediately rather than blocking forever.
-    let has_any_children = crate::scheduler::with_scheduler(|scheduler| {
-        let current_pid = scheduler.current_pid();
-        scheduler.has_children(current_pid)
-    });
-    if !has_any_children {
+    if !crate::scheduler::with_scheduler(|scheduler| scheduler.has_children(current_pid, target)) {
         return ECHILD;
     }
 
     loop {
+        // Status encoding: exit code in bits 15:8; death by signal N (kept by
+        // the kernel as exit code -N) as N in bits 6:0; stopped by signal N as
+        // N << 8 | 0x7f; continued as 0xffff.
         let result = crate::scheduler::with_scheduler(|scheduler| {
-            let current_pid = scheduler.current_pid();
-            scheduler.reap(current_pid, for_pid)
+            if let Some((pid, exit_code)) = scheduler.reap(current_pid, target) {
+                let status = if exit_code < 0 { (-exit_code) & 0x7F } else { (exit_code & 0xFF) << 8 };
+                return Some((pid, status));
+            }
+            scheduler.take_job_control_report(current_pid, target, |report| match report {
+                JobControlReport::Stopped { .. } => options & WUNTRACED != 0,
+                JobControlReport::Continued => options & WCONTINUED != 0,
+            }).map(|(pid, report)| match report {
+                JobControlReport::Stopped { signal } => (pid, (signal as i32) << 8 | 0x7F),
+                JobControlReport::Continued => (pid, 0xFFFF),
+            })
         });
 
-        if let Some((reaped_pid, exit_code)) = result {
-            if !status_ptr.is_null() && (status_ptr as u64) < crate::process::USER_ADDR_LIMIT {
-                // POSIX.1-2017 waitpid(2): encode exit status so that the
-                // standard WIFEXITED(status) and WEXITSTATUS(status) macros
-                // work correctly.  Normal termination encodes exit_code in
-                // bits [15:8] with bits [7:0] == 0.
-                // Reference: POSIX.1-2017 §2.13, sys/wait.h macros.
-                *status_ptr = (exit_code & 0xFF) << 8;
-            }
-            return reaped_pid.index as i64;
+        if let Some((pid, status)) = result {
+            *status_out = status;
+            return pid.index as i64;
         }
 
-        // WNOHANG: return 0 immediately if no zombie child is ready.
-        // Reference: POSIX.1-2017 waitpid(2) — WNOHANG causes return of 0
-        // when no child has changed state yet.
         if options & WNOHANG != 0 {
             return 0;
         }
 
-        // No zombie child yet — block until one exits.
-        crate::scheduler::with_scheduler(|scheduler| {
-            if let Some(process) = scheduler.current_process_mut() {
-                process.state = crate::process::ProcessState::Waiting { for_pid };
+        let interrupted = crate::scheduler::with_scheduler(|scheduler| {
+            let interrupted = scheduler.current_process()
+                .map_or(false, |process| process.has_actionable_signal());
+            if !interrupted {
+                if let Some(process) = scheduler.current_process_mut() {
+                    process.state = crate::process::ProcessState::Waiting { for_pid };
+                }
+                scheduler.schedule_no_requeue();
             }
-            scheduler.schedule_no_requeue();
+            interrupted
         });
+        if interrupted {
+            return EINTR;
+        }
     }
 }
 
@@ -369,101 +426,40 @@ pub(super) unsafe fn sys_fork(frame: *mut ExceptionFrame) -> i64 {
 // sys_exec — replace current process image with a VFS or ramfs binary
 // ---------------------------------------------------------------------------
 
-/// Parse a null-separated flat byte buffer into a fixed-size slice array.
-///
-/// Format: `"entry0\0entry1\0entry2\0"` — each entry ends at a NUL byte.
-/// Entries that are not valid UTF-8 are silently skipped.
-/// At most `N` entries are stored; excess entries are silently dropped.
-
 // ---------------------------------------------------------------------------
-// parse_flat_strings helper
+// copy_user_string_array — read a NULL-terminated argv/envp pointer array
 // ---------------------------------------------------------------------------
 
-unsafe fn parse_flat_strings<'a, const N: usize>(
-    ptr: *const u8,
-    length: usize,
-    out: &mut [&'a [u8]; N],
-) -> usize {
-    let mut count = 0usize;
-    if ptr.is_null() || length == 0 || (ptr as u64) >= crate::process::USER_ADDR_LIMIT {
-        return 0;
-    }
-    let flat = core::slice::from_raw_parts(ptr, length);
-    let mut start = 0usize;
-    for (index, &byte) in flat.iter().enumerate() {
-        if byte == 0 {
-            if index > start && count < N {
-                let slice = &flat[start..index];
-                if core::str::from_utf8(slice).is_ok() {
-                    out[count] = slice;
-                    count += 1;
-                }
-            }
-            start = index + 1;
-        }
-    }
-    count
-}
-
-
-// ---------------------------------------------------------------------------
-// read_user_string_array — read a NULL-terminated argv/envp pointer array
-// ---------------------------------------------------------------------------
-
-/// Read a NULL-terminated array of NUL-terminated C string pointers from user space.
+/// Copy a NULL-terminated array of NUL-terminated user strings into `strings`.
 ///
-/// `array_ptr` is the VA of the first element (a `*const *const u8` in C terms).
-/// Each element is a 64-bit pointer to a NUL-terminated string.
-/// The array is terminated by a NULL (0) pointer.
-/// At most `MAX` entries are read; excess are silently dropped.
-///
-/// Returns the count of valid entries written.  The caller builds slices from
-/// `string_bufs` after this function returns (two-pass design to satisfy the
-/// borrow checker: write buffers first, then borrow them immutably).
-///
-/// # Safety
-/// All pointers are validated against USER_ADDR_LIMIT before access.
-unsafe fn read_user_string_array_into<const MAX: usize>(
+/// Each string is charged with its NUL and its 8-byte pointer slot against
+/// `budget` (what is left of `ARG_MAX`); E2BIG once it runs out, EFAULT for
+/// a pointer outside user space.
+unsafe fn copy_user_string_array(
     array_ptr: u64,
-    string_bufs: &mut [[u8; 256]; MAX],
-    string_lens: &mut [usize; MAX],
-) -> usize {
-    if array_ptr == 0 || array_ptr >= crate::process::USER_ADDR_LIMIT {
-        return 0;
+    strings: &mut alloc::vec::Vec<alloc::vec::Vec<u8>>,
+    budget: &mut usize,
+) -> Result<(), i64> {
+    if array_ptr == 0 {
+        return Ok(());
     }
-    let mut count = 0usize;
-    let mut index = 0usize;
-    while index < MAX {
-        let ptr_addr = array_ptr + (index as u64).wrapping_mul(8);
-        if ptr_addr + 8 > crate::process::USER_ADDR_LIMIT {
+    const POINTER_BYTES: usize = 8;
+    for index in 0u64.. {
+        let slot = array_ptr.checked_add(index * POINTER_BYTES as u64).ok_or(EFAULT)?;
+        let string_ptr = get_user(slot as *const u64)?;
+        if string_ptr == 0 {
             break;
         }
-        let str_ptr = core::ptr::read_volatile(ptr_addr as *const u64);
-        if str_ptr == 0 {
-            // NULL terminator — end of array.
-            break;
+        // The string, its NUL and its pointer slot must fit in the budget.
+        if *budget < POINTER_BYTES + 1 {
+            return Err(E2BIG);
         }
-        if str_ptr >= crate::process::USER_ADDR_LIMIT {
-            // Skip invalid (out-of-range) pointer; do not advance count.
-            index += 1;
-            continue;
-        }
-        // Write all bytes before any immutable borrows of the buffer.
-        let mut len = 0usize;
-        while len < 255 {
-            let byte = core::ptr::read_volatile((str_ptr + len as u64) as *const u8);
-            string_bufs[count][len] = byte;
-            if byte == 0 {
-                break;
-            }
-            len += 1;
-        }
-        string_bufs[count][len] = 0; // ensure NUL termination
-        string_lens[count] = len;
-        count += 1;
-        index += 1;
+        let string = copy_string_from_user(string_ptr as *const u8, *budget - POINTER_BYTES)
+            .map_err(|error| if error == ENAMETOOLONG { E2BIG } else { error })?;
+        *budget -= string.len() + 1 + POINTER_BYTES;
+        strings.push(string);
     }
-    count
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -476,22 +472,47 @@ pub(super) unsafe fn sys_exec(
     argv_ptr: u64,
     envp_ptr: u64,
 ) -> i64 {
-    let mut name_buf = [0u8; 512];
-    let name_len = match copy_user_cstr(name_ptr, &mut name_buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let name_buf = match copy_path_from_user(name_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let name = match core::str::from_utf8(&name_buf[..name_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let name_text = crate::fs::decode_name_bytes(&name_buf);
+    let name = name_text.as_str();
+
+    // argv and envp live in the image exec replaces: copy them to the heap
+    // first, bounded by ARG_MAX.
+    let mut argv_strings = alloc::vec::Vec::new();
+    let mut envp_strings = alloc::vec::Vec::new();
+    let mut budget = crate::loader::ARG_MAX;
+    if let Err(error) = copy_user_string_array(argv_ptr, &mut argv_strings, &mut budget)
+        .and_then(|()| copy_user_string_array(envp_ptr, &mut envp_strings, &mut budget))
+    {
+        return error;
+    }
 
     // Resolve via VFS first; fall back to legacy ramfs.
-    let vfs_inode = crate::fs::vfs_resolve(name, None).ok();
+    //
+    // The canonical path (absolute, no symbolic link, `.` or `..` left in
+    // it) names the file that really runs. Every decision about trust below
+    // uses it: deciding on the text the caller passed would trust
+    // `/system/bin/../../home/user/x`, or a symbolic link placed in
+    // /system/bin that points anywhere (bz-hb4). A relative path is taken
+    // from the working directory, as POSIX exec requires.
+    let absolute_name = if name.starts_with("//") {
+        alloc::string::String::from(name)
+    } else {
+        super::vfs::resolve_to_absolute(name)
+    };
+    let (canonical_path, vfs_inode) = match crate::fs::vfs_resolve_with_path(&absolute_name) {
+        Ok((path, inode)) => (Some(path), Some(inode)),
+        Err(_) => (None, None),
+    };
     let ramfs_data = if vfs_inode.is_none() { crate::fs::ramfs_find(name) } else { None };
+    // A built-in from the kernel's ramfs is found by its exact name.
+    let trust_path = canonical_path.as_deref().unwrap_or(name);
 
     // INODE_KERNEL_EXEC_ONLY check: reject userspace exec of kernel-only binaries.
-    if crate::fs::vfs_is_kernel_exec_only(name) {
+    if crate::fs::vfs_is_kernel_exec_only(trust_path) {
         return EPERM;
     }
 
@@ -531,13 +552,14 @@ pub(super) unsafe fn sys_exec(
 
     // Binary Permission Model — tier dispatch at exec time.
     //
-    // 1. Compute SHA-256 hash of PT_LOAD segments (binary identity).
-    // 2. Check Tier 1 (system binary path → full trust).
+    // 1. Compute the binary identity (SHA-256 over the ELF header, the
+    //    program header table and the PT_LOAD segments; crypto::binary_hash).
+    // 2. Check Tier 1 (canonical path under /system/bin → full trust).
     // 3. If permissiond is available, check Tier 2 (policy exists).
     // 4. If no policy, check Tier 3/4 via permissiond IPC or inheritance.
     //
     // Reference: docs/features/Binary Permission Model.md §Tier Dispatch.
-    let binary_hash = crate::loader::compute_binary_hash(elf_data);
+    let binary_hash = crate::crypto::binary_hash(elf_data);
     let has_perm_section = crate::permission::elf_has_bazzulto_permissions_section(elf_data);
 
     let exec_permission_tier_result = {
@@ -548,9 +570,9 @@ pub(super) unsafe fn sys_exec(
         });
 
         // Tier 1: system binary — unconditional full trust.
-        if crate::permission::is_system_binary_path(name) {
+        if crate::permission::is_system_binary_path(trust_path) {
             Some(crate::permission::resolve_exec_permissions(
-                name, has_perm_section, &parent_perms, &parent_actions, name,
+                trust_path, has_perm_section, &parent_perms, &parent_actions, name,
             ).unwrap_or_else(|| (parent_perms.clone(), parent_actions.clone())))
         }
         // Tier 2: check permissiond policy store (if permissiond available).
@@ -562,38 +584,56 @@ pub(super) unsafe fn sys_exec(
 
                 // Submit request to permissiond and let it decide.
                 let (caller_uid, has_tty) = crate::scheduler::with_scheduler(|s| {
-                    s.current_process().map(|p| (p.uid, true)).unwrap_or((0, false))
+                    s.current_process()
+                        .map(|p| (p.uid, crate::systemcalls::session_has_terminal(p.sid)))
+                        .unwrap_or((0, false))
                 });
                 let request = crate::permission::ipc_channel::PermRequest {
                     blocked_pid: crate::scheduler::with_scheduler(|s| s.current_pid()),
-                    binary_path: alloc::string::String::from(name),
+                    // The file that runs, which is what the user is asked about.
+                    binary_path: alloc::string::String::from(trust_path),
                     hash_hex: alloc::string::String::from(hex_str),
                     has_elf_section: has_perm_section,
                     caller_uid,
                     has_tty,
                 };
 
-                if let Some(_slot) = crate::permission::ipc_channel::submit_request(request) {
-                    // Block the current process while permissiond evaluates.
-                    crate::scheduler::with_scheduler(|scheduler| unsafe {
-                        scheduler.block_current();
-                    });
-
-                    // After unblock, check the response.
+                if crate::permission::ipc_channel::submit_request(request).is_some() {
+                    // Block until permissiond answers. Any signal wakes a
+                    // blocked process, so a wake-up alone proves nothing:
+                    // the loop sleeps again unless a decision arrived. A
+                    // signal the process must act on (Ctrl-C, a stop)
+                    // withdraws the request and ends exec with EINTR;
+                    // treating that wake-up as "no answer" would grant the
+                    // permissions without the user ever saying yes.
                     let current_pid = crate::scheduler::with_scheduler(|s| s.current_pid());
-                    match crate::permission::ipc_channel::take_response(current_pid) {
-                        Some(crate::permission::ipc_channel::PermDecision::Granted(patterns)) => {
+                    let outcome = loop {
+                        let step = crate::scheduler::with_scheduler(|scheduler| {
+                            if let Some(decision) = crate::permission::ipc_channel::take_response(current_pid) {
+                                return Some(Ok(decision));
+                            }
+                            if scheduler.current_process().map_or(false, |process| process.has_actionable_signal()) {
+                                crate::permission::ipc_channel::withdraw_request(current_pid);
+                                return Some(Err(EINTR));
+                            }
+                            // SAFETY: IRQs are disabled inside with_scheduler.
+                            unsafe { scheduler.block_current() };
+                            None
+                        });
+                        if let Some(outcome) = step {
+                            break outcome;
+                        }
+                    };
+                    match outcome {
+                        Err(error) => return error,
+                        Ok(crate::permission::ipc_channel::PermDecision::Granted(patterns)) => {
                             Some((patterns, parent_actions.clone()))
                         }
-                        Some(crate::permission::ipc_channel::PermDecision::GrantedInherited) => {
+                        Ok(crate::permission::ipc_channel::PermDecision::GrantedInherited) => {
                             Some((parent_perms.clone(), parent_actions.clone()))
                         }
-                        Some(crate::permission::ipc_channel::PermDecision::Denied) => {
+                        Ok(crate::permission::ipc_channel::PermDecision::Denied) => {
                             return EPERM;
-                        }
-                        None => {
-                            // No response (timeout/error) — fall through to Tier 4.
-                            Some((parent_perms.clone(), parent_actions.clone()))
                         }
                     }
                 } else {
@@ -610,42 +650,20 @@ pub(super) unsafe fn sys_exec(
         // Tier 4 (no permissiond): inherit from parent.
         else {
             crate::permission::resolve_exec_permissions(
-                name, has_perm_section, &parent_perms, &parent_actions, name,
+                trust_path, has_perm_section, &parent_perms, &parent_actions, name,
             )
         }
     };
 
-    // Parse argv: NULL-terminated array of NUL-terminated C string pointers.
-    // Two-pass: first write all strings into fixed buffers (read_user_string_array_into),
-    // then build immutable slices.  Cap at 64 entries to bound kernel stack usage.
-    let mut argv_bufs = [[0u8; 256]; 64];
-    let mut argv_lens = [0usize; 64];
-    let argv_count = read_user_string_array_into::<64>(argv_ptr, &mut argv_bufs, &mut argv_lens);
-    let parsed_argv: alloc::vec::Vec<&[u8]> = (0..argv_count)
-        .map(|i| &argv_bufs[i][..argv_lens[i]])
-        .collect();
-
     // POSIX-defensive: when the caller hands us an empty argv (or argv = NULL),
-    // inject the resolved program name as argv[0].  Every POSIX shell does this
-    // (`execve(path, [path, ...], envp)`), and musl ldso dereferences argv[0]
-    // very early during dynamic-linker init.  This mirrors what we do in the
-    // boot-time spawn paths and shields the system from any caller that
-    // forgets to set argv[0].
-    let argv0_default: [&[u8]; 1] = [name.as_bytes()];
-    let argv: alloc::vec::Vec<&[u8]> = if parsed_argv.is_empty() {
-        argv0_default.iter().copied().collect()
+    // inject the resolved program name as argv[0].  musl ldso dereferences
+    // argv[0] very early during dynamic-linker init.
+    let argv: alloc::vec::Vec<&[u8]> = if argv_strings.is_empty() {
+        alloc::vec![name.as_bytes()]
     } else {
-        parsed_argv
+        argv_strings.iter().map(|string| string.as_slice()).collect()
     };
-
-    // Parse envp: NULL-terminated array of NUL-terminated C string pointers.
-    // Cap at 128 entries.
-    let mut envp_bufs = [[0u8; 256]; 128];
-    let mut envp_lens = [0usize; 128];
-    let envp_count = read_user_string_array_into::<128>(envp_ptr, &mut envp_bufs, &mut envp_lens);
-    let envp: alloc::vec::Vec<&[u8]> = (0..envp_count)
-        .map(|i| &envp_bufs[i][..envp_lens[i]])
-        .collect();
+    let envp: alloc::vec::Vec<&[u8]> = envp_strings.iter().map(|string| string.as_slice()).collect();
 
     // Compute process identity for the auxiliary vector.
     //
@@ -697,6 +715,7 @@ pub(super) unsafe fn sys_exec(
             // appropriate access permission but an unrecognised format.
             return ENOEXEC;
         }
+        Err(crate::loader::LoaderError::ArgumentListTooLong) => return E2BIG,
         Err(_) => return ENOMEM,
     };
     // Box the page table outside with_physical_allocator to avoid re-entrant
@@ -764,12 +783,28 @@ pub(super) unsafe fn sys_exec(
                 }
             }
 
-            // Replace address space.
-            process.page_table = Some(loaded_page_table);
+            // Replace address space. Switch TTBR0 to the new table before
+            // the old one is dropped: a dropped table is freed (and the frames
+            // it alone maps with it) at the next allocator entry, so it must
+            // not be live by then. Its copy-on-write state goes with it: the
+            // PAGE_COW bits live in the old entries, not in the process.
+            let old_page_table = process.page_table.replace(loaded_page_table);
+            if let Some(page_table) = &process.page_table {
+                page_table.activate_el0();
+            }
+            drop(old_page_table);
             process.mmap_next_va = crate::process::MMAP_USER_BASE;
             process.mmap_regions.clear();
+            // POSIX exec: caught signals go back to the default action
+            // (their handlers lived in the old image); ignored ones stay ignored.
+            for action in process.signal_handlers.iter_mut() {
+                if matches!(action, crate::process::SignalAction::Handler { .. }) {
+                    *action = crate::process::SignalAction::Default;
+                }
+            }
             // Set initial program break for musl brk()/malloc().
             process.brk_base = loaded.brk_start;
+            process.set_name_from_path(name);
             process.brk_current = loaded.brk_start;
             // Register the demand-paged stack region for the new image.
             let stack_region = crate::process::MmapRegion {
@@ -777,6 +812,7 @@ pub(super) unsafe fn sys_exec(
                 length: loaded.stack_demand_top - loaded.stack_demand_base,
                 demand: true,
                 shared: false,
+                protection: crate::process::PROT_READ | crate::process::PROT_WRITE,
                 backing: crate::process::MmapBacking::Anonymous,
             };
             process.mmap_regions.insert(loaded.stack_demand_base, stack_region);
@@ -803,18 +839,17 @@ pub(super) unsafe fn sys_exec(
             }
             (*frame).x[1] = loaded.argv_va;
             (*frame).x[2] = loaded.envp_va;
+            // The FP/SIMD block that vectors.S parked below the frame at the
+            // svc is restored on the way out: zero it, or the new image starts
+            // with v0-v31 of the program it replaced (bz-3xv). FPCR = FPSR = 0
+            // as well, the state Linux gives a new image (fpsimd_flush_thread).
+            use crate::arch::arm64::exceptions::FP_STATE_BYTES;
+            core::ptr::write_bytes((frame as *mut u8).sub(FP_STATE_BYTES), 0, FP_STATE_BYTES);
 
             // Store the new environment in the process for getenv/putenv/execve.
             process.environ.clear();
             for env_entry in envp {
-                if let Ok(s) = core::str::from_utf8(env_entry) {
-                    process.environ.push(alloc::string::String::from(s));
-                }
-            }
-
-            // Activate the new page table.
-            if let Some(page_table) = &process.page_table {
-                page_table.activate_el0();
+                process.environ.push(crate::fs::decode_name_bytes(env_entry));
             }
         }
     });
@@ -907,9 +942,18 @@ pub(super) unsafe fn sys_clone(
     let is_thread_clone = (flags & CLONE_VM) != 0 && (flags & CLONE_THREAD) != 0;
 
     if !is_thread_clone {
-        // Non-thread clone: fall back to fork().
+        // Non-thread clone (fork, vfork, posix_spawn's CLONE_VM|CLONE_VFORK):
+        // the child gets a copy of the address space, so CLONE_VM is not
+        // honoured, but it does start on `child_stack` when one is given,
+        // where musl's __clone left the function and argument it pops.
         // SAFETY: frame is valid; IRQs are disabled at syscall entry.
-        return match crate::scheduler::with_scheduler(|scheduler| scheduler.fork(frame)) {
+        return match crate::scheduler::with_scheduler(|scheduler| {
+            let child_pid = scheduler.fork(frame)?;
+            if child_stack != 0 {
+                scheduler.set_fork_child_stack(child_pid, child_stack);
+            }
+            Ok::<_, crate::scheduler::ForkError>(child_pid)
+        }) {
             Ok(child_pid) => child_pid.index as i64,
             Err(_) => ENOMEM,
         };
@@ -931,11 +975,8 @@ pub(super) unsafe fn sys_clone(
     // Write child TID to *ptid if CLONE_PARENT_SETTID is set.
     // The write happens in the parent before returning to either thread.
     // Reference: Linux clone(2) — CLONE_PARENT_SETTID writes before returning.
-    if (flags & CLONE_PARENT_SETTID) != 0
-        && ptid != 0
-        && validate_user_pointer(ptid, core::mem::size_of::<u32>())
-    {
-        *(ptid as *mut u32) = child_pid.index as u32;
+    if (flags & CLONE_PARENT_SETTID) != 0 && ptid != 0 {
+        let _ = put_user(ptid as *mut u32, child_pid.index as u32);
     }
 
     // Store ctid in child process for CLONE_CHILD_CLEARTID (futex-on-thread-exit).
