@@ -16,6 +16,11 @@ esp/bazzulto.elf
 disk.img
 disk2.img
 
+# Release images (make iso, make release)
+bazzulto.iso
+bazzulto.qcow2
+bazzulto.qcow2.sha256
+
 # ---------------------------------------------------------------------------
 # Rust
 # ---------------------------------------------------------------------------
