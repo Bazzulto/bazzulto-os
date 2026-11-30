@@ -83,14 +83,19 @@ fn main() -> i32 {
 fn command_list() -> i32 {
     let mut found_any = false;
 
+    // Fonts sit in a font directory or in one family directory below it.
     for directory in SYSTEM_FONT_DIRECTORIES {
-        let entries = Directory::list_with_suffix(".ttf");
-        for entry_path in &entries {
-            if entry_path.starts_with(directory) {
-                write_stdout(entry_path);
-                write_stdout("\n");
-                found_any = true;
+        let mut font_paths = Directory::list_with_suffix_in(directory, ".ttf").unwrap_or_default();
+        for entry in bazzulto_io::directory::entries(directory).unwrap_or_default() {
+            if entry.kind == bazzulto_io::EntryKind::Directory {
+                let family_directory = alloc::format!("{}/{}", directory, entry.name);
+                font_paths.extend(Directory::list_with_suffix_in(&family_directory, ".ttf").unwrap_or_default());
             }
+        }
+        for entry_path in &font_paths {
+            write_stdout(entry_path);
+            write_stdout("\n");
+            found_any = true;
         }
     }
 

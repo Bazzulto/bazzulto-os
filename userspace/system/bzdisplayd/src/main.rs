@@ -68,19 +68,13 @@ fn main() {
     let font_id = match font_manager.load_font("JetBrainsMono", FontVariant::default()) {
         Ok(font_id) => font_id,
         Err(_) => {
-            // No TTF available — use embedded fallback if compiled in.
-            match font_manager.fallback_font_id() {
-                Some(font_id) => font_id,
-                None => {
-                    write_stderr(
-                        "bzdisplayd: no font available\
-                         — place JetBrainsMono-Regular.ttf in /system/fonts/JetBrainsMono/\n",
-                    );
-                    // Stay resident; a future fontmanager install will populate
-                    // /system/fonts/ and a service restart will find the font.
-                    render_loop_no_font();
-                }
-            }
+            write_stderr(
+                "bzdisplayd: no font available\
+                 — place JetBrainsMono-Regular.ttf in /system/fonts/JetBrainsMono/\n",
+            );
+            // Stay resident; a future fontmanager install will populate
+            // /system/fonts/ and a service restart will find the font.
+            render_loop_no_font();
         }
     };
 
@@ -106,7 +100,21 @@ fn main() {
     //
     // Protocol: raw UTF-8 bytes.  '\n' triggers a new line on screen.
     // '\r' is ignored (some services may emit CRLF).
+    publish_window_size(renderer.grid_size(&surface));
     render_loop(font_id, &mut font_manager, &mut surface, &mut renderer);
+}
+
+/// Report the text grid to the kernel TTY so TIOCGWINSZ returns what is
+/// really on screen, not the kernel console's 8x8 cell grid.
+fn publish_window_size((rows, cols): (u32, u32)) {
+    const TIOCSWINSZ: u64 = 0x5414; // Linux include/uapi/asm-generic/ioctls.h
+    let terminal = raw::raw_open(b"/dev/tty\0".as_ptr(), 0, 0);
+    if terminal < 0 {
+        return;
+    }
+    let window_size: [u16; 4] = [rows as u16, cols as u16, 0, 0];
+    raw::raw_ioctl(terminal as i32, TIOCSWINSZ, window_size.as_ptr() as u64);
+    raw::raw_close(terminal as i32);
 }
 
 // ---------------------------------------------------------------------------
@@ -125,11 +133,16 @@ fn main() {
 /// ANSI escape sequence parser state.
 ///
 /// Recognises the subset of CSI (Control Sequence Introducer) sequences
-/// used by Bazzulto coreutils:
+/// used by Bazzulto programs (sh, clear, edit):
 ///
-///   ESC [ 2 J   — erase entire display (clear screen)
-///   ESC [ H     — cursor home (move to row 1, col 1)
-///   ESC [ K     — erase to end of line
+///   ESC [ 2 J          — erase entire display (clear screen)
+///   ESC [ H            — cursor home (move to row 1, col 1)
+///   ESC [ <r> ; <c> H  — cursor position (1-based; `f` is a synonym)
+///   ESC [ K            — erase to end of line
+///   ESC [ <n> C / D    — cursor forward / backward
+///   ESC [ 7 m          — inverse video; ESC [ m, ESC [ 0 m, ESC [ 27 m end it
+///   ESC [ ? 25 l / h   — hide / show the cursor
+///   ESC [ ? 1049 h / l — switch to the alternate screen / back to the main one
 ///
 /// Any unrecognised sequence is silently discarded once the final byte
 /// (an ASCII letter) is received.
@@ -145,20 +158,9 @@ enum AnsiState {
 
 /// Set O_NONBLOCK on a file descriptor via fcntl(fd, F_SETFL, O_NONBLOCK).
 fn set_nonblock(fd: i32) {
-    const SYS_FCNTL: u64 = 128;
-    const F_SETFL: u64 = 4;
+    const F_SETFL: i32 = 4;
     const O_NONBLOCK: u64 = 0x800;
-    unsafe {
-        core::arch::asm!(
-            "svc #128",
-            in("x0") fd as u64,
-            in("x1") F_SETFL,
-            in("x2") O_NONBLOCK,
-            lateout("x0") _,
-            options(nostack),
-        );
-    }
-    let _ = SYS_FCNTL; // suppress unused warning
+    bazzulto_system::raw::raw_fcntl(fd, F_SETFL, O_NONBLOCK);
 }
 
 fn render_loop(
@@ -178,7 +180,9 @@ fn render_loop(
     let mut csi_buf = [0u8; 16];
     let mut csi_len: usize = 0;
 
-    // Cursor blink state.
+    // Cursor state: `cursor_enabled` follows ESC[?25l/h, `cursor_visible`
+    // is the blink phase, and the cell is only restored when it was drawn.
+    let mut cursor_enabled = true;
     let mut cursor_visible = true;
     let mut idle_ticks: u32 = 0;
     const BLINK_INTERVAL: u32 = 10; // 10 × 50ms = 500ms
@@ -194,7 +198,7 @@ fn render_loop(
         if bytes_read <= 0 {
             // No data available — blink the cursor while idle.
             idle_ticks += 1;
-            if idle_ticks >= BLINK_INTERVAL {
+            if idle_ticks >= BLINK_INTERVAL && cursor_enabled {
                 idle_ticks = 0;
                 cursor_visible = !cursor_visible;
                 if cursor_visible {
@@ -208,15 +212,13 @@ fn render_loop(
             continue;
         }
 
-        // Data arrived — ensure cursor is visible and reset blink timer.
-        idle_ticks = 0;
-        if !cursor_visible {
-            cursor_visible = true;
-        }
-
         // Erase the cursor before updating the text so the cursor cell is
         // restored to its normal appearance before new glyphs are rendered.
-        renderer.erase_cursor_with_font(font_id, font_manager, surface);
+        idle_ticks = 0;
+        if cursor_enabled && cursor_visible {
+            renderer.erase_cursor_with_font(font_id, font_manager, surface);
+        }
+        cursor_visible = true;
 
         for &byte in &read_buf[..bytes_read as usize] {
             // --- ANSI escape sequence state machine ---
@@ -237,7 +239,7 @@ fn render_loop(
                     // final byte is 0x40–0x7E (an ASCII letter or symbol).
                     if byte >= 0x40 && byte <= 0x7E {
                         // Final byte — dispatch the sequence.
-                        dispatch_csi(&csi_buf[..csi_len], byte, renderer, surface);
+                        dispatch_csi(&csi_buf[..csi_len], byte, font_id, font_manager, renderer, surface, &mut cursor_enabled);
                         ansi_state = AnsiState::Normal;
                     } else if csi_len < csi_buf.len() {
                         csi_buf[csi_len] = byte;
@@ -291,7 +293,9 @@ fn render_loop(
         }
 
         // Redraw the cursor at the updated position after rendering is done.
-        renderer.draw_cursor_with_font(font_id, font_manager, surface);
+        if cursor_enabled {
+            renderer.draw_cursor_with_font(font_id, font_manager, surface);
+        }
     }
 }
 
@@ -315,18 +319,42 @@ fn parse_csi_number(params: &[u8]) -> u32 {
 fn dispatch_csi(
     params: &[u8],
     final_byte: u8,
+    font_id: bazzulto_display::font_manager::FontId,
+    font_manager: &mut FontManager,
     renderer: &mut text_renderer::TextRenderer,
     surface: &mut framebuffer::FramebufferSurface,
+    cursor_enabled: &mut bool,
 ) {
     match final_byte {
         // ESC[2J — erase entire display.
         b'J' if params == b"2" => {
             renderer.clear_screen(surface);
         }
-        // ESC[H — cursor home (no parameters or "1;1").
-        b'H' if params.is_empty() || params == b"1;1" => {
-            renderer.cursor_home();
+        // ESC[H — cursor home; ESC[<row>;<col>H — cursor position.
+        b'H' | b'f' => {
+            let mut fields = params.split(|&byte| byte == b';');
+            let row = parse_csi_number(fields.next().unwrap_or(b""));
+            let col = parse_csi_number(fields.next().unwrap_or(b""));
+            renderer.move_to(row - 1, col - 1, surface);
         }
+        // ESC[<n>;...m — select graphic rendition: only inverse video.
+        b'm' => {
+            for field in params.split(|&byte| byte == b';') {
+                match field {
+                    b"7" => renderer.set_inverse(true),
+                    b"" | b"0" | b"27" => renderer.set_inverse(false),
+                    _ => {}
+                }
+            }
+        }
+        // ESC[?25l / ESC[?25h — hide / show the cursor.
+        b'l' if params == b"?25" => *cursor_enabled = false,
+        b'h' if params == b"?25" => *cursor_enabled = true,
+        // ESC[?1049h / ESC[?1049l — alternate screen (xterm). A full-screen
+        // program enters it at start and leaves it at exit, and the screen
+        // it covered comes back.
+        b'h' if params == b"?1049" => renderer.enter_alternate_screen(surface),
+        b'l' if params == b"?1049" => renderer.leave_alternate_screen(font_id, font_manager, surface),
         // ESC[K — erase from cursor to end of line.
         b'K' => {
             renderer.erase_to_end_of_line(surface);
