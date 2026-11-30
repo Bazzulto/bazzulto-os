@@ -31,12 +31,7 @@ pub(super) unsafe fn sys_clock_gettime(clock_id: i32, timespec_ptr: *mut u64) ->
             core::arch::asm!("mrs {}, cntfrq_el0", out(reg) cntfrq, options(nostack, nomem));
             (cntpct / cntfrq, (cntpct % cntfrq) * 1_000_000_000 / cntfrq)
         }
-        CLOCK_REALTIME => {
-            // Use PL031-derived wall clock: boot-time epoch + elapsed ticks.
-            let tick = crate::platform::qemu_virt::timer::current_tick();
-            let tick_ms = crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
-            crate::platform::qemu_virt::rtc::realtime_now(tick, tick_ms)
-        }
+        CLOCK_REALTIME => crate::platform::qemu_virt::rtc::wall_clock_now(),
         _ => return EINVAL,
     };
 
@@ -56,13 +51,9 @@ pub(super) unsafe fn sys_clock_gettime(clock_id: i32, timespec_ptr: *mut u64) ->
 ///
 /// Reference: POSIX.1-2017 nanosleep(2).
 pub(super) unsafe fn sys_nanosleep(timespec_ptr: *const u64, rmtp: *mut u64) -> i64 {
-    let seconds = match get_user(timespec_ptr) {
-        Ok(v) => v,
-        Err(_) => return EINVAL,
-    };
-    let nanoseconds = match get_user(timespec_ptr.add(1)) {
-        Ok(v) => v,
-        Err(_) => return EINVAL,
+    let [seconds, nanoseconds] = match get_user(timespec_ptr as *const [u64; 2]) {
+        Ok(timespec) => timespec,
+        Err(error) => return error,
     };
 
     // Convert the requested duration to kernel ticks.
@@ -87,27 +78,24 @@ pub(super) unsafe fn sys_nanosleep(timespec_ptr: *const u64, rmtp: *mut u64) -> 
     let now_tick = crate::platform::qemu_virt::timer::current_tick();
     let wake_at_tick = now_tick.saturating_add(ticks_to_sleep);
 
-    // Transition the current process to Sleeping, then yield.
-    // The scheduler's wake-up logic (in schedule()) will move it back to
-    // Ready once current_tick() >= wake_at_tick.
-    crate::scheduler::with_scheduler(|scheduler| {
-        if let Some(process) = scheduler.current_process_mut() {
-            process.state = crate::process::ProcessState::Sleeping { wake_at_tick };
-        }
-        // schedule() will see state != Running and will not re-enqueue us.
-        scheduler.schedule();
-    });
-
-    // After waking, check whether a signal caused the early wake-up.
-    // `pending_signals != 0` means at least one signal is queued; deliver_pending_signals
-    // (called by dispatch() after this function returns) will handle it.
+    // Sleep until wake_at_tick or a signal that has to be acted on. A signal
+    // that is discarded under its disposition (SIGCONT sent to a running job,
+    // SIGCHLD) also wakes the process; it goes back to sleep.
     // POSIX.1-2017 nanosleep(2): if interrupted by a signal, write remaining
     // time to *rmtp and return EINTR.
-    let has_pending_signal = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| p.pending_signals.load(core::sync::atomic::Ordering::Acquire) != 0)
-            .unwrap_or(false)
-    });
+    let has_pending_signal = loop {
+        let interrupted = crate::scheduler::with_scheduler(|scheduler| {
+            if let Some(process) = scheduler.current_process_mut() {
+                process.state = crate::process::ProcessState::Sleeping { wake_at_tick };
+            }
+            // schedule() will see state != Running and will not re-enqueue us.
+            scheduler.schedule();
+            scheduler.current_process().map_or(false, |process| process.has_actionable_signal())
+        });
+        if interrupted || crate::platform::qemu_virt::timer::current_tick() >= wake_at_tick {
+            break interrupted;
+        }
+    };
 
     if has_pending_signal {
         let woke_at = crate::platform::qemu_virt::timer::current_tick();
@@ -130,15 +118,12 @@ pub(super) unsafe fn sys_nanosleep(timespec_ptr: *const u64, rmtp: *mut u64) -> 
 // ---------------------------------------------------------------------------
 
 // ABI: gettimeofday(tv_ptr, tz_ptr) where tv_ptr points to two u64 words.
-// Returns wall-clock time via the PL031 RTC snapshot plus elapsed ticks.
+// Returns wall-clock time via the PL031 RTC snapshot plus CNTPCT_EL0.
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_gettimeofday(tv_ptr: *mut u64, tz_ptr: u64) -> i64 {
     if !tv_ptr.is_null() {
-        let tick    = crate::platform::qemu_virt::timer::current_tick();
-        let tick_ms = crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
-        let (seconds, nanoseconds) =
-            crate::platform::qemu_virt::rtc::realtime_now(tick, tick_ms);
+        let (seconds, nanoseconds) = crate::platform::qemu_virt::rtc::wall_clock_now();
         let useconds = nanoseconds / 1_000;
 
         if let Err(e) = put_user(tv_ptr, seconds) { return e; }

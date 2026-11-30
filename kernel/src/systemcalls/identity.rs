@@ -27,17 +27,7 @@ pub(super) unsafe fn sys_getgid() -> i64 {
 
 pub(super) unsafe fn sys_geteuid() -> i64 {
     crate::scheduler::with_scheduler(|s| {
-        let (pid, ppid, euid) = s.current_process()
-            .map(|p| (s.current_pid().index, p.parent_pid.map(|pp| pp.index).unwrap_or(0), p.euid))
-            .unwrap_or((0, 0, 0));
-        crate::drivers::uart::puts("[geteuid] pid=");
-        crate::drivers::uart::put_hex(pid as u64);
-        crate::drivers::uart::puts(" ppid=");
-        crate::drivers::uart::put_hex(ppid as u64);
-        crate::drivers::uart::puts(" euid=");
-        crate::drivers::uart::put_hex(euid as u64);
-        crate::drivers::uart::puts("\r\n");
-        euid as i64
+        s.current_process().map(|p| p.euid as i64).unwrap_or(0)
     })
 }
 
@@ -194,36 +184,41 @@ pub(super) unsafe fn sys_setregid(rgid: u32, egid: u32) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_getgroups(size: i32, list_ptr: *mut u32) -> i64 {
-    crate::scheduler::with_scheduler(|s| {
-        let p = match s.current_process() { Some(p) => p, None => return EPERM };
-        let ngroups = p.ngroups as i64;
-
-        if size == 0 {
-            // Return the number of supplementary groups.
-            return ngroups;
-        }
-        if (size as usize) < p.ngroups {
-            return EINVAL;
-        }
-        if list_ptr.is_null() {
-            return EINVAL;
-        }
-
-        // Validate user pointer.
-        if !crate::systemcalls::validate_user_pointer(
-            list_ptr as u64, p.ngroups * core::mem::size_of::<u32>()
-        ) {
-            return EFAULT;
-        }
-
-        for i in 0..p.ngroups {
-            core::ptr::write(list_ptr.add(i), p.supplemental_groups[i]);
-        }
-        ngroups
-    })
+    // User memory is written after the scheduler lock is released.
+    let groups = crate::scheduler::with_scheduler(|s| {
+        s.current_process().map(|p| (p.supplemental_groups, p.ngroups))
+    });
+    let (groups, ngroups) = match groups {
+        Some(groups) => groups,
+        None => return EPERM,
+    };
+    if size == 0 {
+        // Return the number of supplementary groups.
+        return ngroups as i64;
+    }
+    if (size as usize) < ngroups || list_ptr.is_null() {
+        return EINVAL;
+    }
+    let bytes = core::slice::from_raw_parts(groups.as_ptr() as *const u8, ngroups * core::mem::size_of::<u32>());
+    match copy_to_user(list_ptr as *mut u8, bytes) {
+        Ok(()) => ngroups as i64,
+        Err(error) => error,
+    }
 }
 
 pub(super) unsafe fn sys_setgroups(size: usize, list_ptr: *const u32) -> i64 {
+    if size > 16 {
+        return EINVAL;
+    }
+    if size > 0 && list_ptr.is_null() {
+        return EINVAL;
+    }
+    // User memory is read before the scheduler lock is taken.
+    let mut groups = [0u32; 16];
+    let bytes = core::slice::from_raw_parts_mut(groups.as_mut_ptr() as *mut u8, size * core::mem::size_of::<u32>());
+    if let Err(error) = copy_from_user(list_ptr as *const u8, bytes) {
+        return error;
+    }
     crate::scheduler::with_scheduler(|s| {
         let p = match s.current_process_mut() { Some(p) => p, None => return EPERM };
 
@@ -231,23 +226,7 @@ pub(super) unsafe fn sys_setgroups(size: usize, list_ptr: *const u32) -> i64 {
         if p.euid != 0 {
             return EPERM;
         }
-        if size > 16 {
-            return EINVAL;
-        }
-        if size > 0 && list_ptr.is_null() {
-            return EINVAL;
-        }
-
-        if size > 0 {
-            if !crate::systemcalls::validate_user_pointer(
-                list_ptr as u64, size * core::mem::size_of::<u32>()
-            ) {
-                return EFAULT;
-            }
-            for i in 0..size {
-                p.supplemental_groups[i] = core::ptr::read(list_ptr.add(i));
-            }
-        }
+        p.supplemental_groups[..size].copy_from_slice(&groups[..size]);
         p.ngroups = size;
         0
     })
@@ -261,22 +240,16 @@ pub(super) unsafe fn sys_setgroups(size: usize, list_ptr: *const u32) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_chmod(path_ptr: *const u8, mode: u32) -> i64 {
-    let mut path_buf = [0u8; 512];
-    let path_len = match copy_user_cstr(path_ptr, &mut path_buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let path_buf = match copy_path_from_user(path_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let path = match core::str::from_utf8(&path_buf[..path_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let path_text = crate::fs::decode_name_bytes(&path_buf);
+    let path = path_text.as_str();
 
-    let (euid, cwd) = crate::scheduler::with_scheduler(|s| {
-        let p = s.current_process().unwrap();
-        (p.euid, p.cwd.clone())
-    });
+    let euid = crate::scheduler::with_scheduler(|s| s.current_process().unwrap().euid);
 
-    let inode = match crate::fs::vfs_resolve(path, cwd.as_ref()) {
+    let inode = match crate::fs::vfs_resolve(&super::vfs::resolve_to_absolute(path)) {
         Ok(i) => i,
         Err(e) => return e.to_errno(),
     };
@@ -314,6 +287,81 @@ pub(super) unsafe fn sys_fchmod(fd: i32, mode: u32) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// utimensat — set access and modification times
+//
+// `path_ptr` NULL means the file open on `dirfd` (futimens). `times_ptr`
+// NULL sets both times to now. Setting a time other than now needs the
+// owner or root; setting both to now also allows anyone who may write.
+//
+// Reference: POSIX.1-2017 futimens(3p)/utimensat(3p), Linux utimensat(2).
+// ---------------------------------------------------------------------------
+
+pub(super) unsafe fn sys_utimensat(dirfd: i32, path_ptr: *const u8, times_ptr: *const u64, flags: i32) -> i64 {
+    const UTIME_NOW: u64 = 0x3fff_ffff;
+    const UTIME_OMIT: u64 = 0x3fff_fffe;
+    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+
+    let (now_seconds, now_nanoseconds) = crate::platform::qemu_virt::rtc::wall_clock_now();
+    let now = (now_seconds, now_nanoseconds as u32);
+    // (time to set or None to keep, explicitly given)
+    let mut requested = [(Some(now), false); 2];
+    if !times_ptr.is_null() {
+        for (index, slot) in requested.iter_mut().enumerate() {
+            let seconds = match get_user(times_ptr.add(index * 2)) { Ok(value) => value, Err(error) => return error };
+            let nanoseconds = match get_user(times_ptr.add(index * 2 + 1)) { Ok(value) => value, Err(error) => return error };
+            *slot = match nanoseconds {
+                UTIME_NOW => (Some(now), false),
+                UTIME_OMIT => (None, false),
+                0..=999_999_999 if (seconds as i64) >= 0 => (Some((seconds, nanoseconds as u32)), true),
+                _ => return EINVAL,
+            };
+        }
+    }
+
+    let (euid, inode) = if path_ptr.is_null() {
+        match get_inode_from_fd(dirfd) {
+            Some(pair) => pair,
+            None => return EBADF,
+        }
+    } else {
+        let path_text = match copy_path_from_user(path_ptr) {
+            Ok(path) => crate::fs::decode_name_bytes(&path),
+            Err(error) => return error,
+        };
+        let path = path_text.as_str();
+        if dirfd != AT_FDCWD && !path.starts_with('/') {
+            return EBADF;
+        }
+        let absolute = super::vfs::resolve_to_absolute(path);
+        let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            crate::fs::vfs_resolve_no_follow(&absolute)
+        } else {
+            crate::fs::vfs_resolve(&absolute)
+        };
+        let inode = match resolved {
+            Ok(inode) => inode,
+            Err(error) => return error.to_errno(),
+        };
+        let euid = crate::scheduler::with_scheduler(|s| s.current_process().map_or(0, |p| p.euid));
+        (euid, inode)
+    };
+
+    let stat = inode.stat();
+    if euid != 0 && euid != stat.uid {
+        if requested.iter().any(|&(_, explicit)| explicit) {
+            return EPERM;
+        }
+        if !super::current_process_may(&stat, crate::fs::inode::ACCESS_WRITE) {
+            return EACCES;
+        }
+    }
+    match inode.set_times(requested[0].0, requested[1].0) {
+        Ok(()) => 0,
+        Err(error) => error.to_errno(),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // chown / fchown — change file owner/group
 //
 // Only root (euid==0) can change the owner UID.
@@ -324,22 +372,19 @@ pub(super) unsafe fn sys_fchmod(fd: i32, mode: u32) -> i64 {
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_chown(path_ptr: *const u8, new_uid: u32, new_gid: u32) -> i64 {
-    let mut path_buf = [0u8; 512];
-    let path_len = match copy_user_cstr(path_ptr, &mut path_buf) {
-        Some(l) => l,
-        None => return EINVAL,
+    let path_buf = match copy_path_from_user(path_ptr) {
+        Ok(path) => path,
+        Err(error) => return error,
     };
-    let path = match core::str::from_utf8(&path_buf[..path_len]) {
-        Ok(s) => s,
-        Err(_) => return EINVAL,
-    };
+    let path_text = crate::fs::decode_name_bytes(&path_buf);
+    let path = path_text.as_str();
 
-    let (euid, inode_uid, groups, ngroups, cwd) = crate::scheduler::with_scheduler(|s| {
+    let (euid, inode_uid, groups, ngroups) = crate::scheduler::with_scheduler(|s| {
         let p = s.current_process().unwrap();
-        (p.euid, p.uid, p.supplemental_groups, p.ngroups, p.cwd.clone())
+        (p.euid, p.uid, p.supplemental_groups, p.ngroups)
     });
 
-    let inode = match crate::fs::vfs_resolve(path, cwd.as_ref()) {
+    let inode = match crate::fs::vfs_resolve(&super::vfs::resolve_to_absolute(path)) {
         Ok(i) => i,
         Err(e) => return e.to_errno(),
     };

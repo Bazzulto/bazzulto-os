@@ -445,6 +445,10 @@ pub fn resolve_exec_permissions(
 }
 
 /// Return `true` if `path` is a Tier-1 system binary path.
+///
+/// `path` must be canonical (`fs::vfs_resolve_with_path`): a prefix test on
+/// the text a caller passed would trust `/system/bin/../../home/user/x` and
+/// any symbolic link placed in /system/bin.
 pub fn is_system_binary_path(path: &str) -> bool {
     path.starts_with("//system:/bin/")
         || path.starts_with("//system:/sbin/")

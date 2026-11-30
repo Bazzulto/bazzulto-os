@@ -297,11 +297,13 @@ pub unsafe fn sys_sem_open(
         return EINVAL;
     }
 
-    // SAFETY: pointer validated above.
-    let name_bytes = core::slice::from_raw_parts(name_ptr as *const u8, name_length);
+    let name_bytes = match crate::systemcalls::copy_bytes_from_user(name_ptr as *const u8, name_length) {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
 
     let table_index_result: Result<usize, i64> = with_semaphore_table(|table| {
-        match table.find_by_name(name_bytes) {
+        match table.find_by_name(&name_bytes) {
             Some(index) => {
                 // Semaphore exists.
                 if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
@@ -322,7 +324,7 @@ pub unsafe fn sys_sem_open(
                     None => return Err(ENOMEM),
                 };
                 let mut name_bytes_fixed = [0u8; SEMAPHORE_NAME_MAX_LENGTH];
-                name_bytes_fixed[..name_length].copy_from_slice(name_bytes);
+                name_bytes_fixed[..name_length].copy_from_slice(&name_bytes);
                 table.entries[free_index] = Some(NamedSemaphore {
                     name_bytes: name_bytes_fixed,
                     name_length,
@@ -344,7 +346,8 @@ pub unsafe fn sys_sem_open(
     let semaphore_inode = SemaphoreInode::new(table_index);
     let descriptor = crate::fs::vfs::FileDescriptor::InoFile {
         inode: semaphore_inode,
-        position: 0,
+        position: crate::fs::vfs::FileOffset::new(0),
+        directory_path: None,
     };
 
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
@@ -422,6 +425,7 @@ pub unsafe fn sys_sem_close(fd: i32) -> i64 {
 /// Must be called with IRQs disabled.
 pub unsafe fn sys_sem_wait(fd: i32) -> i64 {
     const EBADF: i64 = -9;
+    const EINTR: i64 = -4;
 
     let table_index = match get_semaphore_table_index(fd) {
         Some(i) => i,
@@ -443,8 +447,14 @@ pub unsafe fn sys_sem_wait(fd: i32) -> i64 {
             return 0;
         }
 
-        // Value is 0 — enqueue current PID and block until sem_post wakes us.
-        crate::scheduler::with_scheduler(|scheduler| {
+        // Value is 0 — enqueue current PID and block until sem_post wakes us
+        // or a signal does. A process with a signal to act on must not
+        // block at all, or it could never be interrupted or stopped here
+        // (the EINTR contract in CLAUDE.md).
+        let blocked = crate::scheduler::with_scheduler(|scheduler| {
+            if scheduler.current_process().map_or(false, |process| process.has_actionable_signal()) {
+                return false;
+            }
             let current_pid = scheduler.current_pid();
             // SAFETY: with_semaphore_table accesses a different UnsafeCell and
             // does not re-enter with_scheduler.  IRQs are disabled throughout.
@@ -458,11 +468,31 @@ pub unsafe fn sys_sem_wait(fd: i32) -> i64 {
             // SAFETY: called with IRQs disabled; sets current process to Blocked
             // state and immediately switches to the next ready process.
             unsafe { scheduler.block_current() };
+            true
         });
+        if !blocked {
+            return EINTR;
+        }
 
-        // When unblocked by sem_post the token was transferred directly
-        // (sem_post dequeued our PID without incrementing value).
-        return 0;
+        // Two things wake us. sem_post dequeues our PID and hands us its
+        // token without incrementing the value, so if we are no longer in
+        // the queue we own a token and succeed. If we are still in the
+        // queue a signal woke us: leave the queue and report EINTR.
+        let woken_by_signal = crate::scheduler::with_scheduler(|scheduler| {
+            let current_pid = scheduler.current_pid();
+            // SAFETY: as above.
+            unsafe {
+                with_semaphore_table(|table| match &mut table.entries[table_index] {
+                    Some(semaphore) => {
+                        let before = semaphore.waiter_queue.len();
+                        semaphore.waiter_queue.retain(|pid| *pid != current_pid);
+                        semaphore.waiter_queue.len() != before
+                    }
+                    None => false,
+                })
+            }
+        });
+        return if woken_by_signal { EINTR } else { 0 };
     }
 }
 
@@ -550,11 +580,13 @@ pub unsafe fn sys_sem_unlink(name_ptr: u64, name_length: usize) -> i64 {
         return EINVAL;
     }
 
-    // SAFETY: pointer validated above.
-    let name_bytes = core::slice::from_raw_parts(name_ptr as *const u8, name_length);
+    let name_bytes = match crate::systemcalls::copy_bytes_from_user(name_ptr as *const u8, name_length) {
+        Ok(bytes) => bytes,
+        Err(error) => return error,
+    };
 
     with_semaphore_table(|table| {
-        let index = match table.find_by_name(name_bytes) {
+        let index = match table.find_by_name(&name_bytes) {
             Some(i) => i,
             None => return ENOENT,
         };
@@ -594,12 +626,10 @@ pub unsafe fn sys_sem_getvalue(fd: i32, value_ptr: u64) -> i64 {
     });
 
     match current_value {
-        Some(value) => {
-            // SAFETY: pointer validated above.
-            let destination = &mut *(value_ptr as *mut u32);
-            *destination = value;
-            0
-        }
+        Some(value) => match crate::systemcalls::put_user(value_ptr as *mut u32, value) {
+            Ok(()) => 0,
+            Err(error) => error,
+        },
         None => EINVAL,
     }
 }

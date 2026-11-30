@@ -319,6 +319,7 @@ unsafe fn get_queue_table_index(fd: i32) -> Option<usize> {
 ///
 /// Reference: POSIX.1-2017 `<mqueue.h>` struct mq_attr.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct MqAttr {
     /// Message queue flags (0 = blocking, O_NONBLOCK = non-blocking).
     mq_flags: i64,
@@ -346,6 +347,43 @@ const EBADF: i64  = -9;
 const EAGAIN: i64 = -11;
 const EMSGSIZE: i64 = -90;
 const EFAULT: i64 = -14;
+const EINTR: i64  = -4;
+
+/// Block the caller on one of a queue's waiter lists until a send or a
+/// receive wakes it, then let it re-check the queue.
+///
+/// Returns false without blocking when the caller has a signal to act on,
+/// so the call ends with EINTR and the process can be interrupted or
+/// stopped (the EINTR contract in CLAUDE.md). After waking, the caller
+/// takes its own PID out of the list: a signal wake-up leaves it behind,
+/// and a later pop would then "wake" a process blocked somewhere else.
+///
+/// # Safety
+/// Must be called with IRQs disabled.
+unsafe fn block_on_queue(table_index: usize, waiters: fn(&mut MessageQueue) -> &mut VecDeque<Pid>) -> bool {
+    crate::scheduler::with_scheduler(|scheduler| {
+        if scheduler.current_process().map_or(false, |process| process.has_actionable_signal()) {
+            return false;
+        }
+        let current_pid = scheduler.current_pid();
+        // SAFETY: the queue table is a separate cell and does not re-enter
+        // with_scheduler; IRQs stay disabled.
+        unsafe {
+            with_message_queue_table(|table| {
+                if let Some(queue) = &mut table.entries[table_index] {
+                    waiters(queue).push_back(current_pid);
+                }
+            });
+            scheduler.block_current();
+            with_message_queue_table(|table| {
+                if let Some(queue) = &mut table.entries[table_index] {
+                    waiters(queue).retain(|pid| *pid != current_pid);
+                }
+            });
+        }
+        true
+    })
+}
 
 /// O_CREAT — create the queue if it does not exist (Linux AArch64 value: 64).
 const O_CREAT: i32 = 64;
@@ -366,27 +404,11 @@ const O_NONBLOCK: i32 = 0x800;
 ///
 /// Returns `Some(len)` on success (len = number of bytes, not counting NUL),
 /// or `None` if the pointer is invalid or the string exceeds `buf.len() - 1`.
-///
-/// This mirrors `copy_user_cstr` in `crate::systemcalls` but is defined here
-/// to avoid a cross-crate dependency on a private systemcalls function.
 unsafe fn copy_nul_string(ptr: u64, buf: &mut [u8; 256]) -> Option<usize> {
-    const PAGE_SIZE: u64 = 4096;
-    if ptr < PAGE_SIZE || ptr >= crate::process::USER_ADDR_LIMIT {
-        return None;
-    }
-    let mut i = 0usize;
-    loop {
-        if i >= 255 {
-            return None; // string too long
-        }
-        let byte = core::ptr::read_volatile((ptr + i as u64) as *const u8);
-        if byte == 0 {
-            buf[i] = 0;
-            return Some(i);
-        }
-        buf[i] = byte;
-        i += 1;
-    }
+    let string = crate::systemcalls::copy_string_from_user(ptr as *const u8, buf.len() - 1).ok()?;
+    buf[..string.len()].copy_from_slice(&string);
+    buf[string.len()] = 0;
+    Some(string.len())
 }
 
 pub unsafe fn sys_mq_open(
@@ -406,11 +428,10 @@ pub unsafe fn sys_mq_open(
 
     // Optional attributes from user space.
     let (custom_max_messages, custom_max_message_size) = if attr_ptr != 0 {
-        if !crate::systemcalls::validate_user_pointer(attr_ptr, MQ_ATTR_SIZE) {
-            return EFAULT;
-        }
-        // SAFETY: validated above.
-        let attr = &*(attr_ptr as *const MqAttr);
+        let attr = match crate::systemcalls::get_user(attr_ptr as *const MqAttr) {
+            Ok(attr) => attr,
+            Err(error) => return error,
+        };
         let max_messages = if attr.mq_maxmsg > 0 && attr.mq_maxmsg as usize <= MESSAGE_QUEUE_DEFAULT_MAX_MESSAGES {
             attr.mq_maxmsg as usize
         } else {
@@ -468,7 +489,8 @@ pub unsafe fn sys_mq_open(
     let queue_inode = MqueueInode::new(table_index);
     let descriptor = crate::fs::vfs::FileDescriptor::InoFile {
         inode: queue_inode,
-        position: 0,
+        position: crate::fs::vfs::FileOffset::new(0),
+        directory_path: None,
     };
 
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
@@ -569,26 +591,15 @@ pub unsafe fn sys_mq_send(fd: i32, msg_ptr: u64, msg_length: usize, priority: u3
             return EBADF;
         }
 
-        crate::scheduler::with_scheduler(|scheduler| {
-            let current_pid = scheduler.current_pid();
-            unsafe {
-                with_message_queue_table(|table| {
-                    if let Some(queue) = &mut table.entries[table_index] {
-                        queue.send_waiters.push_back(current_pid);
-                    }
-                });
-            }
-            // SAFETY: IRQs disabled; switches to next ready process.
-            unsafe { scheduler.block_current() };
-        });
+        if !block_on_queue(table_index, |queue| &mut queue.send_waiters) {
+            return EINTR;
+        }
     }
 
-    // Read message data from user space.
-    // SAFETY: pointer validated above.
-    let user_data = core::slice::from_raw_parts(msg_ptr as *const u8, msg_length);
-
     let mut message_data = [0u8; MESSAGE_QUEUE_DEFAULT_MAX_MESSAGE_SIZE];
-    message_data[..msg_length].copy_from_slice(user_data);
+    if let Err(error) = crate::systemcalls::copy_from_user(msg_ptr as *const u8, &mut message_data[..msg_length]) {
+        return error;
+    }
 
     let message = Message {
         data: message_data,
@@ -651,17 +662,19 @@ pub unsafe fn sys_mq_receive(
                 return EMSGSIZE;
             }
 
-            // Copy message to user buffer.
-            // SAFETY: validated above.
-            let user_buf = core::slice::from_raw_parts_mut(buf_ptr as *mut u8, buf_length);
-            user_buf[..message.length].copy_from_slice(&message.data[..message.length]);
+            if let Err(error) = crate::systemcalls::copy_to_user(buf_ptr as *mut u8, &message.data[..message.length]) {
+                // Keep the message for a later receive with a valid buffer.
+                with_message_queue_table(|table| {
+                    if let Some(queue) = &mut table.entries[table_index] {
+                        queue.enqueue(message);
+                    }
+                });
+                return error;
+            }
 
-            // Write priority if requested.
-            if priority_ptr != 0
-                && crate::systemcalls::validate_user_pointer(priority_ptr, 4)
-            {
-                // SAFETY: validated above.
-                *(priority_ptr as *mut u32) = message.priority;
+            // An unwritable priority pointer is ignored: the message is already delivered.
+            if priority_ptr != 0 {
+                let _ = crate::systemcalls::put_user(priority_ptr as *mut u32, message.priority);
             }
 
             // Wake one send waiter.
@@ -685,18 +698,9 @@ pub unsafe fn sys_mq_receive(
             return EBADF;
         }
 
-        crate::scheduler::with_scheduler(|scheduler| {
-            let current_pid = scheduler.current_pid();
-            unsafe {
-                with_message_queue_table(|table| {
-                    if let Some(queue) = &mut table.entries[table_index] {
-                        queue.receive_waiters.push_back(current_pid);
-                    }
-                });
-            }
-            // SAFETY: IRQs disabled; switches to next ready process.
-            unsafe { scheduler.block_current() };
-        });
+        if !block_on_queue(table_index, |queue| &mut queue.receive_waiters) {
+            return EINTR;
+        }
     }
 }
 
@@ -754,12 +758,14 @@ pub unsafe fn sys_mq_getattr(fd: i32, attr_ptr: u64) -> i64 {
         None => return EBADF,
     };
 
-    // SAFETY: validated above.
-    let attr_out = attr_ptr as *mut MqAttr;
-    (*attr_out).mq_flags   = 0;
-    (*attr_out).mq_maxmsg  = max_messages as i64;
-    (*attr_out).mq_msgsize = max_message_size as i64;
-    (*attr_out).mq_curmsgs = current_messages as i64;
-
-    0
+    let attributes_out = MqAttr {
+        mq_flags:   0,
+        mq_maxmsg:  max_messages as i64,
+        mq_msgsize: max_message_size as i64,
+        mq_curmsgs: current_messages as i64,
+    };
+    match crate::systemcalls::put_user(attr_ptr as *mut MqAttr, attributes_out) {
+        Ok(()) => 0,
+        Err(error) => error,
+    }
 }

@@ -14,24 +14,12 @@ use super::*;
 ///
 /// Returns 0 on success, negative errno on failure.
 pub(super) unsafe fn sys_register_permissiond() -> i64 {
-    let (pid, has_perm, action_count, is_tier1) = crate::scheduler::with_scheduler(|s| {
-        let pid = s.current_pid();
-        let (has_perm, action_count) = s.current_process().map(|p| {
-            let has = p.granted_actions.contains(&crate::permission::ActionPermission::RegisterPermissiond);
-            (has, p.granted_actions.len())
-        }).unwrap_or((false, 0));
-        // Check if this PID's binary path would be Tier 1.
-        let is_tier1 = true; // can't easily check from here
-        (pid, has_perm, action_count, is_tier1)
+    let (pid, has_perm) = crate::scheduler::with_scheduler(|s| {
+        let has_perm = s.current_process().map(|p| {
+            p.granted_actions.contains(&crate::permission::ActionPermission::RegisterPermissiond)
+        }).unwrap_or(false);
+        (s.current_pid(), has_perm)
     });
-
-    crate::drivers::uart::puts("[bpm-reg] pid=");
-    crate::drivers::uart::put_hex(pid.index as u64);
-    crate::drivers::uart::puts(" has_perm=");
-    crate::drivers::uart::puts(if has_perm { "yes" } else { "no" });
-    crate::drivers::uart::puts(" actions=");
-    crate::drivers::uart::put_hex(action_count as u64);
-    crate::drivers::uart::puts("\r\n");
 
     if !has_perm {
         return EPERM;
@@ -49,7 +37,8 @@ pub(super) unsafe fn sys_register_permissiond() -> i64 {
 /// Writes a serialized PermRequest to the user buffer.
 ///
 /// Format (binary, little-endian):
-///   u32: blocked_pid_index
+///   u32: blocked process token (`ipc_channel::pid_token`: slot index,
+///        generation << 16), echoed back by `sys_bpm_respond`
 ///   u32: caller_uid
 ///   u8:  has_elf_section (0 or 1)
 ///   u8:  has_tty (0 or 1)
@@ -58,56 +47,46 @@ pub(super) unsafe fn sys_register_permissiond() -> i64 {
 ///   u16: binary_path_len
 ///   [u8; binary_path_len]: binary_path bytes
 ///
-/// Returns bytes written on success, 0 if no pending requests, negative errno.
+/// Returns the size of the request, 0 if none is pending, or a negative
+/// errno. A size larger than `buf_len` means nothing was copied and the
+/// request is still queued (like `snprintf`): call again with a buffer at
+/// least that big. The request leaves the queue only once it has been
+/// copied, so a small buffer or a bad pointer never loses it; a lost
+/// request would leave its process blocked in `exec` for ever.
 pub(super) unsafe fn sys_bpm_read_request(buf_ptr: *mut u8, buf_len: usize) -> i64 {
-    if !validate_user_pointer(buf_ptr as u64, buf_len) {
-        return EFAULT;
-    }
-
     let caller_pid = crate::scheduler::with_scheduler(|s| s.current_pid());
-    let request = match crate::permission::ipc_channel::read_next_request(caller_pid) {
-        Some(req) => req,
+    let (slot, message) = match crate::permission::ipc_channel::peek_next_request(caller_pid) {
+        Some((slot, request)) => (slot, serialize_request(request)),
         None => return 0, // No pending requests.
     };
-
-    // Serialize into user buffer.
-    let hash_bytes = request.hash_hex.as_bytes();
-    let path_bytes = request.binary_path.as_bytes();
-    let needed = 4 + 4 + 1 + 1 + 2 + hash_bytes.len() + 2 + path_bytes.len();
-    if buf_len < needed {
-        return EINVAL;
+    if buf_len < message.len() {
+        return message.len() as i64;
     }
-
-    let buf = core::slice::from_raw_parts_mut(buf_ptr, buf_len);
-    let mut off = 0;
-
-    // blocked_pid_index (u32 LE)
-    buf[off..off+4].copy_from_slice(&(request.blocked_pid.index as u32).to_le_bytes());
-    off += 4;
-    // caller_uid (u32 LE)
-    buf[off..off+4].copy_from_slice(&request.caller_uid.to_le_bytes());
-    off += 4;
-    // has_elf_section (u8)
-    buf[off] = if request.has_elf_section { 1 } else { 0 };
-    off += 1;
-    // has_tty (u8)
-    buf[off] = if request.has_tty { 1 } else { 0 };
-    off += 1;
-    // hash_hex_len (u16 LE) + hash_hex bytes
-    buf[off..off+2].copy_from_slice(&(hash_bytes.len() as u16).to_le_bytes());
-    off += 2;
-    buf[off..off+hash_bytes.len()].copy_from_slice(hash_bytes);
-    off += hash_bytes.len();
-    // binary_path_len (u16 LE) + binary_path bytes
-    buf[off..off+2].copy_from_slice(&(path_bytes.len() as u16).to_le_bytes());
-    off += 2;
-    buf[off..off+path_bytes.len()].copy_from_slice(path_bytes);
-    off += path_bytes.len();
-
-    off as i64
+    if let Err(error) = copy_to_user(buf_ptr, &message) {
+        return error;
+    }
+    crate::permission::ipc_channel::take_request(slot);
+    message.len() as i64
 }
 
-/// sys_bpm_respond(blocked_pid_index, decision, patterns_ptr, patterns_len)
+fn serialize_request(request: &crate::permission::ipc_channel::PermRequest) -> alloc::vec::Vec<u8> {
+    let hash_bytes = request.hash_hex.as_bytes();
+    let path_bytes = request.binary_path.as_bytes();
+    let mut message = alloc::vec::Vec::with_capacity(4 + 4 + 1 + 1 + 2 + hash_bytes.len() + 2 + path_bytes.len());
+    message.extend_from_slice(&crate::permission::ipc_channel::pid_token(request.blocked_pid).to_le_bytes());
+    message.extend_from_slice(&request.caller_uid.to_le_bytes());
+    message.push(request.has_elf_section as u8);
+    message.push(request.has_tty as u8);
+    message.extend_from_slice(&(hash_bytes.len() as u16).to_le_bytes());
+    message.extend_from_slice(hash_bytes);
+    // A path is at most PATH_MAX bytes from the user, at most 4 bytes per
+    // byte once decoded (`fs::decode_name_bytes`), so it fits in a u16.
+    message.extend_from_slice(&(path_bytes.len() as u16).to_le_bytes());
+    message.extend_from_slice(path_bytes);
+    message
+}
+
+/// sys_bpm_respond(blocked_pid_token, decision, patterns_ptr, patterns_len)
 ///
 /// Only callable by the registered permissiond.
 ///
@@ -118,7 +97,7 @@ pub(super) unsafe fn sys_bpm_read_request(buf_ptr: *mut u8, buf_len: usize) -> i
 ///
 /// Returns 0 on success, negative errno on failure.
 pub(super) unsafe fn sys_bpm_respond(
-    blocked_pid_index: u32,
+    blocked_pid_token: u32,
     decision: u32,
     patterns_ptr: *const u8,
     patterns_len: usize,
@@ -130,11 +109,11 @@ pub(super) unsafe fn sys_bpm_respond(
         1 => {
             // Parse granted patterns from userspace buffer.
             if patterns_len > 0 {
-                if !validate_user_pointer(patterns_ptr as u64, patterns_len) {
-                    return EFAULT;
-                }
-                let data = core::slice::from_raw_parts(patterns_ptr, patterns_len);
-                let text = match core::str::from_utf8(data) {
+                let data = match copy_bytes_from_user(patterns_ptr, patterns_len) {
+                    Ok(data) => data,
+                    Err(error) => return error,
+                };
+                let text = match core::str::from_utf8(&data) {
                     Ok(s) => s,
                     Err(_) => return EINVAL,
                 };
@@ -153,10 +132,8 @@ pub(super) unsafe fn sys_bpm_respond(
         _ => return EINVAL,
     };
 
-    let blocked_pid = crate::process::Pid::new(blocked_pid_index as u16, 1);
-
-    match crate::permission::ipc_channel::submit_response(caller_pid, blocked_pid, perm_decision) {
-        Ok(()) => {
+    match crate::permission::ipc_channel::submit_response(caller_pid, blocked_pid_token, perm_decision) {
+        Ok(blocked_pid) => {
             // Unblock the waiting process.
             crate::scheduler::with_scheduler(|scheduler| {
                 scheduler.unblock(blocked_pid);

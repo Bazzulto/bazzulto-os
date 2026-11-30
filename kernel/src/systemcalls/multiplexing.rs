@@ -41,6 +41,11 @@ pub(super) unsafe fn sys_poll(fds_ptr: *mut u8, nfds: usize, timeout_ms: i32) ->
     const POLLFD_SIZE: usize = 8;
 
     if nfds == 0 {
+        // No descriptors and no timeout: wait for a signal (musl's pause()).
+        if timeout_ms < 0 {
+            block_until_signal();
+            return EINTR;
+        }
         // Zero FDs: sleep for timeout and return 0.
         if timeout_ms > 0 {
             let tick_interval_ns = crate::platform::qemu_virt::timer::TICK_INTERVAL_MS * 1_000_000;
@@ -58,9 +63,15 @@ pub(super) unsafe fn sys_poll(fds_ptr: *mut u8, nfds: usize, timeout_ms: i32) ->
         return 0;
     }
 
-    if !validate_user_pointer(fds_ptr as u64, nfds * POLLFD_SIZE) {
-        return EINVAL;
-    }
+    let table_bytes = match nfds.checked_mul(POLLFD_SIZE) {
+        Some(bytes) if validate_user_pointer(fds_ptr as u64, bytes) => bytes,
+        _ => return EINVAL,
+    };
+    // The pollfd array is read into the kernel, updated there and copied back.
+    let mut poll_table = match copy_bytes_from_user(fds_ptr, table_bytes) {
+        Ok(table) => table,
+        Err(error) => return error,
+    };
 
     let mut ready_count: i64 = 0;
 
@@ -75,18 +86,13 @@ pub(super) unsafe fn sys_poll(fds_ptr: *mut u8, nfds: usize, timeout_ms: i32) ->
     let guard = fd_table_arc.lock();
 
     for index in 0..nfds {
-        // Byte pointer to start of this pollfd entry (8 bytes each).
-        let entry = fds_ptr.add(index * POLLFD_SIZE);
+        // This pollfd entry (8 bytes each).
+        let entry = &mut poll_table[index * POLLFD_SIZE..(index + 1) * POLLFD_SIZE];
 
         // Read fd at offset 0 (i32, little-endian).
-        let fd = i32::from_le_bytes([
-            *entry,
-            *entry.add(1),
-            *entry.add(2),
-            *entry.add(3),
-        ]);
+        let fd = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
         // Read events at offset 4 (u16, little-endian).
-        let events = u16::from_le_bytes([*entry.add(4), *entry.add(5)]);
+        let events = u16::from_le_bytes([entry[4], entry[5]]);
 
         let revents: u16 = if fd < 0 {
             // Negative fd: skip; revents must be 0.
@@ -100,17 +106,21 @@ pub(super) unsafe fn sys_poll(fds_ptr: *mut u8, nfds: usize, timeout_ms: i32) ->
         };
 
         // Write revents at offset 6 (u16, little-endian).
-        let rev_bytes = revents.to_le_bytes();
-        *entry.add(6) = rev_bytes[0];
-        *entry.add(7) = rev_bytes[1];
+        entry[6..8].copy_from_slice(&revents.to_le_bytes());
 
         if revents != 0 && revents != POLLNVAL {
             ready_count += 1;
         }
     }
-    ready_count
+    drop(guard);
+    match copy_to_user(fds_ptr, &poll_table) {
+        Ok(()) => ready_count,
+        Err(error) => error,
+    }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct FdSet {
     fds_bits: [u64; 16],
 }
@@ -144,6 +154,7 @@ impl FdSet {
 ///
 /// Reference: POSIX.1-2017 §<sys/time.h>.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct TimeVal {
     tv_sec:  i64,
     tv_usec: i64,
@@ -182,11 +193,10 @@ pub(super) unsafe fn sys_select(
         if !validate_user_pointer(readfds_ptr, core::mem::size_of::<FdSet>()) {
             return EINVAL;
         }
-        core::ptr::copy_nonoverlapping(
-            readfds_ptr as *const u8,
-            &mut in_readfds as *mut FdSet as *mut u8,
-            core::mem::size_of::<FdSet>(),
-        );
+        in_readfds = match get_user(readfds_ptr as *const FdSet) {
+            Ok(set) => set,
+            Err(error) => return error,
+        };
     }
 
     let mut in_writefds = FdSet { fds_bits: [0u64; 16] };
@@ -194,11 +204,10 @@ pub(super) unsafe fn sys_select(
         if !validate_user_pointer(writefds_ptr, core::mem::size_of::<FdSet>()) {
             return EINVAL;
         }
-        core::ptr::copy_nonoverlapping(
-            writefds_ptr as *const u8,
-            &mut in_writefds as *mut FdSet as *mut u8,
-            core::mem::size_of::<FdSet>(),
-        );
+        in_writefds = match get_user(writefds_ptr as *const FdSet) {
+            Ok(set) => set,
+            Err(error) => return error,
+        };
     }
 
     // exceptfds: validate pointer.  No fd type supported by this kernel generates
@@ -216,12 +225,10 @@ pub(super) unsafe fn sys_select(
         if !validate_user_pointer(timeout_ptr, core::mem::size_of::<TimeVal>()) {
             return EINVAL;
         }
-        let mut tv = TimeVal { tv_sec: 0, tv_usec: 0 };
-        core::ptr::copy_nonoverlapping(
-            timeout_ptr as *const u8,
-            &mut tv as *mut TimeVal as *mut u8,
-            core::mem::size_of::<TimeVal>(),
-        );
+        let tv = match get_user(timeout_ptr as *const TimeVal) {
+            Ok(tv) => tv,
+            Err(error) => return error,
+        };
         if tv.tv_sec == 0 && tv.tv_usec == 0 {
             // Non-blocking poll.
             0
@@ -275,28 +282,14 @@ pub(super) unsafe fn sys_select(
 
         if ready_count > 0 || timed_out || is_nonblocking {
             // Write result fd_sets back to userspace.
-            if readfds_ptr != 0 {
-                core::ptr::copy_nonoverlapping(
-                    &out_readfds as *const FdSet as *const u8,
-                    readfds_ptr as *mut u8,
-                    core::mem::size_of::<FdSet>(),
-                );
-            }
-            if writefds_ptr != 0 {
-                core::ptr::copy_nonoverlapping(
-                    &out_writefds as *const FdSet as *const u8,
-                    writefds_ptr as *mut u8,
-                    core::mem::size_of::<FdSet>(),
-                );
-            }
-            if exceptfds_ptr != 0 {
-                // Exceptional conditions are not tracked; always write a zeroed set.
-                let zeroed = FdSet { fds_bits: [0u64; 16] };
-                core::ptr::copy_nonoverlapping(
-                    &zeroed as *const FdSet as *const u8,
-                    exceptfds_ptr as *mut u8,
-                    core::mem::size_of::<FdSet>(),
-                );
+            // Exceptional conditions are not tracked; always write a zeroed set.
+            let zeroed = FdSet { fds_bits: [0u64; 16] };
+            for (set_ptr, set) in [(readfds_ptr, out_readfds), (writefds_ptr, out_writefds), (exceptfds_ptr, zeroed)] {
+                if set_ptr != 0 {
+                    if let Err(error) = put_user(set_ptr as *mut FdSet, set) {
+                        return error;
+                    }
+                }
             }
             return ready_count;
         }
