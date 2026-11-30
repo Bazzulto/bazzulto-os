@@ -86,7 +86,7 @@ context_switch:
 //   0x110   ESR_EL1 (not restored — read-only system register)
 //   0x118   FAR_EL1 (not restored)
 //
-// We restore: ELR_EL1, SPSR_EL1, SP_EL0, x0–x30.
+// We restore: ELR_EL1, SPSR_EL1, SP_EL0, x0–x30, and zero v0–v31, FPCR, FPSR.
 // Then `add sp, sp, #288` + `eret`.
 //
 // Reference: ARM ARM DDI 0487 D1.10.1 (exception return), C6.2.87 (ERET).
@@ -120,6 +120,49 @@ process_entry_trampoline_el0:
     ldp  x26, x27, [sp, #0x0D0]
     ldp  x28, x29, [sp, #0x0E0]
     ldr  x30,      [sp, #0x0F0]
+
+    // Start the new image with zeroed FP/SIMD state. Nothing restores it on
+    // this path, so v0-v31, FPCR and FPSR still hold whatever the process
+    // that ran before (and the kernel code since) left in them: without
+    // this, a new process could read another process's registers (bz-3xv).
+    // MOVI Vd.2D, #0 clears all 128 bits; FPCR = 0 is round-to-nearest with
+    // no traps, the state Linux gives a new image (fpsimd_flush_thread).
+    // Reference: ARM ARM DDI 0487 C7.2 (MOVI), the FPCR and FPSR register
+    // descriptions.
+    movi v0.2d,  #0
+    movi v1.2d,  #0
+    movi v2.2d,  #0
+    movi v3.2d,  #0
+    movi v4.2d,  #0
+    movi v5.2d,  #0
+    movi v6.2d,  #0
+    movi v7.2d,  #0
+    movi v8.2d,  #0
+    movi v9.2d,  #0
+    movi v10.2d, #0
+    movi v11.2d, #0
+    movi v12.2d, #0
+    movi v13.2d, #0
+    movi v14.2d, #0
+    movi v15.2d, #0
+    movi v16.2d, #0
+    movi v17.2d, #0
+    movi v18.2d, #0
+    movi v19.2d, #0
+    movi v20.2d, #0
+    movi v21.2d, #0
+    movi v22.2d, #0
+    movi v23.2d, #0
+    movi v24.2d, #0
+    movi v25.2d, #0
+    movi v26.2d, #0
+    movi v27.2d, #0
+    movi v28.2d, #0
+    movi v29.2d, #0
+    movi v30.2d, #0
+    movi v31.2d, #0
+    msr  fpcr, xzr
+    msr  fpsr, xzr
 
     // Discard the frame — eret will switch to EL0 with SPSR/ELR values set above.
     add  sp,  sp,  #288

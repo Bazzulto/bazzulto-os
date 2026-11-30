@@ -92,8 +92,8 @@ static MEMORY_STATE: SyncUnsafeCell<Option<GlobalMemoryState>> =
 /// Handles two classes of faults:
 ///   1. Translation fault (DFSC=0b000100) within a demand-paged region:
 ///      allocate a zeroed page, map it R/W, and resume.
-///   2. Permission fault (DFSC=0b001100) on a CoW page:
-///      copy the shared page, remap R/W, and resume.
+///   2. Permission fault (DFSC=0b001100) on a write to a CoW page:
+///      `PageTable::break_copy_on_write` gives the page a frame of its own.
 ///
 /// Returns `true` if the fault was handled and execution can resume.
 /// Returns `false` if the fault is unrecoverable (caller must deliver SIGSEGV).
@@ -123,14 +123,21 @@ pub unsafe fn handle_page_fault(fault_address: u64, iss: u32, is_data_abort: boo
         // Identify the demand region containing the faulting VA, and clone its
         // backing so we can act on it outside the scheduler lock.
         let region_info = crate::scheduler::with_scheduler(|scheduler| {
-            scheduler.current_process().and_then(|process| {
+            scheduler.current_address_space().and_then(|process| {
                 process.mmap_regions.values().find(|r| {
                     r.demand && page_va >= r.base && page_va < r.base + r.length
-                }).map(|r| (r.base, r.backing.clone()))
+                }).map(|r| (r.base, r.backing.clone(), r.protection))
             })
         });
 
-        if let Some((region_base, backing)) = region_info {
+        if let Some((region_base, backing, protection)) = region_info {
+            // PROT_NONE: the access itself is the error.
+            if protection == 0 {
+                return false;
+            }
+            // The page is filled through the HHDM, so it needs no user write
+            // permission to be populated.
+            let page_flags = virtual_memory::user_page_flags(protection);
             return with_kernel_page_table(|_kernel_pt, phys_alloc| -> bool {
                 let new_phys = match phys_alloc.alloc() {
                     Some(p) => p,
@@ -160,15 +167,20 @@ pub unsafe fn handle_page_fault(fault_address: u64, iss: u32, is_data_abort: boo
                     }
                 }
 
-                // Map into the process's TTBR0 table.
-                crate::scheduler::with_scheduler(|scheduler| {
-                    if let Some(process) = scheduler.current_process_mut() {
-                        if let Some(user_pt) = process.page_table.as_mut() {
-                            let va = crate::memory::VirtualAddress::new(page_va);
-                            let _ = user_pt.map(va, new_phys, PAGE_FLAGS_USER_DATA, phys_alloc);
-                        }
-                    }
+                // Map into the process's TTBR0 table, unless the page is
+                // already there (another thread of the address space faulted
+                // on it first): overwriting it would lose its data and leak
+                // its frame.
+                let mapped = crate::scheduler::with_scheduler(|scheduler| {
+                    let Some(user_pt) = scheduler.current_address_space_mut()
+                        .and_then(|process| process.page_table.as_mut()) else { return false };
+                    let va = crate::memory::VirtualAddress::new(page_va);
+                    user_pt.translate(va).is_none()
+                        && user_pt.map(va, new_phys, page_flags, phys_alloc).is_ok()
                 });
+                if !mapped {
+                    phys_alloc.free_page(new_phys);
+                }
 
                 true
             });
@@ -186,7 +198,7 @@ pub unsafe fn handle_page_fault(fault_address: u64, iss: u32, is_data_abort: boo
         crate::uart::put_hex(sp_el0);
         crate::uart::puts("\r\n");
         crate::scheduler::with_scheduler(|scheduler| {
-            if let Some(process) = scheduler.current_process() {
+            if let Some(process) = scheduler.current_address_space() {
                 for r in process.mmap_regions.values() {
                     if r.demand {
                         crate::uart::puts("  demand region: [");
@@ -209,41 +221,27 @@ pub unsafe fn handle_page_fault(fault_address: u64, iss: u32, is_data_abort: boo
         return false;
     }
 
-    // Check if this VA is a CoW page in the current process.
-    let shared_phys = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .and_then(|process| process.cow_pages.get(&page_va).copied())
-    });
-
-    let shared_phys = match shared_phys {
-        Some(phys) => phys,
-        None => return false, // not a CoW page
-    };
-
-    // Allocate a fresh page and copy the shared contents.
-    with_kernel_page_table(|_kernel_pt, phys_alloc| -> bool {
-        let new_phys = match phys_alloc.alloc() {
-            Some(p) => p,
-            None => return false, // OOM
-        };
-
-        let hhdm = phys_alloc.hhdm_offset();
-        let src_ptr = shared_phys.to_virtual(hhdm).as_ptr::<u8>();
-        let dst_ptr = new_phys.to_virtual(hhdm).as_ptr::<u8>();
-        core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, 4096);
-
-        // Map the new private page into the process's TTBR0 table.
+    // A write to a copy-on-write page: the PAGE_COW bit in its entry is the
+    // record (see `virtual_memory::PAGE_COW`). The private copy gets the
+    // protection of its region; a region that is not writable makes the
+    // write an error even though the page is shared. No user memory is
+    // touched here (the copy goes through the HHDM), so the whole fix-up
+    // runs under the scheduler lock.
+    with_physical_allocator(|phys_alloc| {
         crate::scheduler::with_scheduler(|scheduler| {
-            if let Some(process) = scheduler.current_process_mut() {
-                if let Some(user_pt) = process.page_table.as_mut() {
-                    let va = crate::memory::VirtualAddress::new(page_va);
-                    let _ = user_pt.map(va, new_phys, PAGE_FLAGS_USER_DATA, phys_alloc);
-                }
-                process.cow_pages.remove(&page_va);
-            }
-        });
-
-        true
+            let Some(process) = scheduler.current_address_space_mut() else { return false };
+            let region_protection = process.mmap_regions.range(..=page_va).next_back()
+                .filter(|(_, region)| page_va < region.base + region.length)
+                .map(|(_, region)| region.protection);
+            let private_page_flags = match region_protection {
+                Some(protection) if protection & crate::process::PROT_WRITE == 0 => return false,
+                Some(protection) => virtual_memory::user_page_flags(protection),
+                // Memory mapped by the ELF loader is not tracked as a region.
+                None => PAGE_FLAGS_USER_DATA,
+            };
+            let Some(user_pt) = process.page_table.as_mut() else { return false };
+            user_pt.break_copy_on_write(VirtualAddress::new(page_va), private_page_flags, phys_alloc)
+        })
     })
 }
 
@@ -294,10 +292,12 @@ pub unsafe fn memory_init(
         static _text_start: u8;
         static _text_end: u8;
         static _kernel_end: u8;
+        static boot_stack_guard: u8;
     }
     let text_start_virt = unsafe { &_text_start as *const u8 as u64 };
     let text_end_virt   = unsafe { &_text_end   as *const u8 as u64 };
     let kernel_end_virt = unsafe { &_kernel_end as *const u8 as u64 };
+    let boot_stack_guard_virt = unsafe { &boot_stack_guard as *const u8 as u64 };
 
     // .text — executable
     let mut va = text_start_virt;
@@ -307,8 +307,13 @@ pub unsafe fn memory_init(
         va += page_size;
     }
 
-    // .rodata / .data / .bss — not executable
+    // .rodata / .data / .bss — not executable, except the boot stack's guard
+    // page (start.S), which stays unmapped.
     while va < kernel_end_virt {
+        if va == boot_stack_guard_virt {
+            va += page_size;
+            continue;
+        }
         let pa = PhysicalAddress::new(va - kernel_virt_base + kernel_phys_base);
         page_table.map(VirtualAddress::new(va), pa, PAGE_FLAGS_KERNEL_DATA, &mut phys)?;
         va += page_size;
@@ -446,6 +451,7 @@ where
     let state = (*MEMORY_STATE.0.get())
         .as_mut()
         .expect("memory_init() not called");
+    virtual_memory::reclaim_dead_page_tables(&mut *state.physical.get());
     let heap = &mut *state.heap.get();
     let page_table = &mut *state.page_table.get();
     let physical = &mut *state.physical.get();
@@ -467,6 +473,7 @@ where
     let state = (*MEMORY_STATE.0.get())
         .as_mut()
         .expect("memory_init() not called");
+    virtual_memory::reclaim_dead_page_tables(&mut *state.physical.get());
     f(&mut *state.page_table.get(), &mut *state.physical.get())
 }
 
@@ -478,7 +485,10 @@ pub fn physical_stats() -> (u64, u64) {
     unsafe {
         with_physical_allocator(|phys| {
             let page_size = physical::read_page_size();
-            let total = phys.total_bytes();
+            // The RAM the firmware reported as usable, not the highest
+            // physical address: on QEMU `virt` RAM starts at 1 GiB, so the
+            // highest address of a 2 GiB machine is 3 GiB.
+            let total = phys.usable_bytes();
             let free = phys.free_page_count() as u64 * page_size;
             (total, free)
         })
@@ -496,46 +506,6 @@ where
     let state = (*MEMORY_STATE.0.get())
         .as_mut()
         .expect("memory_init() not called");
+    virtual_memory::reclaim_dead_page_tables(&mut *state.physical.get());
     f(&mut *state.physical.get())
-}
-
-/// Pre-fault all demand pages in the range `[ptr, ptr + len)` for write access.
-///
-/// Syscalls that write to user-provided buffers from kernel context (EL1) must
-/// call this before writing, because EL1 data aborts do not go through the
-/// demand-paging fault handler — they halt the kernel.
-///
-/// For each 4 KiB page overlapping the range, if the page is part of a
-/// demand-mapped region and not yet backed by a physical page, this function
-/// allocates and maps it exactly as `handle_page_fault` would.
-///
-/// Returns `true` if all pages were successfully faulted in (or were already
-/// mapped).  Returns `false` if any page could not be mapped (OOM or the
-/// range is outside any known demand region — caller should return EFAULT).
-///
-/// # Safety
-/// Must be called with IRQs disabled.  `ptr` must be a user virtual address.
-pub unsafe fn fault_in_user_write_pages(ptr: u64, len: usize) -> bool {
-    if len == 0 {
-        return true;
-    }
-
-    let page_size: u64 = 4096;
-    let start_page = ptr & !(page_size - 1);
-    let end_byte   = ptr.saturating_add(len as u64);
-    let end_page   = (end_byte + page_size - 1) & !(page_size - 1);
-
-    let mut page_va = start_page;
-    while page_va < end_page {
-        // Synthesise a level-3 translation fault ISS (DFSC = 0b000111).
-        // handle_page_fault allocates and maps the page if it belongs to a
-        // demand region.  If the page is already mapped, handle_page_fault
-        // returns false (no translation fault to handle), which is fine —
-        // the page is already backed and writable from EL1.
-        let iss: u32 = 0b000111; // translation fault, level 3, data abort
-        let _ = handle_page_fault(page_va, iss, true);
-        page_va += page_size;
-    }
-
-    true
 }

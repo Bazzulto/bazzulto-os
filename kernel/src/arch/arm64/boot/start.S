@@ -24,6 +24,18 @@ _start:
     add  x9, x9, :lo12:stack_top
     mov  sp, x9
 
+    // Paint the boot stack with KERNEL_STACK_PAINT (process/mod.rs) so
+    // /proc/kstack can measure its deepest use.
+    adrp x10, stack_bottom
+    add  x10, x10, :lo12:stack_bottom
+    mov  x11, #0x5afe
+    movk x11, #0x5afe, lsl #16
+    movk x11, #0x5afe, lsl #32
+    movk x11, #0x5afe, lsl #48
+1:  str  x11, [x10], #8
+    cmp  x10, x9
+    b.lo 1b
+
     // Clear frame pointer so stack traces terminate here.
     mov x29, #0
 
@@ -43,8 +55,16 @@ _start:
 // and nested function calls during mount pushed total usage past 16 KiB,
 // corrupting BSS statics below stack_bottom.  64 KiB matches the per-process
 // kernel stack size (KERNEL_STACK_SIZE in process/mod.rs).
+//
+// boot_stack_guard is a page that memory_init leaves unmapped, so an overflow
+// faults (and vectors.S reports it) instead of overwriting the BSS below.
 .section .bss
-.align 4        // 2^4 = 16-byte alignment — required by AAPCS64
+.balign 4096
+.global boot_stack_guard
+boot_stack_guard:
+    .space 4096
+.global stack_bottom
 stack_bottom:
     .space 65536
+.global stack_top
 stack_top:

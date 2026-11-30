@@ -22,8 +22,6 @@ use crate::memory::virtual_memory::{
 };
 use crate::memory::address::{PhysicalAddress, VirtualAddress};
 use crate::memory::physical::PhysicalAllocator;
-use crate::process::SIGNAL_TRAMPOLINE_VA;
-use crate::process::SIGNAL_TRAMPOLINE_INSTRUCTION;
 
 // ---------------------------------------------------------------------------
 // ELF64 constants
@@ -147,6 +145,8 @@ pub enum LoaderError {
     Truncated,
     /// The binary was not found in the VFS or ramfs.
     NotFound,
+    /// argv and envp together exceed `ARG_MAX` (exec reports E2BIG).
+    ArgumentListTooLong,
 }
 
 impl From<MapError> for LoaderError {
@@ -263,10 +263,9 @@ pub struct LoadedImage {
     pub page_table: PageTable,
     /// Base virtual address of the demand-paged stack region.
     ///
-    /// The physical page at `stack_top - page_size` is mapped immediately (it
-    /// holds argv/envp).  The rest of `[stack_demand_base, stack_top - page_size)`
-    /// is registered as a demand region: the page fault handler maps pages there
-    /// on first access.
+    /// The top pages that hold argv/envp are mapped immediately.  The rest of
+    /// `[stack_demand_base, stack_top)` is registered as a demand region: the
+    /// page fault handler maps pages there on first access.
     pub stack_demand_base: u64,
     /// Virtual address one past the end of the stack demand region (== stack top).
     pub stack_demand_top: u64,
@@ -307,69 +306,26 @@ const USER_IMAGE_BASE: u64 = 0x0000_0000_0040_0000;
 /// Virtual address of the user stack top.
 ///
 /// The stack grows downward from this address.  We place it just below the
-/// 48-bit user limit (2^47) to leave room for the signal trampoline and mmap.
+/// 48-bit user limit (2^47) to leave room for mmap.
 const USER_STACK_TOP_BASE: u64 = 0x0000_7FFF_FFFF_F000;
+
+/// Bytes argv and envp may take on the initial stack: every string with its
+/// NUL plus its 8-byte pointer slot (POSIX ARG_MAX; musl's limits.h and a
+/// small Linux use 128 KiB).
+pub const ARG_MAX: usize = 128 * 1024;
+
+/// Pages the initial stack can need: `ARG_MAX` plus the argc/NULL/auxv
+/// header and the AT_RANDOM bytes, which fit in one more page.
+const INITIAL_STACK_MAX_PAGES: usize = ARG_MAX / 4096 + 2;
+
+/// Bytes `strings` charge against `ARG_MAX`.
+pub fn argument_bytes(strings: &[&[u8]]) -> usize {
+    strings.iter().map(|string| string.len() + 1 + 8).sum()
+}
 
 // ---------------------------------------------------------------------------
 // load_elf()
 // ---------------------------------------------------------------------------
-
-/// Compute the SHA-256 hash over all PT_LOAD segments of an ELF binary.
-///
-/// This is the **binary identity** used as the key for the BPM policy store.
-/// Hashes the raw bytes of each loadable segment in program-header order.
-/// For static binaries (v1.0), this is the complete identity.  For dynamic
-/// binaries (post-v1.0), the Merkle root would chain this with library hashes.
-///
-/// Returns the 32-byte SHA-256 digest, or `None` if the ELF is malformed.
-///
-/// Reference: docs/features/Binary Permission Model.md §Merkle root computation.
-pub fn compute_binary_hash(elf_data: &[u8]) -> Option<[u8; 32]> {
-    if elf_data.len() < 64 { return None; }
-
-    let e_phoff = u64::from_le_bytes(
-        elf_data[32..40].try_into().unwrap_or([0; 8])
-    ) as usize;
-    let e_phentsize = u16::from_le_bytes(
-        elf_data[54..56].try_into().unwrap_or([0; 2])
-    ) as usize;
-    let e_phnum = u16::from_le_bytes(
-        elf_data[56..58].try_into().unwrap_or([0; 2])
-    ) as usize;
-
-    if e_phoff == 0 || e_phentsize < 56 || e_phnum == 0 {
-        return None;
-    }
-
-    let mut hasher = crate::crypto::Sha256::new();
-    let mut found_load = false;
-
-    for i in 0..e_phnum {
-        let ph_offset = e_phoff + i * e_phentsize;
-        if ph_offset + e_phentsize > elf_data.len() { break; }
-
-        let p_type = u32::from_le_bytes(
-            elf_data[ph_offset..ph_offset + 4].try_into().unwrap_or([0; 4])
-        );
-        if p_type != PT_LOAD { continue; }
-
-        let p_offset = u64::from_le_bytes(
-            elf_data[ph_offset + 8..ph_offset + 16].try_into().unwrap_or([0; 8])
-        ) as usize;
-        let p_filesz = u64::from_le_bytes(
-            elf_data[ph_offset + 32..ph_offset + 40].try_into().unwrap_or([0; 8])
-        ) as usize;
-
-        if p_filesz == 0 { continue; }
-        let end = p_offset.saturating_add(p_filesz).min(elf_data.len());
-        if p_offset >= end { continue; }
-
-        hasher.update(&elf_data[p_offset..end]);
-        found_load = true;
-    }
-
-    if found_load { Some(hasher.finalize()) } else { None }
-}
 
 /// Parse and load an ELF64 binary into a new user address space.
 ///
@@ -377,9 +333,8 @@ pub fn compute_binary_hash(elf_data: &[u8]) -> Option<[u8; 32]> {
 ///   1. Validate ELF header.
 ///   2. Allocate a new user PageTable.
 ///   3. For each PT_LOAD segment: allocate physical pages, copy data, map.
-///   4. Map the signal trampoline.
-///   5. Allocate and map the user stack (with a guard page).
-///   6. Return entry point (ASLR-adjusted) + initial SP.
+///   4. Allocate and map the user stack (with a guard page).
+///   5. Return entry point (ASLR-adjusted) + initial SP.
 ///
 /// # Safety
 /// `elf_data` must be a valid ELF64 binary.
@@ -405,6 +360,10 @@ pub unsafe fn load_elf(
     envp: &[&[u8]],
     identity: ProcessIdentity,
 ) -> Result<LoadedImage, LoaderError> {
+    if argument_bytes(argv) + argument_bytes(envp) > ARG_MAX {
+        return Err(LoaderError::ArgumentListTooLong);
+    }
+
     // --- 1. Validate ELF header ---
     if elf_data.len() < core::mem::size_of::<Elf64Header>() {
         return Err(LoaderError::Truncated);
@@ -631,7 +590,7 @@ pub unsafe fn load_elf(
             .map_err(|_| LoaderError::NotFound)?;
 
         // Read the interpreter ELF from the VFS.
-        let interp_inode = crate::fs::vfs_resolve(interp_str, None)
+        let interp_inode = crate::fs::vfs_resolve(interp_str)
             .map_err(|_| LoaderError::NotFound)?;
         let interp_size = interp_inode.stat().size as usize;
         if interp_size == 0 {
@@ -744,41 +703,12 @@ pub unsafe fn load_elf(
         entry_point = main_entry;
     }
 
-    // --- 6. Map signal trampoline ---
-    {
-        let phys = allocator.alloc().ok_or(LoaderError::OutOfPhysicalMemory)?;
-        let phys_virt = phys.to_virtual(hhdm_offset).as_ptr::<u32>();
-        core::ptr::write_bytes(phys_virt as *mut u8, 0, page_size as usize);
-        core::ptr::write_volatile(phys_virt, SIGNAL_TRAMPOLINE_INSTRUCTION);
-        page_table
-            .map(
-                VirtualAddress::new(SIGNAL_TRAMPOLINE_VA),
-                phys,
-                PAGE_FLAGS_USER_CODE,
-                allocator,
-            )
-            .map_err(LoaderError::MappingFailed)?;
-    }
-
-    // --- 7. User stack ---
+    // --- 6. User stack ---
     let stack_aslr = aslr_page_offset(page_size, ASLR_MAX_OFFSET_PAGES);
     let stack_top = USER_STACK_TOP_BASE - stack_aslr;
     let stack_bottom = stack_top - USER_STACK_PAGES as u64 * page_size;
 
-    let top_page_va = stack_top - page_size;
-    let stack_top_page_phys = allocator.alloc().ok_or(LoaderError::OutOfPhysicalMemory)?;
-    let phys_virt = stack_top_page_phys.to_virtual(hhdm_offset).as_ptr::<u8>();
-    core::ptr::write_bytes(phys_virt, 0, page_size as usize);
-    page_table
-        .map(
-            VirtualAddress::new(top_page_va),
-            stack_top_page_phys,
-            PAGE_FLAGS_USER_DATA,
-            allocator,
-        )
-        .map_err(LoaderError::MappingFailed)?;
-
-    // --- 8. Build auxiliary vector ---
+    // --- 7. Build auxiliary vector ---
     //
     // For static binaries: AT_PAGESZ, AT_RANDOM, AT_UID, AT_EUID, AT_GID,
     //   AT_EGID, AT_SECURE (musl reads these on all binaries).
@@ -822,11 +752,12 @@ pub unsafe fn load_elf(
         argv,
         envp,
         &auxv_entries,
-        stack_top_page_phys,
+        &mut page_table,
+        allocator,
         stack_top,
         hhdm_offset,
         page_size,
-    );
+    )?;
 
     // Map the vDSO code page read-only at VDSO_BASE_VA = 0x1000.
     let _ = crate::vdso::vdso_map_into_process(&mut page_table, allocator);
@@ -890,14 +821,16 @@ pub unsafe fn spawn_from_ramfs(
         .ok_or(LoaderError::OutOfPhysicalMemory)?;
 
     child.page_table = Some(page_table_box);
+    child.set_name_from_path(program_name);
 
-    // Register the demand-paged stack region.  The top page is already mapped
-    // (it holds argv/envp); the rest of the range will be faulted in on access.
+    // Register the demand-paged stack region.  The top pages are already mapped
+    // (they hold argv/envp); the rest of the range will be faulted in on access.
     let stack_region = crate::process::MmapRegion {
         base:   loaded.stack_demand_base,
         length: loaded.stack_demand_top - loaded.stack_demand_base,
         demand: true,
         shared: false,
+        protection: crate::process::PROT_READ | crate::process::PROT_WRITE,
         backing: crate::process::MmapBacking::Anonymous,
     };
     child.mmap_regions.insert(loaded.stack_demand_base, stack_region);
@@ -918,7 +851,6 @@ pub unsafe fn spawn_from_ramfs(
     child.cpu_context.stack_pointer = frame_ptr as u64;
     child.cpu_context.link_register =
         crate::process::process_entry_trampoline_el0 as *const () as u64;
-    child.is_foreground = true;
 
     // 4. Mark the process as ready.
     scheduler.make_ready(child_pid);
@@ -940,7 +872,7 @@ pub unsafe fn spawn_from_vfs(
     path: &str,
 ) -> Result<crate::process::Pid, LoaderError> {
     // Resolve the path through the VFS.
-    let inode = crate::fs::vfs_resolve(path, None)
+    let inode = crate::fs::vfs_resolve(path)
         .map_err(|_| LoaderError::NotFound)?;
 
     // Read the entire ELF into a heap buffer.
@@ -976,6 +908,7 @@ pub unsafe fn spawn_from_vfs(
         .ok_or(LoaderError::OutOfPhysicalMemory)?;
 
     child.page_table = Some(page_table_box);
+    child.set_name_from_path(path);
 
     // Register the demand-paged stack region.
     let stack_region = crate::process::MmapRegion {
@@ -983,6 +916,7 @@ pub unsafe fn spawn_from_vfs(
         length: loaded.stack_demand_top - loaded.stack_demand_base,
         demand: true,
         shared: false,
+        protection: crate::process::PROT_READ | crate::process::PROT_WRITE,
         backing: crate::process::MmapBacking::Anonymous,
     };
     child.mmap_regions.insert(loaded.stack_demand_base, stack_region);
@@ -1000,7 +934,6 @@ pub unsafe fn spawn_from_vfs(
     child.cpu_context.stack_pointer = frame_ptr as u64;
     child.cpu_context.link_register =
         crate::process::process_entry_trampoline_el0 as *const () as u64;
-    child.is_foreground = true;
 
     scheduler.make_ready(child_pid);
     Ok(child_pid)
@@ -1010,7 +943,7 @@ pub unsafe fn spawn_from_vfs(
 // build_argv_on_stack — write AArch64 SYSV initial stack layout
 // ---------------------------------------------------------------------------
 
-/// Write argc/argv/envp/auxv onto the topmost stack page.
+/// Write argc/argv/envp/auxv onto freshly mapped pages at the top of the stack.
 ///
 /// Returns `(new_sp, argc, argv_va, envp_va)`.
 ///
@@ -1022,138 +955,90 @@ pub unsafe fn spawn_from_vfs(
 /// [sp + 8*(argc+1)]           NULL  (end of argv[])
 /// [sp + 8*(argc+2) ..]        envp[0..envc-1] VAs
 /// [sp + 8*(argc+2+envc)]      NULL  (end of envp[])
-/// [sp + ..]                   auxv[0].type, auxv[0].value   (16 bytes each)
-/// [sp + ..]                   ...
-/// [sp + ..]                   AT_NULL, 0                    (terminator)
+/// [sp + ..]                   auxv pairs, then AT_NULL, 0   (16 bytes each)
 /// [string area]               "arg0\0arg1\0...\0KEY=VAL\0..." + AT_RANDOM bytes
 /// ```
 ///
-/// The entire layout must fit within one page.  Excess entries are silently
-/// dropped (argv + envp entries capped at 64 each).
-///
-/// The auxiliary vector is written between the envp NULL terminator and the
-/// string area.  musl's `_start_c` walks past envp[] to find auxv.
+/// The layout takes as many pages as it needs; `sp` is the lowest of them.
+/// The caller has checked argv and envp against `ARG_MAX`.
 ///
 /// Reference: Linux fs/binfmt_elf.c create_elf_tables(), glibc sysdeps/unix/sysv/linux/dl-auxv.h.
-///
-/// # Safety
-/// `stack_top_page_phys` must be the physical address of the topmost mapped
-/// stack page.  `stack_top` is the first unmapped virtual address above the
-/// stack (i.e. the top of the mapped region is `stack_top - page_size`).
 unsafe fn build_argv_on_stack(
     argv: &[&[u8]],
     envp: &[&[u8]],
     auxv: &[AuxvEntry],
-    stack_top_page_phys: PhysicalAddress,
+    page_table: &mut PageTable,
+    allocator: &mut PhysicalAllocator,
     stack_top: u64,
     hhdm_offset: u64,
     page_size: u64,
-) -> (u64, usize, u64, u64) {
-    const MAX_ARGS: usize = 64;
-    const MAX_ENV:  usize = 64;
-    let argc = argv.len().min(MAX_ARGS);
-    let envc = envp.len().min(MAX_ENV);
+) -> Result<(u64, usize, u64, u64), LoaderError> {
+    let argc = argv.len();
+    let header_size = 8 * (1 + argc + 1 + envp.len() + 1) + 16 * (auxv.len() + 1);
+    let strings_size: usize = argv.iter().chain(envp).map(|string| string.len() + 1).sum();
+    let total_size = header_size + strings_size + 16;
+    let page_count = (total_size as u64).div_ceil(page_size) as usize;
+    if page_count > INITIAL_STACK_MAX_PAGES {
+        return Err(LoaderError::ArgumentListTooLong);
+    }
+    let base_va = stack_top - page_count as u64 * page_size;
 
-    // Virtual address of the start of the topmost stack page.
-    let page_va = stack_top - page_size;
-    // Kernel virtual address of the page (via HHDM) for writing.
-    let page_ptr = stack_top_page_phys.to_virtual(hhdm_offset).as_ptr::<u8>();
+    let mut pages = [PhysicalAddress::new(0); INITIAL_STACK_MAX_PAGES];
+    for (index, page) in pages[..page_count].iter_mut().enumerate() {
+        *page = allocator.alloc().ok_or(LoaderError::OutOfPhysicalMemory)?;
+        core::ptr::write_bytes(page.to_virtual(hhdm_offset).as_ptr::<u8>(), 0, page_size as usize);
+        page_table
+            .map(
+                VirtualAddress::new(base_va + index as u64 * page_size),
+                *page,
+                PAGE_FLAGS_USER_DATA,
+                allocator,
+            )
+            .map_err(LoaderError::MappingFailed)?;
+    }
+    let pages = &pages[..page_count];
+    let write = |offset: usize, bytes: &[u8]| {
+        let mut offset = offset;
+        let mut bytes = bytes;
+        while !bytes.is_empty() {
+            let within = offset % page_size as usize;
+            let length = bytes.len().min(page_size as usize - within);
+            let page_ptr = pages[offset / page_size as usize].to_virtual(hhdm_offset).as_ptr::<u8>();
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), page_ptr.add(within), length);
+            offset += length;
+            bytes = &bytes[length..];
+        }
+    };
 
-    // Header layout (pointer arrays + auxv):
-    //   8 bytes  argc
-    //   argc * 8 bytes  argv[] pointers
-    //   8 bytes  NULL  (end of argv)
-    //   envc * 8 bytes  envp[] pointers
-    //   8 bytes  NULL  (end of envp)
-    //   (auxv.len() + 1) * 16 bytes  auxv pairs + AT_NULL terminator
-    let auxv_count = auxv.len() + 1; // +1 for AT_NULL terminator
-    let header_size = 8 * (1 + argc + 1 + envc + 1) + 16 * auxv_count;
-    let string_area_offset = header_size;
-
-    // Write argc.
-    let argc_ptr = page_ptr as *mut u64;
-    core::ptr::write(argc_ptr, argc as u64);
-
-    // Helper: write one slice array (argv or envp) into the string area.
-    // `slot_base` is the byte offset within the page where the first pointer slot lives.
-    // Returns the updated string_cursor.
-    let write_string_array =
-        |strings: &[&[u8]], slot_base: usize, mut cursor: usize| -> usize {
-            for (index, s) in strings.iter().enumerate() {
-                let remaining = (page_size as usize).saturating_sub(cursor);
-                if remaining == 0 {
-                    let slot = page_ptr.add(slot_base + index * 8) as *mut u64;
-                    core::ptr::write(slot, 0u64);
-                    continue;
-                }
-                let copy_len = s.len().min(remaining.saturating_sub(1));
-                if copy_len > 0 {
-                    core::ptr::copy_nonoverlapping(s.as_ptr(), page_ptr.add(cursor), copy_len);
-                }
-                *page_ptr.add(cursor + copy_len) = 0u8;
-                let string_va = page_va + cursor as u64;
-                let slot = page_ptr.add(slot_base + index * 8) as *mut u64;
-                core::ptr::write(slot, string_va);
-                cursor += copy_len + 1;
-            }
-            cursor
-        };
-
-    // Write argv[] strings and pointer slots.
-    let argv_slot_base = 8; // offset 8 within page (after argc)
-    let string_cursor = write_string_array(argv, argv_slot_base, string_area_offset);
-
-    // NULL terminator after argv[].
-    let argv_null_offset = 8 + argc * 8;
-    core::ptr::write(page_ptr.add(argv_null_offset) as *mut u64, 0u64);
-
-    // envp[] starts immediately after the argv NULL.
-    let envp_slot_base = argv_null_offset + 8;
-    let envp_va = page_va + envp_slot_base as u64;
-
-    let string_cursor = write_string_array(envp, envp_slot_base, string_cursor);
-
-    // NULL terminator after envp[].
-    let envp_null_offset = envp_slot_base + envc * 8;
-    core::ptr::write(page_ptr.add(envp_null_offset) as *mut u64, 0u64);
-
-    // --- Auxiliary vector ---
-    // Written as (type: u64, value: u64) pairs immediately after envp NULL.
-    // AT_RANDOM is special: its value is a VA pointing to 16 random bytes
-    // that we place in the string area.
-    let auxv_base_offset = envp_null_offset + 8;
-    let mut string_cursor = string_cursor;
-
-    // Place 16 random bytes for AT_RANDOM in the string area.
-    let at_random_va = page_va + string_cursor as u64;
-    {
-        let random_bytes = read_aslr_entropy().to_le_bytes();
-        let random_bytes2 = read_aslr_entropy().to_le_bytes();
-        core::ptr::copy_nonoverlapping(random_bytes.as_ptr(), page_ptr.add(string_cursor), 8);
-        core::ptr::copy_nonoverlapping(random_bytes2.as_ptr(), page_ptr.add(string_cursor + 8), 8);
-        string_cursor += 16;
+    write(0, &(argc as u64).to_le_bytes());
+    let mut slot = 8;
+    let mut cursor = header_size;
+    let envp_va = base_va + 8 * (argc as u64 + 2);
+    for strings in [argv, envp] {
+        for string in strings {
+            write(slot, &(base_va + cursor as u64).to_le_bytes());
+            write(cursor, string);
+            slot += 8;
+            cursor += string.len() + 1;
+        }
+        // NULL terminator after argv[] and after envp[]; the string NULs
+        // are already there because the pages are zeroed.
+        slot += 8;
     }
 
-    // Write each auxv entry.
-    for (i, entry) in auxv.iter().enumerate() {
-        let off = auxv_base_offset + i * 16;
-        let value = if entry.auxv_type == AT_RANDOM {
-            at_random_va // replace placeholder with actual VA
-        } else {
-            entry.value
-        };
-        core::ptr::write(page_ptr.add(off) as *mut u64, entry.auxv_type);
-        core::ptr::write(page_ptr.add(off + 8) as *mut u64, value);
+    let at_random_va = base_va + cursor as u64;
+    write(cursor, &read_aslr_entropy().to_le_bytes());
+    write(cursor + 8, &read_aslr_entropy().to_le_bytes());
+
+    for entry in auxv {
+        let value = if entry.auxv_type == AT_RANDOM { at_random_va } else { entry.value };
+        write(slot, &entry.auxv_type.to_le_bytes());
+        write(slot + 8, &value.to_le_bytes());
+        slot += 16;
     }
-    // AT_NULL terminator.
-    let null_off = auxv_base_offset + auxv.len() * 16;
-    core::ptr::write(page_ptr.add(null_off) as *mut u64, AT_NULL);
-    core::ptr::write(page_ptr.add(null_off + 8) as *mut u64, 0u64);
+    write(slot, &AT_NULL.to_le_bytes());
 
-    let new_sp  = page_va;
-    let argv_va = page_va + 8;
-
-    (new_sp, argc, argv_va, envp_va)
+    Ok((base_va, argc, base_va + 8, envp_va))
 }
 
 // ---------------------------------------------------------------------------

@@ -8,6 +8,12 @@
 
 extern crate alloc;
 
+/// The system release, as uname reports it and the boot banner prints it.
+/// A macro so that concat! can build the other strings from it.
+macro_rules! bazzulto_release {
+    () => { "1.0" };
+}
+
 mod arch;
 mod crypto;
 mod display;
@@ -314,7 +320,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     // --- Step 1: initialise early UART output ---
     uart::early_init(hhdm_offset);
-    uart::puts("Bazzulto OS (Rust) booting...\r\n");
+    uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
 
     // --- Step 2: initialise framebuffer console ---
     let fb = unsafe {
@@ -330,27 +336,10 @@ pub extern "C" fn kernel_main() -> ! {
         &**resp.framebuffers
     };
 
-    // Initialise the framebuffer console before the resolution check so that
-    // fatal errors are visible on screen, not only on the serial port.
+    // Initialise the framebuffer console early so that fatal errors are
+    // visible on screen, not only on the serial port.
     unsafe {
         console::init(fb.address, fb.width, fb.height, fb.pitch);
-    }
-
-    // Check minimum supported display resolution.
-    // Production hardware requirement: 1024×768 minimum.
-    // QEMU with ramfb + EDK2 AArch64 is limited to 800×600 — treated as a
-    // warning in development; real hardware must meet the 1024×768 requirement.
-    if fb.width < 1024 || fb.height < 768 {
-        uart::puts("WARNING: display resolution ");
-        uart::put_dec(fb.width as u64);
-        uart::puts("x");
-        uart::put_dec(fb.height as u64);
-        uart::puts(" is below the recommended minimum 1024x768\r\n");
-        console::print_str("WARNING: display ");
-        console::print_dec(fb.width as u64);
-        console::print_str("x");
-        console::print_dec(fb.height as u64);
-        console::print_str(" < 1024x768 minimum\n");
     }
 
     // Store framebuffer info for sys_framebuffer_map (userspace display server).
@@ -366,7 +355,7 @@ pub extern "C" fn kernel_main() -> ! {
         );
     }
 
-    console::println("Bazzulto OS (Rust) booting...");
+    console::println(concat!("Bazzulto OS ", bazzulto_release!(), " booting..."));
 
     // --- Step 3: print bootloader info ---
     unsafe {
@@ -884,16 +873,6 @@ pub extern "C" fn kernel_main() -> ! {
                         process.sgid = 0;
                     }
                 });
-
-                // Set initial working directory to VFS root.
-                let root_inode = fs::vfs_resolve("/", None).ok();
-                if let Some(inode) = root_inode {
-                    scheduler::with_scheduler(|sched| {
-                        if let Some(process) = sched.process_mut(pid) {
-                            process.cwd = Some(inode);
-                        }
-                    });
-                }
 
                 uart::puts("Spawned bzinit as PID ");
                 uart::put_hex(pid.index as u64);
