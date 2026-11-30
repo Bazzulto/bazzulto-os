@@ -6,7 +6,7 @@
 //!
 //! The framebuffer belongs to `bzdisplayd` (`FramebufferSurface` and
 //! `TextRenderer` live there). There is no protocol yet for an app to hand a
-//! surface to the display server, so `Surface` is provisional.
+//! surface to the display server (bz-3ef), so `Surface` is provisional.
 //!
 //! Every public item is stable unless its documentation says provisional.
 //! Thread safety: all types are plain values.

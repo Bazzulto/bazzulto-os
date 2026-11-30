@@ -56,4 +56,3 @@ Build it like `tests/dynlink/%` in the `Makefile`: link with `-lbsl -lc` and `-W
 
 - `libbsl.c` includes `diagnostics.h` but not `system.h`, so the compiler does not check that the `system.h` signatures (`int64_t`, `uint64_t *`) match the definitions (`long`, `unsigned long *`). They agree on AArch64 LP64 only.
 - The `system.h` functions have no test.
-- The BSL API, including this C surface, is not frozen yet (bz-xj2).
