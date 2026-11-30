@@ -105,6 +105,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
     check(day_two.format("\u{e9} %Y-%j") == "\u{e9} 1970-002", "DateTime::format keeps UTF-8");
     check(DateTime::parse("2024-02-29 12:00:00").is_some_and(|date| date.weekday == 4), "DateTime::parse");
     check(DateTime::parse("2023-02-29").is_none(), "DateTime::parse rejects bad dates");
+    // Before 1970: one second before the epoch, and a 1969 date round trip.
+    check(DateTime::from_unix(-1, 0).format_iso8601() == "1969-12-31 23:59:59", "DateTime before 1970");
+    check(DateTime::new(1969, 7, 20, 20, 17, 40).is_some_and(|date| date.to_unix_time_seconds() == -14_182_940 && date.weekday == 0),
+          "DateTime::new before 1970");
+    check(DateTime::from_unix_str("-86400").is_some_and(|date| date.day == 31 && date.month == 12), "DateTime::from_unix_str negative");
     check(Timezone::utc().utc_offset_at(0) == 0, "Timezone::utc");
     let eastern = Timezone::from_posix_rule("EST5EDT,M3.2.0,M11.1.0");
     // 2024-07-01 12:00 UTC is daylight time, 2024-01-15 12:00 UTC standard time.

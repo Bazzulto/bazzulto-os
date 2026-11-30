@@ -122,8 +122,7 @@ Integration tests that run inside QEMU live in `tests/bsl/` (see [`tests/README.
 
 ## Limitations
 
-- The BSL API is not frozen yet (bz-xj2).
 - Signal handlers get only the signal number: no `SA_SIGINFO` or `sa_mask` (bz-23t; [debt](../../../docs/debt/kernel-scheduler-signals.md)).
 - `fork`/`exec` from a thread other than the leader, and `pthread_exit` from the main thread, are not supported (bz-avx).
-- `Bazzulto.Display` `Surface` is provisional: there is no protocol yet to hand a surface to `bzdisplayd`.
+- `Bazzulto.Display` `Surface` is provisional: there is no protocol yet to hand a surface to `bzdisplayd` (bz-3ef).
 - Restricting syscalls to the vDSO page is tracked as bz-y3f; the kernel already checks `svc_is_from_vdso` (see Contracts).

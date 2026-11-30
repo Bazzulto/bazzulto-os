@@ -110,7 +110,7 @@ fn sort_entries(entries: &mut [Entry], options: &Options) {
 /// "Nov 27 14:03", or "Nov 27  2025" outside the last six months.
 fn list_time(seconds: u64, options: &Options) -> String {
     const SIX_MONTHS: u64 = 15_778_476;
-    let local = DateTimeLocal::from_utc_and_tz(DateTime::from_unix(seconds, 0), &options.timezone).local;
+    let local = DateTimeLocal::from_utc_and_tz(DateTime::from_unix(seconds as i64, 0), &options.timezone).local;
     let recent = seconds <= options.now && options.now - seconds < SIX_MONTHS;
     let month_day = format!("{} {:>2}", local.format("%b"), local.day);
     if recent {
@@ -238,7 +238,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
         sort_time:      has('t'),
         identities:     IdentityDatabase::load(),
         timezone:       resolve_timezone(),
-        now:            DateTime::now().to_unix_time_seconds(),
+        now:            DateTime::now().to_unix_time_seconds().max(0) as u64,
     };
     if operands.is_empty() {
         operands.push(".");

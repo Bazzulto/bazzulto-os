@@ -101,3 +101,28 @@ fn path_components() {
     assert_eq!(Path::new("/a/").join("/b").as_str(), "/a/b");
     assert_eq!(Path::new("/a").join("b").as_str(), "/a/b");
 }
+
+// The C header and the Rust crate must announce the same BSL version: a C
+// program and a Rust program built from the same tree would otherwise
+// disagree about which BSL they run on. Read as text, so the test needs no C
+// compiler; the crate versions in Cargo.toml follow the same number.
+#[test]
+fn version_strings_agree() {
+    fn quoted_after(text: &str, key: &str) -> String {
+        let rest = &text[text.find(key).expect(key) + key.len()..];
+        let start = rest.find('"').unwrap() + 1;
+        let end = start + rest[start..].find('"').unwrap();
+        rest[start..end].to_string()
+    }
+    let rust = quoted_after(include_str!("../../Bazzulto.System/src/lib.rs"), "pub const BSL_VERSION: &str =");
+    let c = quoted_after(include_str!("../../../../../include/bazzulto/diagnostics.h"), "#define BZL_VERSION");
+    assert_eq!(rust, c);
+    for manifest in [
+        include_str!("../../Bazzulto.System/Cargo.toml"),
+        include_str!("../../Bazzulto.IO/Cargo.toml"),
+        include_str!("../../Bazzulto.Display/Cargo.toml"),
+        include_str!("../../Bazzulto.Concurrency/Cargo.toml"),
+    ] {
+        assert_eq!(quoted_after(manifest, "version"), rust);
+    }
+}

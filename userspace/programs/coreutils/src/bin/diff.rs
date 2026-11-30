@@ -256,7 +256,7 @@ fn write_ed_script(changes: &[Change], new: &[&[u8]], reversed: bool, output: &m
 fn timestamp() -> String {
     let mut clock = [0u64; 2];
     raw::raw_clock_gettime(CLOCK_REALTIME, clock.as_mut_ptr());
-    let now = DateTime::from_unix(clock[0], 0);
+    let now = DateTime::from_unix(clock[0] as i64, 0);
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.000000000 +0000",
         now.year, now.month, now.day, now.hour, now.minute, now.second

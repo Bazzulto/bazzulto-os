@@ -163,7 +163,7 @@ impl SystemTime {
 
     /// `"YYYY-MM-DD HH:MM:SS"` in UTC. Stability: stable.
     pub fn format_iso8601(&self) -> String {
-        DateTime::from_unix(self.secs, self.nanos as u32).format_iso8601()
+        DateTime::from_unix(self.secs as i64, self.nanos as u32).format_iso8601()
     }
 }
 
@@ -252,7 +252,8 @@ pub struct DateTime {
     /// Day of week: 0 = Sunday, 1 = Monday, …, 6 = Saturday.
     pub weekday:    u8,
     /// Cached Unix timestamp in seconds (1970-01-01 00:00:00 UTC = 0).
-    unix_seconds:   u64,
+    /// Signed, so instants before 1970 (old file times, birthdays) exist.
+    unix_seconds:   i64,
 }
 
 // ---------------------------------------------------------------------------
@@ -264,18 +265,20 @@ impl DateTime {
     ///
     /// Uses the Hinnant algorithm:
     /// <http://howardhinnant.github.io/date_algorithms.html>
-    pub fn from_unix(unix_seconds: u64, nanosecond: u32) -> DateTime {
-        let days_since_epoch  = unix_seconds / 86400;
-        let remaining_seconds = unix_seconds % 86400;
+    /// `unix_seconds` may be negative (before 1970). The day and the time of
+    /// day use floor division: -1 is 1969-12-31 23:59:59, not 1970-01-01.
+    pub fn from_unix(unix_seconds: i64, nanosecond: u32) -> DateTime {
+        let days_since_epoch  = unix_seconds.div_euclid(86400);
+        let remaining_seconds = unix_seconds.rem_euclid(86400);
 
         let hour   = (remaining_seconds / 3600) as u8;
         let minute = ((remaining_seconds % 3600) / 60) as u8;
         let second = (remaining_seconds % 60) as u8;
 
         // 1970-01-01 was a Thursday → weekday index 4 if Sun=0.
-        let weekday = ((days_since_epoch + 4) % 7) as u8;
+        let weekday = (days_since_epoch + 4).rem_euclid(7) as u8;
 
-        let z           = days_since_epoch as i64 + 719468;
+        let z           = days_since_epoch + 719468;
         let era         = if z >= 0 { z } else { z - 146096 } / 146097;
         let day_of_era  = (z - era * 146097) as u64;
         let year_of_era = (day_of_era
@@ -312,7 +315,7 @@ impl DateTime {
     /// Current UTC wall-clock time (`DateTime.UtcNow` in C#).
     pub fn now() -> DateTime {
         let st = SystemTime::now();
-        DateTime::from_unix(st.secs, st.nanos as u32)
+        DateTime::from_unix(st.secs as i64, st.nanos as u32)
     }
 
     /// Same as [`DateTime::now`] (a `DateTime` is always UTC; see
@@ -323,7 +326,7 @@ impl DateTime {
     /// Today at midnight UTC (`DateTime.Today` in C#).
     pub fn today() -> DateTime {
         let st = SystemTime::now();
-        DateTime::from_unix((st.secs / 86400) * 86400, 0)
+        DateTime::from_unix((st.secs / 86400 * 86400) as i64, 0)
     }
 
     /// Unix epoch constant: 1970-01-01 00:00:00 UTC.
@@ -368,24 +371,25 @@ impl DateTime {
     /// Seconds since 1970-01-01 00:00:00 UTC.
     ///
     /// Analogous to `DateTimeOffset.ToUnixTimeSeconds()` in C#.
-    pub fn to_unix_time_seconds(&self) -> u64 { self.unix_seconds }
+    pub fn to_unix_time_seconds(&self) -> i64 { self.unix_seconds }
 
     /// Milliseconds since 1970-01-01 00:00:00 UTC.
     ///
     /// Analogous to `DateTimeOffset.ToUnixTimeMilliseconds()` in C#.
-    pub fn to_unix_time_milliseconds(&self) -> u64 {
-        self.unix_seconds * 1000 + (self.nanosecond / 1_000_000) as u64
+    pub fn to_unix_time_milliseconds(&self) -> i64 {
+        self.unix_seconds * 1000 + (self.nanosecond / 1_000_000) as i64
     }
 
     /// 100-nanosecond ticks since 0001-01-01 00:00:00 UTC.
     ///
     /// Analogous to `DateTime.Ticks` in C#.
     /// (1970-01-01 = tick 621_355_968_000_000_000)
+    /// Years before 1 AD would be negative ticks; they saturate at 0.
     pub fn ticks(&self) -> u64 {
-        const TICKS_AT_EPOCH: u64 = 621_355_968_000_000_000;
-        TICKS_AT_EPOCH
+        const TICKS_AT_EPOCH: i64 = 621_355_968_000_000_000;
+        (TICKS_AT_EPOCH
             + self.unix_seconds * 10_000_000
-            + (self.nanosecond / 100) as u64
+            + (self.nanosecond / 100) as i64).max(0) as u64
     }
 
     /// `true` if the time-of-day is exactly midnight (00:00:00.000000000).
@@ -431,12 +435,7 @@ impl DateTime {
 impl DateTime {
     /// Add whole seconds. Negative values subtract.
     pub fn add_seconds(&self, seconds: i64) -> DateTime {
-        let new_unix = if seconds >= 0 {
-            self.unix_seconds.saturating_add(seconds as u64)
-        } else {
-            self.unix_seconds.saturating_sub((-seconds) as u64)
-        };
-        DateTime::from_unix(new_unix, self.nanosecond)
+        DateTime::from_unix(self.unix_seconds.saturating_add(seconds), self.nanosecond)
     }
 
     /// Add whole minutes.
@@ -490,7 +489,7 @@ impl DateTime {
         let carry = new_nanos / 1_000_000_000;
         new_nanos %= 1_000_000_000;
         DateTime::from_unix(
-            self.unix_seconds.saturating_add(extra_secs).saturating_add(carry as u64),
+            self.unix_seconds.saturating_add(extra_secs as i64).saturating_add(carry as i64),
             new_nanos,
         )
     }
@@ -501,7 +500,7 @@ impl DateTime {
     /// Analogous to `DateTime.Subtract(DateTime)` in C#.
     pub fn subtract(&self, other: &DateTime) -> Duration {
         if self.unix_seconds < other.unix_seconds { return Duration::ZERO; }
-        let secs = self.unix_seconds - other.unix_seconds;
+        let secs = (self.unix_seconds - other.unix_seconds) as u64;
         let nanos = if self.nanosecond >= other.nanosecond {
             secs * NANOS_PER_SEC + (self.nanosecond - other.nanosecond) as u64
         } else {
@@ -567,7 +566,7 @@ impl core::ops::Sub<Duration> for DateTime {
     fn sub(self, rhs: Duration) -> DateTime {
         let secs  = rhs.nanos / NANOS_PER_SEC;
         let nanos = (rhs.nanos % NANOS_PER_SEC) as u32;
-        let unix  = self.unix_seconds.saturating_sub(secs);
+        let unix  = self.unix_seconds.saturating_sub(secs as i64);
         let (unix, new_nanos) = if self.nanosecond >= nanos {
             (unix, self.nanosecond - nanos)
         } else {
@@ -748,13 +747,19 @@ impl DateTime {
     }
 
     /// Parse a decimal Unix timestamp string (seconds since epoch).
+    /// A leading `-` gives an instant before 1970.
     pub fn from_unix_str(s: &str) -> Option<DateTime> {
-        let mut v: u64 = 0;
-        for b in s.bytes() {
+        let (negative, digits) = match s.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, s),
+        };
+        if digits.is_empty() { return None; }
+        let mut v: i64 = 0;
+        for b in digits.bytes() {
             if b < b'0' || b > b'9' { return None; }
-            v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+            v = v.checked_mul(10)?.checked_add((b - b'0') as i64)?;
         }
-        Some(DateTime::from_unix(v, 0))
+        Some(DateTime::from_unix(if negative { -v } else { v }, 0))
     }
 }
 
@@ -763,7 +768,7 @@ impl DateTime {
 // ---------------------------------------------------------------------------
 
 /// Convert UTC calendar fields to a Unix timestamp in seconds (Hinnant inverse).
-fn dt_to_unix(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> u64 {
+fn dt_to_unix(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> i64 {
     let m = month as i64;
     let y = if m <= 2 { year as i64 - 1 } else { year as i64 };
     let era        = if y >= 0 { y } else { y - 399 } / 400;
@@ -771,8 +776,8 @@ fn dt_to_unix(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -
     let mop        = (if m > 2 { m - 3 } else { m + 9 }) as u64;
     let doy        = (153 * mop + 2) / 5 + day as u64 - 1;
     let doe        = 365 * yoe + yoe / 4 - yoe / 100 + doy;
-    let days       = (era * 146097 + doe as i64 - 719468).max(0) as u64;
-    days * 86400 + hour as u64 * 3600 + minute as u64 * 60 + second as u64
+    let days       = era * 146097 + doe as i64 - 719468;
+    days * 86400 + hour as i64 * 3600 + minute as i64 * 60 + second as i64
 }
 
 fn dt_parse_u16(b: &[u8]) -> Option<u16> {
@@ -922,16 +927,12 @@ pub struct DateTimeLocal {
 impl DateTimeLocal {
     /// `utc` seen in timezone `tz`. Stability: stable.
     pub fn from_utc_and_tz(utc: DateTime, tz: &crate::timezone::Timezone) -> DateTimeLocal {
-        let unix = utc.to_unix_time_seconds() as i64;
+        let unix = utc.to_unix_time_seconds();
         let offset  = tz.utc_offset_at(unix);
         let is_dst  = tz.is_dst_at(unix);
         let abbr    = alloc::string::String::from(tz.abbreviation_at(unix));
         // Local time = UTC + offset.
-        let local_unix = if offset >= 0 {
-            utc.to_unix_time_seconds().saturating_add(offset as u64)
-        } else {
-            utc.to_unix_time_seconds().saturating_sub((-offset) as u64)
-        };
+        let local_unix = unix.saturating_add(offset as i64);
         let local = DateTime::from_unix(local_unix, utc.nanosecond);
         DateTimeLocal { utc, local, offset_secs: offset, tz_abbr: abbr, is_dst }
     }

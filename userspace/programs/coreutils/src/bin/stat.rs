@@ -55,7 +55,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
 }
 
 fn render(format: &str, path: &str, status: &FileStatus, identities: &IdentityDatabase) -> String {
-    let iso_time = |seconds: u64| DateTime::from_unix(seconds, 0).to_rfc3339();
+    let iso_time = |seconds: u64| DateTime::from_unix(seconds as i64, 0).to_rfc3339();
     let mut output = String::new();
     let mut characters = format.chars();
     while let Some(character) = characters.next() {
