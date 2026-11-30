@@ -1,6 +1,6 @@
 //! mkfs_btrfs — Create a Btrfs disk image populated with host files.
 //!
-//! Usage: mkfs_btrfs <output.img> <size_mb> [--label LABEL] [host:target ...]
+//! Usage: mkfs_btrfs <output.img> <size_mb> [--label LABEL] [--owner ID] [host:target ...]
 //!                                           [DIR:/path] [TREE:host:target]
 //!
 //! Creates a raw disk image formatted as a minimal Btrfs filesystem.
@@ -142,7 +142,7 @@ const EXTENT_TREE_LEAF: u64 = META_CHUNK_LOGICAL + 2 * NODESIZE as u64;
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: mkfs_btrfs <output.img> <size_mb> [--label LABEL] [host:target ...] [DIR:path] [TREE:host:target]");
+        eprintln!("Usage: mkfs_btrfs <output.img> <size_mb> [--label LABEL] [--owner ID] [host:target ...] [DIR:path] [TREE:host:target]");
         std::process::exit(1);
     }
 
@@ -154,13 +154,17 @@ fn main() {
     let default_label = b"BAZZULTO";
     label[..default_label.len()].copy_from_slice(default_label);
 
+    // uid and gid given to every inode of the image.
+    let mut owner: u32 = 0;
     let mut mappings: Vec<(String, String)> = Vec::new();
     let mut dir_only: Vec<String> = Vec::new();
     let mut tree_mappings: Vec<(String, String)> = Vec::new();
 
     let mut iter = args[3..].iter();
     while let Some(arg) = iter.next() {
-        if arg == "--label" {
+        if arg == "--owner" {
+            owner = iter.next().and_then(|value| value.parse().ok()).expect("--owner needs a numeric id");
+        } else if arg == "--label" {
             if let Some(l) = iter.next() {
                 label = [0u8; BTRFS_LABEL_SIZE];
                 let bytes = l.as_bytes();
@@ -220,7 +224,7 @@ fn main() {
     let root_dir_objectid = BTRFS_FIRST_FREE_OBJECTID;
     fs_items.push((
         Key::new(root_dir_objectid, BTRFS_INODE_ITEM_KEY, 0),
-        make_inode_item(generation, 0o040755, 0),
+        make_inode_item(generation, 0o040755, 0, owner),
     ));
     // INODE_REF for root dir → itself (parent is root_dir_objectid).
     fs_items.push((
@@ -252,7 +256,8 @@ fn main() {
         let name = filename_of(path);
 
         let (mode, file_type) = if entry.is_dir {
-            (0o040755u32, BTRFS_FT_DIR)
+            // /data/temp is the world-writable scratch directory (sticky).
+            (if path == "/data/temp" { 0o041777u32 } else { 0o040755u32 }, BTRFS_FT_DIR)
         } else {
             // File permissions based on path:
             //   /system/bin/su → 4755 (setuid root — privilege escalation)
@@ -276,7 +281,7 @@ fn main() {
         // INODE_ITEM.
         fs_items.push((
             Key::new(objectid, BTRFS_INODE_ITEM_KEY, 0),
-            make_inode_item(generation, mode, entry.data.len() as u64),
+            make_inode_item(generation, mode, entry.data.len() as u64, owner),
         ));
 
         // INODE_REF.
@@ -772,7 +777,7 @@ fn finalize_node(node: &mut [u8], logical_addr: u64) {
 // Item data builders.
 // ---------------------------------------------------------------------------
 
-fn make_inode_item(generation: u64, mode: u32, size: u64) -> Vec<u8> {
+fn make_inode_item(generation: u64, mode: u32, size: u64, owner: u32) -> Vec<u8> {
     let mut buf = vec![0u8; INODE_ITEM_SIZE];
     write_le64(&mut buf, 0, generation);   // generation
     write_le64(&mut buf, 8, generation);   // transid
@@ -780,10 +785,16 @@ fn make_inode_item(generation: u64, mode: u32, size: u64) -> Vec<u8> {
     write_le64(&mut buf, 24, size);        // nbytes
     write_le64(&mut buf, 32, 0);           // block_group
     write_le32(&mut buf, 40, 1);           // nlink
-    write_le32(&mut buf, 44, 0);           // uid
-    write_le32(&mut buf, 48, 0);           // gid
+    write_le32(&mut buf, 44, owner);       // uid
+    write_le32(&mut buf, 48, owner);       // gid
     write_le32(&mut buf, 52, mode);        // mode
-    // rdev, flags, sequence, reserved, timestamps: all zero.
+    // atime, ctime, mtime, otime: the build time.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    for offset in [112, 124, 136, 148] {
+        write_le64(&mut buf, offset, now);
+    }
     buf
 }
 
@@ -815,7 +826,7 @@ fn make_dir_item(child_objectid: u64, file_type: u8, generation: u64, name: &str
 fn make_root_item(generation: u64, bytenr: u64, level: u8, root_dirid: u64) -> Vec<u8> {
     let mut buf = vec![0u8; ROOT_ITEM_SIZE];
     // Embedded inode item (160 bytes) — mostly zeros.
-    let inode = make_inode_item(generation, 0o040755, 0);
+    let inode = make_inode_item(generation, 0o040755, 0, 0);
     buf[..INODE_ITEM_SIZE].copy_from_slice(&inode);
 
     let base = INODE_ITEM_SIZE;
