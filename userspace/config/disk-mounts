@@ -11,5 +11,7 @@
 #                                    y = partition number (1-based)
 # mountpoint: //home:user/        — or POSIX path /home/user
 # filesystem: fat32 | bafs | tmpfs
+#
+# Example: //dev:diskc:1/    //data:extra/    fat32
 
-//dev:diskb:1/    //home:user/    fat32
+# The second disk (label BZZUTHOME) is mounted at /home/user by the kernel.

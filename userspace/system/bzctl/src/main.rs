@@ -1,8 +1,9 @@
 //! bzctl — Bazzulto service manager CLI.
 //!
-//! v1.0 commands:
-//!   bzctl status          — print all service states
-//!   bzctl status <name>   — print state of a single service
+//!   bzctl status            — print all service states
+//!   bzctl status <name>     — print state of a single service
+//!   bzctl restart <name>    — terminate the service; bzinit starts it again
+//!                             when its restart policy says so
 
 #![no_std]
 #![no_main]
@@ -15,7 +16,8 @@ use bazzulto_system::raw;
 use bazzulto_io::file::File;
 use bazzulto_io::stream::{stdout, stderr};
 
-const STATE_PATH: &str = "/proc/bzinit/state";
+const STATE_PATH: &str = "/data/logs/services.state";
+const SIGTERM: i32 = 15;
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -24,24 +26,32 @@ const STATE_PATH: &str = "/proc/bzinit/state";
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
-    // Argument parsing is not yet available in v1.0 — always print full status.
-    cmd_status(None);
-    raw::raw_exit(0)
+    let arguments: Vec<&str> = bazzulto_system::args().collect();
+    let exit_code = match (arguments.get(1).copied(), arguments.get(2).copied()) {
+        (None, _) | (Some("status"), None) => cmd_status(None),
+        (Some("status"), Some(name)) => cmd_status(Some(name)),
+        (Some("restart"), Some(name)) => cmd_restart(name),
+        _ => {
+            let _ = stderr().write_line("usage: bzctl [status [service] | restart <service>]");
+            2
+        }
+    };
+    raw::raw_exit(exit_code)
 }
 
 // ---------------------------------------------------------------------------
 // bzctl status [name]
 // ---------------------------------------------------------------------------
 
-fn cmd_status(filter: Option<&str>) {
+fn cmd_status(filter: Option<&str>) -> i32 {
     let standard_output = stdout();
     let error_output = stderr();
 
     let file = match File::open(STATE_PATH) {
         Ok(file) => file,
         Err(_) => {
-            let _ = error_output.write_line("bzctl: cannot read /proc/bzinit/state (bzinit not running?)");
-            return;
+            let _ = error_output.write_line("bzctl: cannot read the service state (bzinit not running?)");
+            return 1;
         }
     };
 
@@ -49,7 +59,7 @@ fn cmd_status(filter: Option<&str>) {
         Ok(string_value) => string_value,
         Err(_) => {
             let _ = error_output.write_line("bzctl: state file is not valid UTF-8");
-            return;
+            return 1;
         }
     };
 
@@ -101,6 +111,37 @@ fn cmd_status(filter: Option<&str>) {
             let _ = error_output.write_line("' not found");
         } else {
             let _ = standard_output.write_line("(no services)");
+        }
+        return 1;
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// bzctl restart <name>
+// ---------------------------------------------------------------------------
+
+fn cmd_restart(name: &str) -> i32 {
+    let error_output = stderr();
+    let state = File::open(STATE_PATH).ok().and_then(|file| file.read_to_string().ok());
+    let pid = state.as_deref().unwrap_or("").lines().find_map(|line| {
+        let mut fields = line.split(' ');
+        if fields.next() != Some(name) { return None; }
+        fields.find_map(|field| field.strip_prefix("pid="))?.parse::<i32>().ok()
+    });
+    match pid {
+        Some(pid) if pid > 0 => {
+            if raw::raw_kill(pid, SIGTERM) < 0 {
+                let _ = error_output.write_line("bzctl: cannot signal the service (are you uid 0?)");
+                return 1;
+            }
+            0
+        }
+        _ => {
+            let _ = error_output.write_all(b"bzctl: service '");
+            let _ = error_output.write_all(name.as_bytes());
+            let _ = error_output.write_line("' is not running");
+            1
         }
     }
 }

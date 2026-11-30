@@ -160,33 +160,25 @@ impl FramebufferSurface {
         }
     }
 
-    /// Scroll the framebuffer up by `pixels` rows, filling the vacated region
-    /// at the bottom with black.
+    /// Scroll the band of `band_height` pixel rows starting at `top` up by
+    /// `pixels` rows, filling the vacated rows at its bottom with black.
+    /// Pixels outside the band are left alone.
     ///
     /// Uses a row-by-row copy rather than a flat memmove to respect the stride
     /// (which may differ from width × 4 due to hardware alignment).
-    pub fn scroll_up(&mut self, pixels: u32) {
-        if pixels == 0 || pixels >= self.height {
-            self.clear();
-            return;
-        }
-        // Copy rows [pixels .. height] to rows [0 .. height-pixels].
-        for dst_row in 0..self.height.saturating_sub(pixels) {
-            let src_row = dst_row + pixels;
-            let src_offset = (src_row * self.stride_words) as usize;
+    pub fn scroll_up(&mut self, top: u32, band_height: u32, pixels: u32) {
+        let band_height = band_height.min(self.height.saturating_sub(top));
+        let kept = band_height.saturating_sub(pixels);
+        for dst_row in top..top + kept {
+            let src_offset = ((dst_row + pixels) * self.stride_words) as usize;
             let dst_offset = (dst_row * self.stride_words) as usize;
-            let row_words  = self.width as usize;
             unsafe {
-                let src_ptr = self.base.add(src_offset);
-                let dst_ptr = self.base.add(dst_offset);
-                // SAFETY: src and dst are within the framebuffer mapping.
-                // Rows never overlap because we always copy upward (dst < src).
-                core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, row_words);
+                // SAFETY: both rows lie inside the band, within the mapping, and
+                // never overlap because dst is always above src.
+                core::ptr::copy_nonoverlapping(self.base.add(src_offset), self.base.add(dst_offset), self.width as usize);
             }
         }
-        // Clear the now-vacated bottom region.
-        let cleared_from = self.height.saturating_sub(pixels);
-        self.fill_rect(0, cleared_from, self.width, pixels, 0, 0, 0);
+        self.fill_rect(0, top + kept, self.width, band_height - kept, 0, 0, 0);
     }
 
     /// Clear the entire framebuffer to black.

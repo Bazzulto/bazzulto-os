@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use alloc::string::String;
 use alloc::format;
 use bazzulto_system::raw;
-use bazzulto_system::time::{Time, Duration, clock_gettime, ClockId};
+use bazzulto_system::time::{DateTime, Time, Duration, clock_gettime, ClockId};
 use bazzulto_system::thread::Thread;
 use bazzulto_io::stream::stderr;
 use crate::service::{ServiceState, ServiceStatus, RestartStrategy};
@@ -78,6 +78,7 @@ pub fn handle_child_exit(
         }
 
         service_state.pid = 0;
+        log_event(&service_state.definition.name, &format!("exited with status {}", exit_status));
 
         match service_state.status {
             ServiceStatus::Stopped => {
@@ -140,14 +141,20 @@ pub fn handle_child_exit(
 }
 
 // ---------------------------------------------------------------------------
-// State serialization for /proc/bzinit/state
+// State snapshot and event log
 // ---------------------------------------------------------------------------
 
-/// Write a plain-text state snapshot to `fd` (the /proc/bzinit/state fd).
-///
-/// Format (one line per service):
+/// Read by `bzctl`.
+const STATE_PATH: &[u8] = b"/data/logs/services.state\0";
+const LOG_PATH: &[u8] = b"/data/logs/bazzulto.log\0";
+
+const O_WRONLY_CREATE_APPEND: i32 = 0o1 | 0o100 | 0o2000;
+
+/// Rewrite the state snapshot, one line per service:
 ///   `name status pid=PID retries=N`
-pub fn write_state(services: &[ServiceState], state_fd: i32) {
+pub fn write_state(services: &[ServiceState]) {
+    let state_fd = raw::raw_creat(STATE_PATH.as_ptr(), 0o644);
+    if state_fd < 0 { return; }
     for service_state in services {
         let line = format!(
             "{} {} pid={} retries={}\n",
@@ -156,8 +163,21 @@ pub fn write_state(services: &[ServiceState], state_fd: i32) {
             service_state.pid,
             service_state.retry_count,
         );
-        raw::raw_write(state_fd, line.as_ptr(), line.len());
+        raw::raw_write(state_fd as i32, line.as_ptr(), line.len());
     }
+    raw::raw_close(state_fd as i32);
+}
+
+/// Append `[time] [bzinit] service 'name' event` to the system log.
+fn log_event(service_name: &str, event: &str) {
+    let log_fd = raw::raw_open(LOG_PATH.as_ptr(), O_WRONLY_CREATE_APPEND, 0o644);
+    if log_fd < 0 { return; }
+    let line = format!(
+        "[{}] [bzinit] service '{}' {}\n",
+        DateTime::now().format_iso8601(), service_name, event,
+    );
+    raw::raw_write(log_fd as i32, line.as_ptr(), line.len());
+    raw::raw_close(log_fd as i32);
 }
 
 // ---------------------------------------------------------------------------
@@ -239,6 +259,16 @@ fn spawn_with_binary(
 /// to drop privileges before executing the binary (standard Unix pattern).
 /// Otherwise it uses the simpler `spawn` syscall (inherits bzinit's uid=0).
 fn do_spawn(service_state: &mut ServiceState, binary: &str) {
+    spawn_process(service_state, binary);
+    let event = if service_state.pid > 0 {
+        format!("started as pid {}", service_state.pid)
+    } else {
+        String::from("failed to start")
+    };
+    log_event(&service_state.definition.name, &event);
+}
+
+fn spawn_process(service_state: &mut ServiceState, binary: &str) {
     let run_as_uid = service_state.definition.run_as_uid;
     let run_as_gid = service_state.definition.run_as_gid;
 

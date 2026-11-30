@@ -8,6 +8,7 @@
 //!
 //! The display driver never sees character data — only bitmaps.
 
+use alloc::vec::Vec;
 use bazzulto_display::font_manager::{FontId, FontManager};
 use crate::framebuffer::FramebufferSurface;
 
@@ -66,6 +67,24 @@ pub struct TextRenderer {
     /// the cursor can be drawn as an inverted block and then restored
     /// without losing the glyph underneath.
     screen: [[char; SCREEN_MAX_COLS]; SCREEN_MAX_ROWS],
+    /// SGR 7 (inverse video): glyphs are drawn with the colours swapped.
+    inverse: bool,
+    /// The main screen, kept while a full-screen program draws on the
+    /// alternate screen (`ESC[?1049h` ... `ESC[?1049l`). `None` on the main
+    /// screen.
+    saved_screen: Option<SavedScreen>,
+}
+
+/// What `ESC[?1049h` saves and `ESC[?1049l` puts back: the cell grid, the
+/// cursor and the video attribute, as xterm's DECSC/DECRC pair does.
+///
+/// Only characters are kept, not per-cell attributes, so text that was in
+/// inverse video comes back in normal video.
+struct SavedScreen {
+    cells: Vec<[char; SCREEN_MAX_COLS]>,
+    cursor_x: u32,
+    cursor_y: u32,
+    inverse: bool,
 }
 
 impl TextRenderer {
@@ -97,7 +116,27 @@ impl TextRenderer {
             line_height,
             cell_width,
             screen: [[' '; SCREEN_MAX_COLS]; SCREEN_MAX_ROWS],
+            inverse: false,
+            saved_screen: None,
         }
+    }
+
+    /// Text grid that fits the surface, as (rows, columns).
+    pub fn grid_size(&self, surface: &FramebufferSurface) -> (u32, u32) {
+        let rows = (surface.height.saturating_sub(self.margin_top) / self.line_height) as usize;
+        let cols = (surface.width.saturating_sub(self.margin_left) / self.cell_width.max(1)) as usize;
+        (rows.min(SCREEN_MAX_ROWS) as u32, cols.min(SCREEN_MAX_COLS) as u32)
+    }
+
+    pub fn set_inverse(&mut self, inverse: bool) {
+        self.inverse = inverse;
+    }
+
+    /// Move the cursor to a zero-based (row, col), clamped to the grid.
+    pub fn move_to(&mut self, row: u32, col: u32, surface: &FramebufferSurface) {
+        let (rows, cols) = self.grid_size(surface);
+        self.cursor_x = self.margin_left + col.min(cols.saturating_sub(1)) * self.cell_width.max(1);
+        self.cursor_y = self.margin_top + row.min(rows.saturating_sub(1)) * self.line_height;
     }
 
     /// Draw a string at the current cursor position.
@@ -195,26 +234,6 @@ impl TextRenderer {
         }
     }
 
-    /// Legacy cursor methods (no font) — used for blink toggle when we
-    /// don't want to pass font through.  Kept as thin wrappers.
-    pub fn draw_cursor(&self, surface: &mut FramebufferSurface) {
-        let advance = self.cell_width.max(1);
-        surface.fill_rect(
-            self.cursor_x, self.cursor_y,
-            advance, self.line_height,
-            self.foreground.r, self.foreground.g, self.foreground.b,
-        );
-    }
-
-    pub fn erase_cursor(&self, surface: &mut FramebufferSurface) {
-        let advance = self.cell_width.max(1);
-        surface.fill_rect(
-            self.cursor_x, self.cursor_y,
-            advance, self.line_height,
-            self.background.r, self.background.g, self.background.b,
-        );
-    }
-
     /// Clear the entire screen and reset the cursor to the home position.
     ///
     /// Called when the ANSI escape sequence `ESC[2J` is received.
@@ -226,18 +245,63 @@ impl TextRenderer {
         self.screen = [[' '; SCREEN_MAX_COLS]; SCREEN_MAX_ROWS];
     }
 
-    /// Reset the cursor to the home position (top-left).
-    ///
-    /// Called when the ANSI escape sequence `ESC[H` is received.
-    pub fn cursor_home(&mut self) {
-        self.cursor_x = self.margin_left;
-        self.cursor_y = self.margin_top;
+    /// `ESC[?1049h`: save the main screen and cursor, then show a blank
+    /// alternate screen. A full-screen program (`edit`, `less`) draws there,
+    /// so the shell's screen survives it. A second `h` saves nothing: the
+    /// main screen is already put away.
+    pub fn enter_alternate_screen(&mut self, surface: &mut FramebufferSurface) {
+        if self.saved_screen.is_some() {
+            return;
+        }
+        self.saved_screen = Some(SavedScreen {
+            cells: self.screen.to_vec(),
+            cursor_x: self.cursor_x,
+            cursor_y: self.cursor_y,
+            inverse: self.inverse,
+        });
+        self.clear_screen(surface);
+    }
+
+    /// `ESC[?1049l`: put back the main screen saved by
+    /// `enter_alternate_screen` and repaint it, with the cursor where it was.
+    /// Without a saved screen it does nothing, like xterm.
+    pub fn leave_alternate_screen(
+        &mut self,
+        font_id: FontId,
+        font_manager: &mut FontManager,
+        surface: &mut FramebufferSurface,
+    ) {
+        let Some(saved) = self.saved_screen.take() else { return };
+        self.screen.copy_from_slice(&saved.cells);
+        surface.fill_rect(0, 0, surface.width, surface.height,
+            self.background.r, self.background.g, self.background.b);
+        // Paint cell by cell, left to right, the way `draw_char` first drew
+        // them, so the pixels come back identical.
+        let (rows, cols) = self.grid_size(surface);
+        for row in 0..rows {
+            for col in 0..cols {
+                let character = self.screen[row as usize][col as usize];
+                self.cursor_x = self.margin_left + col * self.cell_width.max(1);
+                self.cursor_y = self.margin_top + row * self.line_height;
+                self.paint_cell(character, font_id, font_manager, surface,
+                    self.foreground, self.background);
+            }
+        }
+        self.cursor_x = saved.cursor_x;
+        self.cursor_y = saved.cursor_y;
+        self.inverse = saved.inverse;
     }
 
     /// Erase from the cursor to the end of the current line.
     ///
     /// Called when the ANSI escape sequence `ESC[K` is received.
     pub fn erase_to_end_of_line(&mut self, surface: &mut FramebufferSurface) {
+        let (row, col) = (self.cursor_row(), self.cursor_col());
+        if row < SCREEN_MAX_ROWS {
+            for cell in self.screen[row].iter_mut().skip(col) {
+                *cell = ' ';
+            }
+        }
         let remaining_width = surface.width.saturating_sub(self.cursor_x);
         if remaining_width > 0 {
             surface.fill_rect(
@@ -268,17 +332,22 @@ impl TextRenderer {
             .max(self.margin_left);
     }
 
-    /// Move cursor to a new line, scrolling the framebuffer if at the bottom.
+    /// Move cursor to a new line, scrolling the text area if at the last row.
+    ///
+    /// Only whole rows are drawn: the text area is `rows` cells high from the
+    /// top margin, and scrolling moves exactly that area, so the pixels left
+    /// below the last row (height not a multiple of the cell) stay blank.
     pub fn newline(&mut self, surface: &mut FramebufferSurface) {
-        self.cursor_x   = self.margin_left;
-        self.cursor_y  += self.line_height;
-
-        // Scroll when the next line would exceed the framebuffer height.
-        if self.cursor_y + self.line_height > surface.height {
-            surface.scroll_up(self.line_height);
-            // cursor_y stays at the last visible line start after scrolling.
-            self.cursor_y = surface.height.saturating_sub(self.line_height);
+        let rows = self.grid_size(surface).0.max(1);
+        self.cursor_x = self.margin_left;
+        if self.cursor_row() + 1 < rows as usize {
+            self.cursor_y += self.line_height;
+            return;
         }
+        surface.scroll_up(self.margin_top, rows * self.line_height, self.line_height);
+        self.screen.copy_within(1..rows as usize, 0);
+        self.screen[rows as usize - 1] = [' '; SCREEN_MAX_COLS];
+        self.cursor_y = self.margin_top + (rows - 1) * self.line_height;
     }
 
     // -----------------------------------------------------------------------
@@ -356,37 +425,39 @@ impl TextRenderer {
         font_manager: &mut FontManager,
         surface:      &mut FramebufferSurface,
     ) {
-        // Store in screen buffer before advancing cursor.
-        self.store_char(character);
-
-        let ascender = font_manager.ascender_pixels(font_id, self.point_size);
-        let bitmap_opt = font_manager.rasterize(font_id, character, self.point_size);
-
-        if let Some(bitmap) = bitmap_opt {
-            let glyph_x = (self.cursor_x as i32 + bitmap.x_offset).max(0) as u32;
-            let glyph_top = (self.cursor_y as i32
-                + ascender as i32
-                - bitmap.y_offset
-                - bitmap.height as i32
-                + 1)
-                .max(0) as u32;
-
-            surface.draw_bitmap(
-                glyph_x,
-                glyph_top,
-                &bitmap.coverage,
-                bitmap.width,
-                bitmap.height,
-                self.foreground.r, self.foreground.g, self.foreground.b,
-                self.background.r, self.background.g, self.background.b,
-            );
-        }
-
-        self.cursor_x += self.cell_width;
-
-        // Wrap at right edge.
+        // Deferred wrap (as on a VT100): a character written in the last
+        // column leaves the cursor there, so a full last row does not scroll.
         if self.cursor_x + self.cell_width > surface.width {
             self.newline(surface);
+        }
+        self.store_char(character);
+
+        let (foreground, background) = if self.inverse {
+            (self.background, self.foreground)
+        } else {
+            (self.foreground, self.background)
+        };
+        self.paint_cell(character, font_id, font_manager, surface, foreground, background);
+        self.cursor_x += self.cell_width;
+    }
+
+    /// Paint the cell under the cursor with `character`. The glyph bitmap
+    /// does not cover the whole cell: the cell is cleared first so nothing
+    /// of the previous character survives.
+    fn paint_cell(
+        &self,
+        character:    char,
+        font_id:      FontId,
+        font_manager: &mut FontManager,
+        surface:      &mut FramebufferSurface,
+        foreground:   Color,
+        background:   Color,
+    ) {
+        surface.fill_rect(self.cursor_x, self.cursor_y, self.cell_width, self.line_height,
+            background.r, background.g, background.b);
+        if character != ' ' {
+            self.render_char_at_cursor(character, font_id, font_manager, surface,
+                foreground, background);
         }
     }
 }
