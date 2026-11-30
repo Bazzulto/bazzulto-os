@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Boot Bazzulto in QEMU without a display and run the regression suite.
+
+Usage: run_qemu.py <qemu command line...>      (normally via `make test`)
+Set CASE_PREFIX to run only the cases whose name starts with it.
+
+Commands are typed into the guest through the QEMU monitor (`sendkey`), and
+results are read from the serial log, where the kernel mirrors every write to
+fd 1 / fd 2 as `[stdout] ...` / `[stderr] ...` lines.
+"""
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+BOOT_TIMEOUT = 120
+COMMAND_TIMEOUT = 60
+MARKER = "E-N-D"
+
+# (name, command, expected exit status, substrings expected on stdout, options)
+# options: "yes" / "no" / "always" answer the Binary Permission Model prompt,
+#          "interrupt" presses Ctrl-C while the command runs,
+#          "suspend" presses Ctrl-Z instead, "end-of-file" Ctrl-D;
+#          with a key, a second line in the command is typed after the key,
+#          "keys:..." types keys while the command runs instead: <name> is a
+#              QEMU key name (<ret>, <ctrl-s>, <pgdn>), other characters are typed,
+#          "screen-kept" compares the first text row of the screen (a QEMU
+#              screendump) 1.5 s after the command is typed with the same row
+#              at the end; the command must sleep 4 s before its keys are due,
+#          "known-failure" reports the case without failing the run.
+CASES = [
+    ("sh: sequence",          "echo alpha; echo beta", 0, ["alpha", "beta"], ()),
+    ("sh: command subst",     "echo al$(echo pha)", 0, ["alpha"], ()),
+    ("sh: backquote subst",   "X=`echo be`; echo ${X}ta", 0, ["beta"], ()),
+    ("sh: and/or",            "false || echo recovered && true", 0, ["recovered"], ()),
+    ("sh: pipeline",          "echo one two three | wc -w", 0, ["3"], ()),
+    ("sh: 3-stage pipeline",  "ls /data | cat | wc -l", 0, ["3"], ()),
+    ("sh: redirect",          "echo data > /home/user/t.txt; wc -c < /home/user/t.txt", 0, ["5"], ()),
+    ("sh: double quotes",     'echo "a   b" | wc -c', 0, ["6"], ()),
+    ("sh: single quotes",     "echo '$HOME'", 0, ["$HOME"], ()),
+    ("sh: quoted default",    'echo ${NOPE:-"x  y"}', 0, ["x  y"], ()),
+    ("sh: for loop",          "for i in 1 2 3; do echo n$i; done", 0, ["n1", "n2", "n3"], ()),
+    ("sh: exit status",       "ls /nonexistent", 1, [], ()),
+    ("sh: exec failure",      "/nope/typo", 126, [], ()),
+    ("sh: cd does not truncate a long path", "p=; i=0; while (( i < 300 )); do p=$p./; (( i++ )); done; cd /home/user/${p}missing || echo cd-refused", 0, ["cd-refused"], ()),
+    ("sh: -c",                'sh -c "exit 7"', 7, [], ()),
+    ("sh: glob",              "cd /system/bin; echo c[a-c]*; cd /", 0, ["cat"], ()),
+    ("sh: test builtin",      "[ -d /system ] && [ 3 -lt 10 ] && echo yes-test", 0, ["yes-test"], ()),
+    ("sh: arithmetic",        "i=0; while (( i < 3 )); do (( i++ )); done; echo count$i", 0, ["count3"], ()),
+    ("sh: printf",            'printf "%s=%03d" n 7', 0, ["n=007"], ()),
+    ("sh: local",             "f() { local v=in; echo $v; }; v=out; f; echo $v", 0, ["in", "out"], ()),
+    ("sh: append creates",    "echo a >> /home/user/ap; echo b >> /home/user/ap; wc -l < /home/user/ap", 0, ["2"], ()),
+    ("sh: background job",    "sleep 1 & wait $!; echo waited $?", 0, ["waited 0"], ()),
+    ("sh: cd -",              "cd /system; cd /data; cd -; echo now=$PWD; cd /", 0, ["now=/system"], ()),
+    ("sh: jobs -p",           'sleep 5 & p=$!; jobs -p > /home/user/jp; kill $p; wait; read q < /home/user/jp; [ "$q" = "$p" ] && echo jobs-p-ok', 0, ["jobs-p-ok"], ()),
+    ("sh: ${x:?} keeps the interactive shell", "echo ${NOPE:?gone}; echo survived $?", 0, ["survived 1"], ()),
+    ("sh: division by zero fails the command", "echo $((1/0)); echo status $?", 0, ["status 1"], ()),
+    ("proc: MemTotal is the RAM size", "read name kb unit < /proc/meminfo; (( kb > 1800000 && kb <= 2097152 )) && echo memtotal-ok", 0, ["memtotal-ok"], ()),
+    ("sh: stderr redirect",   "ls /nope 2> /home/user/err; wc -l < /home/user/err", 0, ["1"], ()),
+    ("sh: loop redirects",    "for i in 1 2 3; do echo l$i; done > /home/user/lp; n=0; while read x; do n=$((n+1)); done < /home/user/lp; echo read$n", 0, ["read3"], ()),
+    ("sh: shared file offset, output", "{ echo header; ls /data; echo trailer; } > /home/user/so; wc -l < /home/user/so", 0, ["5"], ()),
+    ("sh: shared file offset, input", "{ read first; cat | wc -l; } < /home/user/so", 0, ["4"], ()),
+    ("coreutils: id",         "id", 0, ["uid=1000(user)"], ()),
+    ("coreutils: ps",         "ps", 0, ["CMD", "sh", "ps"], ()),
+    ("libc: hello",           "/data/test/test_hello", 0, ["All libc tests passed."], ("yes",)),
+    ("libc: stdlib",          "/data/test/test_stdlib", 0, ["PASS test_stdlib"], ("yes",)),
+    ("libc: string",          "/data/test/test_string", 0, ["PASS test_string"], ("yes",)),
+    ("libc: time",            "/data/test/test_time", 0, ["PASS test_time"], ("yes",)),
+    ("libc: signal",          "/data/test/test_signal", 0, ["PASS test_signal"], ("yes",)),
+    ("libc: pthread",         "/data/test/test_pthread", 0, ["PASS test_pthread"], ("yes",)),
+    ("libc: file i/o",        "/data/test/test_file", 0, ["PASS test_file"], ("yes",)),
+    ("libc: mprotect",        "/data/test/test_mprotect", 0, ["PASS test_mprotect"], ("yes",)),
+    # "always" so the program may exec itself without a second prompt.
+    ("memory: copy-on-write", "/data/test/test_memory", 0, ["PASS test_memory cow"], ("always",)),
+    ("memory: no leak on exit, exec", "/data/test/test_memory leak", 0, ["PASS test_memory leak"], ()),
+    ("libc: run-time code (JIT cache sync)", "/data/test/test_jitcache", 0, ["PASS test_jitcache"], ("yes",)),
+    ("libc: FIFO and socket on Btrfs", "/data/test/test_special", 0, ["PASS test_special"], ("yes",)),
+    ("libc: signals interrupt IPC waits", "/data/test/test_ipcintr", 0, ["PASS test_ipcintr"], ("yes",)),
+    ("libc: fp state",        "/data/test/test_fpstate", 0, ["PASS test_fpstate"], ("yes",)),
+    ("libc: process, signals", "/data/test/test_process", 0, ["PASS test_process"], ("yes",)),
+    ("dynlink: libc.so",      "/data/test/test_dynamic", 0, ["PASS test_dynamic"], ("yes",)),
+    ("dynlink: process, signals", "/data/test/test_dynprocess", 0, ["PASS test_process"], ("yes",)),
+    ("dynlink: libbsl min",   "/data/test/test_bsl_minimal", 0, ["PASS test_bsl_minimal"], ("yes",)),
+    ("dynlink: libbsl",       "/data/test/test_bsl", 0, ["PASS test_bsl"], ("yes",)),
+    ("fs: create, append",    "cd /home/user; mkdir d; echo one > d/f; echo two >> d/f; wc -l < d/f; cd /", 0, ["2"], ()),
+    ("fs: copy is identical", "cp /system/bin/sh /home/user/d/c; diff /home/user/d/c /system/bin/sh && echo same", 0, ["same"], ()),
+    ("fs: rename, remove",    "mv /home/user/d/f /home/user/g; wc -l < /home/user/g; rm /home/user/g /home/user/d/c; ls /home/user/d | wc -l", 0, ["2", "0"], ()),
+    ("fs: 1000-byte path",   "n=nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn; p=/data/temp/L; i=0; while (( i < 20 )); do p=$p/$n; (( i++ )); done; echo len${#p}; mkdir -p $p && echo deep | tee $p/f > /dev/null; cat $p/f; rm $p/f; ls $p | wc -l", 0, ["len992", "deep", "0"], ()),
+    ("fs: path over PATH_MAX", "n=nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn; p=/data/temp; i=0; while (( i < 90 )); do p=$p/$n; (( i++ )); done; echo len${#p}; mkdir $p 2>&1 | cat", 0, ["len4420", "File name too long"], ()),
+    ("fs: read after unlink", "mkdir /data/temp/fs_u; cd /data/temp/fs_u; seq 500 > ul; { rm ul; ls ul; cat | wc -l; } < ul; echo u$(ls | grep -c '^ul$'); cd /", 0, ["500", "u0"], ()),
+    ("fs: rename replaces",   "mkdir /data/temp/fs_r; cd /data/temp/fs_r; echo old > ra; echo new > rb; { mv rb ra; cat; } < ra; cat ra; echo c$(ls | grep -c '^r[ab]$'); cd /", 0, ["old", "new", "c1"], ()),
+    ("fs: rename directory",  "mkdir /data/temp/fs_d; cd /data/temp/fs_d; mkdir -p m1/in; echo x > m1/in/f; mkdir m2; mv m1 m2/m; cat m2/m/in/f; ls m1; echo e$?; mv m2 m2/m/in; echo s$?; mv m2/m/in/f m2/g; ls m2/m/in | wc -l; cd /", 0, ["x", "e1", "s1", "0"], ()),
+    ("fs: 60 files",          "cd /home/user; for a in 1 2 3 4 5 6; do for b in 0 1 2 3 4 5 6 7 8 9; do echo $a$b > n$a$b; done; done; ls | wc -l; cat n37; cd /", 0, ["61", "37"], ()),
+    ("fs: symlink, hard link", "cd /home/user; mkdir s; echo data > s/f; ln -s s/f rel; ln s/f hard; cat rel hard | wc -l; cd /", 0, ["2"], ()),
+    ("fs: rmdir refuses non-empty", "rmdir /home/user/s", 1, [], ()),
+    ("fs: chmod is enforced", "echo secret > /home/user/p; chmod 000 /home/user/p; cat /home/user/p", 1, [], ()),
+    ("coreutils: find, sed",  "find /home/user/s -name f | sed 's/home/HOME/'", 0, ["/HOME/user/s/f"], ()),
+    ("coreutils: tar round trip", "cd /home/user; tar -cf a.tar s && tar -xf a.tar -C /data/temp && cat /data/temp/s/f; cd /", 0, ["data"], ()),
+    ("services: bzctl",       "bzctl status shell", 0, ["running"], ()),
+    ("fs: system is not writable", "echo x > /data/denied", 1, [], ()),
+    ("fs: shared temp",       "echo scratch > /data/temp/t; cat /data/temp/t", 0, ["scratch"], ()),
+    ("fs: /dev/null",         "echo gone > /dev/null; wc -c < /dev/null", 0, ["0"], ()),
+    ("signal: ctrl-c sleep",  "sleep 100", 130, [], ("interrupt",)),
+    ("signal: ctrl-c cat",    "cat", 130, [], ("interrupt",)),
+    ("signal: ctrl-c pipeline", "cat | wc -l", 130, [], ("interrupt",)),
+    ("signal: ctrl-c builtin loop", "while true; do true; done", 130, [], ("interrupt",)),
+    ("signal: ctrl-c command loop", "while true; do id > /dev/null; done", 130, [], ("interrupt",)),
+    ("signal: ctrl-c ends wait", "sleep 100 & wait\ns=$?; kill %1; wait; echo w$s", 0, ["w130"], ("interrupt",)),
+    ("jobs: ctrl-z, bg, kill", "sleep 100\njobs; bg; jobs; kill %1; sleep 1; jobs", 0, ["[1] Stopped  sleep 100", "[1] sleep 100 &", "[1] Running  sleep 100", "[1] Exit 143  sleep 100"], ("suspend",)),
+    ("jobs: ctrl-z, fg", "sleep 3\nfg", 0, ["sleep 3"], ("suspend",)),
+    ("jobs: ctrl-z after fg of a running job", "sleep 77 & sleep 1; fg\njobs; kill %1; wait", 0, ["[1] Stopped  sleep 77"], ("suspend",)),
+    ("jobs: SIGCONT keeps a running job", "sleep 100 & sleep 1; kill -CONT $!; sleep 1; jobs; kill $!; wait", 0, ["[1] Running  sleep 100"], ()),
+    ("jobs: ctrl-z on a pipeline", "cat | wc -l\njobs; kill %1; wait", 0, ["[1] Stopped  cat | wc -l"], ("suspend",)),
+    ("jobs: background read stops", "cat & sleep 1; jobs; kill %1; wait", 0, ["[1] Stopped  cat"], ()),
+    ("jobs: kill -STOP, -CONT", "sleep 100 & /system/bin/kill -STOP $!; sleep 1; jobs; kill -CONT $!; sleep 1; jobs; kill $!; wait", 0, ["[1] Stopped  sleep 100", "[1] Running  sleep 100"], ()),
+    ("libc: job control",     "/data/test/test_jobctl", 0, ["PASS test_jobctl"], ("yes",)),
+    ("coreutils: cat files and stdin", "t=/data/temp; echo alpha > $t/c1; echo beta > $t/c2; cat $t/c1 - $t/c2 < $t/c2 | cksum", 0, ["1899546234 16"], ()),
+    ("coreutils: cat continues after an error", "t=/data/temp; echo alpha > $t/c3; cat /nope $t/c3 | wc -c; cat /nope $t/c3 > /dev/null", 1, ["6"], ()),
+    ("coreutils: cp into a directory", "t=/data/temp; echo data > $t/p1; mkdir $t/pd; cp $t/p1 $t/p2; cp $t/p1 $t/p2 $t/pd; cat $t/pd/p1 $t/pd/p2 | wc -c", 0, ["10"], ()),
+    ("coreutils: cp refuses the same file", "t=/data/temp; echo data > $t/p3; cp $t/p3 $t/p3; echo cp$?; wc -c $t/p3", 0, ["cp1", "5 /data/temp/p3"], ()),
+    ("coreutils: mv file and directory", "t=/data/temp; echo moved > $t/m1; mkdir $t/md; mv $t/m1 $t/md; mv $t/md $t/me; wc -c $t/me/m1; mv $t/m1 $t/me", 1, ["6 /data/temp/me/m1"], ()),
+    ("coreutils: rm", "t=/data/temp; mkdir $t/rd; echo x > $t/r1; rm $t/r1 $t/rd; echo rm$?; rm -f $t/nope && ls -d $t/rd && ls $t/r1", 1, ["rm1", "/data/temp/rd"], ()),
+    ("coreutils: mkdir, rmdir", "cd /data/temp; mkdir -p k/a/b; mkdir -m 700 k2; stat -c %a k2; rmdir -p k/a/b k2; echo rd$?; cd /", 0, ["700", "rd0"], ()),
+    ("coreutils: mkdir continues after an error", "mkdir /data/temp/k3 /nope/x /data/temp/k4; echo mk$?; ls -d /data/temp/k4", 0, ["mk1", "/data/temp/k4"], ()),
+    ("coreutils: touch keeps contents", "t=/data/temp; echo keep > $t/t1; touch $t/t1 $t/t2 /nope/t3; echo to$?; wc -c $t/t1 $t/t2", 0, ["to1", "5 /data/temp/t1", "0 /data/temp/t2"], ()),
+    ("coreutils: head", 't=/data/temp; printf "ha\\nhb\\nhc\\nhd\\n" > $t/h1; head -3 $t/h1 | cksum; head -n 1 $t/h1 $t/h1 | cksum; head -n 1 /nope', 1, ["1038383963 9", "1921713007 51"], ()),
+    ("coreutils: tail", 't=/data/temp; printf "ta\\ntb\\ntc\\ntd" > $t/t5; tail -2 $t/t5 | cksum; tail -n +2 $t/t5 | cksum; tail /nope', 1, ["1648581394 5", "1683027360 8"], ()),
+    ("coreutils: wc", 't=/data/temp; printf "one two\\nthree\\n" > $t/w1; wc $t/w1; wc -l $t/w1 $t/w1; wc /nope', 1, ["2 3 14 /data/temp/w1", "4 total"], ()),
+    ("coreutils: sort, uniq", 't=/data/temp; printf "b\\na\\nb\\nc\\n" > $t/s1; sort $t/s1 | uniq -c | cksum; sort -r $t/s1 | cksum; uniq $t/s1 $t/s2; cksum < $t/s2; sort /nope', 2, ["3596298145 12", "1617812008 8", "1076203891 8"], ()),
+    ("coreutils: cut", "t=/data/temp/x1; echo a:b:c:d > $t; cut -d: -f1,3 $t | cksum; cut -d : -f 2- $t | cksum; echo nodelim | cut -d: -f2 | cksum; cut -f0 /nope", 1, ["2646191658 4", "4030461169 6", "794427247 8"], ()),
+    ("coreutils: tr", 'echo "Hello World" | tr a-z A-Z | cksum; echo hello | tr -d l | cksum; echo abc | tr "[:lower:]" "[:upper:]" | cksum; tr x', 1, ["347260657 12", "1603650322 4", "2429377640 4"], ()),
+    ("coreutils: tee -a", "t=/data/temp; echo one | tee $t/e1 $t/e2 > /dev/null; echo two | tee -a $t/e1 > /dev/null; cat $t/e1 $t/e2 | cksum; echo x | tee /nope/e > /dev/null", 1, ["3760950156 12"], ()),
+    ("coreutils: grep", 't=/data/temp/g1; printf "axc\\na.c\\nABC\\n" > $t; grep "a.c" $t | cksum; grep -iv "^a\\.c$" $t | cksum; grep zz $t; echo g$?; grep a /nope', 2, ["2051794963 8", "4242439159 8", "g1"], ()),
+    ("coreutils: diff formats", 'cd /data/temp; printf "a\\nb\\nc\\n" > d1; printf "a\\nx\\nc\\nd\\n" > d2; diff d1 d2 | cksum; diff -e d1 d2 | cksum; diff -u d1 d2 | tail -n 6 | cksum; cd /', 0, ["3414625127 24", "2288822140 14", "3931100943 31"], ()),
+    ("coreutils: diff status", "t=/data/temp; echo same > $t/d3; echo other > $t/d4; diff $t/d3 $t/d3; echo eq$?; diff $t/d3 /nope; echo err$?; diff $t/d3 $t/d4 > /dev/null", 1, ["eq0", "err2"], ()),
+    ("coreutils: cksum", "echo checksum | cksum; echo checksum > /data/temp/k1; cksum /nope /data/temp/k1", 1, ["716070724 9", "716070724 9 /data/temp/k1"], ()),
+    ("coreutils: date", "date +%Y-%m | wc -c; date -u +%H:%M | wc -c; date -x", 1, ["8", "6"], ()),
+    ("coreutils: df", "df -kP | head -n 1; df -x", 1, ["Filesystem", "1024-blocks", "Mounted on"], ()),
+    ("coreutils: kill", "sh -c 'kill -s KILL $$'; echo s$?; kill 99999; echo k$?; kill -s BOGUS 1; echo b$?; kill", 1, ["s137", "k1", "b1"], ()),
+    ("coreutils: sleep", "sleep 1 && echo slept; sleep x", 1, ["slept"], ()),
+    ("coreutils: env", "env CUVAR=17 | grep CUVAR | cksum", 0, ["2402440537 9"], ()),
+    ("coreutils: printf", '/system/bin/printf "%s=%03d %x %c|%5s|%-3s|\\n" n 7 255 xyz ab c | cksum; /system/bin/printf "%s-%d\\n" a 1 b | cksum; /system/bin/printf "%d" zz', 1, ["4082771435 22", "1718124808 8"], ()),
+    ("coreutils: printf escapes", '/system/bin/printf "100%%\\ta\\101\\n" | cksum; /system/bin/printf "no-args\\n" x y | cksum', 0, ["1916184972 8", "3042172558 8"], ()),
+    ("coreutils: echo", "/system/bin/echo -n a b | cksum; /system/bin/echo c d | cksum", 0, ["4012491184 3", "3092036565 4"], ()),
+    ("coreutils: pwd", "cd /data/temp; /system/bin/pwd; cd /", 0, ["/data/temp"], ()),
+    ("coreutils: basename, dirname", "{ basename /a/b.txt .txt; basename /; dirname /a/b.txt; dirname /usr/lib/; dirname x; } | cksum; dirname", 1, ["3362300965 14"], ()),
+    ("coreutils: time", 'time sh -c "exit 3"', 3, [], ()),
+    ("coreutils: time, command not found", "time /nope/command", 127, [], ()),
+    ("coreutils: su", "echo id | su user; su nosuchuser", 1, ["uid=1000(user)"], ()),
+    ("coreutils: whoami", "whoami; whoami extra", 1, ["user"], ()),
+    ("coreutils: clear", "clear | od -c | head -n 1", 0, ["033   [   2   J 033   [   H"], ()),
+    ("coreutils: true, false", "/system/bin/true && echo t$?; /system/bin/false; echo f$?", 0, ["t0", "f1"], ()),
+    ("coreutils: ln", 't=/data/temp; echo l > $t/l1; ln $t/l1 $t/l2; ln -s l1 $t/l3; ln -sf l2 $t/l3; stat -c "%h %F" $t/l1 $t/l3; ln $t/l1 $t/l2', 1, ["2 regular file", "1 symbolic link"], ()),
+    ("coreutils: ls", "t=/data/temp/ls; mkdir $t $t/d; echo hi > $t/f; ln -s f $t/s; ls -F $t | cksum; ls -a $t | cksum; ls -l $t/s; ls -d $t; ls $t/nope", 1, ["1814766145 8", "2659631294 11", "lrwxrwxrwx", "/data/temp/ls/s -> f"], ()),
+    ("coreutils: stat", 'echo abc > /data/temp/st; chmod 640 /data/temp/st; stat -c "%s %a %A %U %F" /data/temp/st /nope', 1, ["4 640 -rw-r----- user regular file"], ()),
+    ("coreutils: chmod", "t=/data/temp/cm; echo x > $t; chmod u+x,go-r $t; stat -c %a $t; chmod 600 $t; stat -c %A $t; chmod zz $t", 1, ["700", "-rw-------"], ()),
+    ("coreutils: chown", "echo x > /data/temp/co; chown user:user /data/temp/co && echo own-ok; chown nosuchuser /data/temp/co", 1, ["own-ok"], ()),
+    ("coreutils: xargs", "echo a b c | xargs -n 2 echo | cksum; echo a | xargs false; echo x$?; echo a | xargs /nope/cmd; echo y$?; echo k | xargs -I% echo [%]", 0, ["694729871 6", "x123", "y127", "[k]"], ()),
+    ("coreutils: dd", "t=/data/temp; echo 0123456789 > $t/dd1; dd if=$t/dd1 of=$t/dd2 bs=2 skip=1 count=2 2> $t/dd3; cksum < $t/dd2; grep out $t/dd3; dd bogus=1", 1, ["99497834 4", "2+0 records out"], ()),
+    ("coreutils: od", "echo AB | od -c | head -n 1; echo abc | od -A n -x; od -N 4 -c /dev/zero | head -n 1; od /nope", 1, ["0000000   A   B  \\n", " 6261 0a63", "0000000  \\0  \\0  \\0  \\0"], ()),
+    ("coreutils: strings", '/system/bin/printf "\\001\\002hello\\003ab\\004world\\n" | strings | cksum; strings /nope', 1, ["3795442390 12"], ()),
+    ("coreutils: tty", "echo x > /data/temp/ty; tty; tty < /data/temp/ty", 1, ["/dev/tty", "not a tty"], ()),
+    ("coreutils: stty", "stty -echo; stty; stty sane; stty; stty bogus", 1, ["icanon -echo", "icanon echo"], ()),
+    ("coreutils: uname", "uname -s; uname -m; uname -z", 1, ["Bazzulto", "aarch64"], ()),
+    ("coreutils: uname release", "uname -r; uname -a", 0, ["1.0", "Bazzulto bazzulto 1.0 Bazzulto 1.0 (AArch64) aarch64"], ()),
+    ("coreutils: hostname", "hostname; hostname -x", 1, ["bazzulto"], ()),
+    ("coreutils: uptime", "uptime; uptime extra", 1, ["1 user", "load average: 0.00"], ()),
+    ("coreutils: which", "which -a ls; which sh nosuchcommand", 1, ["/system/bin/ls", "/system/bin/sh"], ()),
+    ("coreutils: sync", "sync && echo synced; sync extra", 1, ["synced"], ()),
+    ("coreutils: more", "echo paged | more | cksum; more /nope", 1, ["4185927366 6"], ()),
+    ("coreutils: sed addresses, in place", 't=/data/temp/e; printf "s1\\ns2\\ns3\\n" > $t; sed -n "2p;\\$p" $t | cksum; sed -e "s/s\\([12]\\)/<\\1>/" -e 3d $t | cksum; sed -i 2q $t; wc -l $t', 0, ["388718171 6", "1073822682 8", "2 /data/temp/e"], ()),
+    ("coreutils: find -exec, -type", "t=/data/temp/fd; mkdir -p $t/a; echo one > $t/a/f1; echo two > $t/f2; find $t -type f -exec cat {} + | wc -c; find $t -type d | wc -l; find /nope", 1, ["8"], ()),
+    # bz-1zm: a member whose path goes through a symbolic link is skipped;
+    # writing it would escape the extraction directory (here into te_out).
+    ("coreutils: tar never writes through a symlink", "cd /data/temp; mkdir te te/s1 te/s2 te/dst te_out; cd te/s1; ln -s /data/temp/te_out l; tar -cf ../a.tar l; cd ../s2; mkdir l; echo pwned > l/f; tar -cf ../b.tar l/f; cd ../dst; tar -xf ../a.tar; tar -xf ../b.tar 2>&1 | cat; tar -xf ../b.tar 2> /dev/null; echo x$?; cat /data/temp/te_out/f 2> /dev/null || echo safe; cd /", 0, ["path goes through a symbolic link", "x1", "safe"], ()),
+    ("coreutils: tar list, stdout", "cd /data/temp; mkdir tr; echo tarred > tr/f; tar -cf - tr | tar -tf - | cksum; tar -cf tr.tar tr /nope; echo tar$?; cd /", 0, ["1220084396 9", "tar1"], ()),
+    ("coreutils: large file through a pipe", "t=/data/temp; dd if=/dev/zero of=$t/z bs=1k count=300 2> /dev/null; cksum $t/z; cat $t/z | tr '\\000' a | grep -v b | wc -c", 0, ["1585839246 307200 /data/temp/z", "307201"], ()),
+    ("fs: symlink to a directory", "cd /data/temp; mkdir sd; ln -s sd sl; echo via > sl/f; wc -c sd/f; cd /", 0, ["4 sd/f"], ()),
+    ("fs: mv across filesystems", "echo moved > /data/temp/xf; mv /data/temp/xf /home/user/xf; wc -c /home/user/xf; ls /data/temp/xf", 1, ["6 /home/user/xf"], ()),
+    ("fs: read of a directory", "cat /data/temp; echo c$?", 0, ["c1"], ()),
+    # Relative paths across mounts: /home/user is the second Btrfs volume
+    # (disk2.img) mounted over a directory of the root volume. A relative path
+    # must reach the mounted volume, not the directory it covers, and ".."
+    # must climb back out. The first case is the session that found the bug.
+    ("fs: relative paths across mounts, cd into a new directory", "cd /home; cd user; mkdir rp; cd rp && echo \"[$(pwd)]\"; cd /", 0, ["[/home/user/rp]"], ()),
+    ("fs: relative paths across mounts, cd ..", "cd /home/user/rp; cd ..; echo \"[$(/system/bin/pwd)]\"; cd ..; echo \"[$(/system/bin/pwd)]\"; cd user/rp && echo back-in; cd /", 0, ["[/home/user]", "[/home]", "back-in"], ()),
+    ("fs: relative paths across mounts, mkdir -p", "cd /home/user/rp; mkdir -p x/y; cd x/y; echo \"[$(pwd)]\"; cd ../..; echo \"[$(pwd)]\"; cd /", 0, ["[/home/user/rp/x/y]", "[/home/user/rp]"], ()),
+    ("fs: relative paths across mounts, files", "cd /home; cd user/rp; echo one > f; mv f g; chmod 600 g; stat -c %a g; ln -s g l; cat l; rm g l; echo n$(ls | wc -l); cd /", 0, ["600", "one", "n1"], ()),
+    ("fs: relative paths on the root volume", "cd /data; cd temp; mkdir rr; cd rr; mkdir -p x/y; cd x/y; echo \"[$(pwd)]\"; cd ../..; echo one > f; mv f g; chmod 600 g; stat -c %a g; rm g; cd ..; cd ..; echo \"[$(/system/bin/pwd)]\"; cd /", 0, ["[/data/temp/rr/x/y]", "600", "[/data]"], ()),
+    # ".." is resolved against the real tree, component by component: what
+    # comes before it must exist and be a directory, and after a symbolic
+    # link it is the parent of the link's target (POSIX chdir is physical,
+    # and so is sh's cd).
+    ("fs: cd missing/.. fails", "cd /data/temp; cd nodir/..; echo c$?; echo x > df; cd df/..; echo d$?; mkdir -p dd/ee; cd dd/..; echo \"[$(pwd)]\"; cd /", 0, ["c1", "d1", "[/data/temp]"], ()),
+    ("fs: .. after a symlink to a directory elsewhere", "mkdir -p /home/user/tgt/in; echo up > /home/user/tgt/mark; cd /data/temp; ln -s /home/user/tgt/in lk; cat lk/../mark; cd lk/..; echo \"[$(pwd)]\"; cd /", 0, ["up", "[/home/user/tgt]"], ()),
+    ("fs: .. across the /home/user mount", "echo across > /home/user/acr; cat /home/user/../user/acr; cd /home/user; cat ../user/acr; cd ../..; echo \"[$(pwd)]\"; cd /", 0, ["across", "across", "[/]"], ()),
+    ("fs: relative symlink target with ..", "mkdir -p /data/temp/rl/a /data/temp/rl/b; echo target > /data/temp/rl/b/t; ln -s ../b/t /data/temp/rl/a/l; cat /data/temp/rl/a/l; cd /data/temp/rl/a; cat l; cd /", 0, ["target", "target"], ()),
+    ("libc: fchdir, physical ..", "/data/test/test_fchdir", 0, ["PASS test_fchdir"], ("yes",)),
+    ("signal: kill -0", "kill -0 $$ && echo alive", 0, ["alive"], ()),
+    ("tty: ctrl-d ends input", "cat | wc -l", 0, ["0"], ("end-of-file",)),
+    ("libc: utimensat",       "/data/test/test_utimensat", 0, ["PASS test_utimensat"], ("yes",)),
+    ("kernel: touch", "t=/data/temp/kernel_touch; touch $t; a=$(stat -c %Y $t); sleep 2; touch $t; [ $(stat -c %Y $t) -gt $a ]; echo gt$?", 0, ["gt0"], ()),
+    ("kernel: ls -l time", "t=/data/temp/kernel_ls; touch $t; h=$(date +%H); ls -l $t | grep \" $h:\" | wc -l", 0, ["1"], ()),
+    ("kernel: hostname", "hostname kernelhost; printf 'system\\nhostname kernelhost; echo n=$(uname -n); hostname bazzulto\\n' | su; hostname", 0, ["n=kernelhost", "bazzulto"], ()),
+    ("kernel: tty < /dev/null", "tty < /dev/null", 1, ["not a tty"], ()),
+    ("kernel: time true", "time true 2>&1 | grep sys | cut -f2", 0, ["0.0"], ()),
+    ("options: rm -r", "t=/data/temp/options_rm; mkdir -p $t/a/b; echo x > $t/a/b/f; ln -s /data/test $t/l; rm -r $t/nope $t; echo e$?; ls $t || echo gone", 0, ["e1", "gone"], ()),
+    ("options: rm -r keeps link targets, refuses", "ls /data/test/public.txt; rm -r /; echo r$?; rm -rf .; echo d$?; cp /data /data/temp/options_n; echo n$?", 0, ["/data/test/public.txt", "r1", "d1", "n1"], ()),
+    ("options: cp -r", 't=/data/temp/options_cr; mkdir -p $t/s/d; cd $t; echo hi > s/d/f; chmod 750 s/d/f; ln -s d/f s/l; cp -R s c; stat -c "%a %F" c/d/f; ls -l c/l; cd /', 0, ["750 regular file", "c/l -> d/f"], ()),
+    ("options: cp -p", "t=/data/temp/options_cpp; echo p > $t; chmod 2750 $t; cp $t $t.a; cp -p $t $t.b; stat -c %a $t.a; stat -c p%a $t.b", 0, ["750", "p2750"], ()),
+    ("options: env command", "env -i A=1 B=2 env | cksum; env -u PATH X=5 sh -c 'echo x$X'; env /nope; echo e$?", 0, ["217736315 8", "x5", "e127"], ()),
+    ("options: id -ugGn", "id -u; id -un | sed s/^/n/; id -g -n | sed s/^/g/; id -G | wc -w; id -r; echo r$?", 0, ["1000", "nuser", "guser", "r1"], ()),
+    ("options: kill -l", "kill -l | wc -w; kill -l 9; kill -l 143; kill -l 99; echo k$?", 0, ["21", "KILL", "TERM", "k1"], ()),
+    ("options: sleep fractions", "sleep 0.5 && echo half; sleep 0.01m && echo minute; sleep 1x; echo s$?", 0, ["half", "minute", "s1"], ()),
+    ("options: xargs quoting", "echo 'a \"b c\" f\\ g' | xargs -n 1 echo | cksum; echo \"'d e'\" | xargs echo q | cksum; echo \"'x\" | xargs; echo u$?", 0, ["1252493677 10", "3594394346 6", "u1"], ()),
+    ("options: head -c", "printf abcdef | head -c 3 | cksum; printf abc | head -c 10 | wc -c; head -c x; echo h$?", 0, ["1219131554 3", "3", "h1"], ()),
+    ("options: ps -f names", 'ps -f | grep "^user " | head -n 1 | sed "s/^user .*/psuser/"', 0, ["psuser"], ()),
+    ("options: su password hash", 'printf "system\\nid -u\\n" | su system | sed s/^/su/; printf "bad\\nid -u\\n" | su system; echo f$?', 0, ["su0", "f1"], ()),
+    ('text: grep -n -i -c -w -x', 't=/data/temp/text_g1; printf "foo bar\\nFoo\\nbaz\\nfoobar\\n" > $t; (grep -n -i foo $t; grep -c ba $t; grep -w foo $t; grep -x baz $t) | cksum', 0, ['2474650599 39'], ()),
+    ('text: grep -E -F -e -H', 't=/data/temp/text_g2; printf "foo bar\\nFoo\\nbaz\\nfoobar\\n" > $t; (grep -E "fo+b|^baz" $t; grep -F -e "o b" -e z $t; grep -Hc Foo $t) | cksum', 0, ['82458328 44'], ()),
+    ('text: grep -l -h -q -s, intervals', 't=/data/temp/text_g3; echo xyxy > $t; (grep -ls x /nope $t $t; grep -h y $t $t; grep -E "^(xy){1,2}$" $t) | cksum; grep -qs x /nope $t', 0, ['3586345330 53'], ()),
+    ('text: sort -n -u -f -k -t -o', 't=/data/temp/text_s; printf "b 10\\na 9\\nB 2\\na 9\\n" > $t; (sort -n -k2 $t; sort -u -f $t; sort -t " " -k 1,1 -r $t; sort -o $t -u $t; cat $t) | cksum', 0, ['3541873919 60'], ()),
+    ('text: uniq -d -u -i -f -s', 't=/data/temp/text_u; printf "a x\\nA x\\nb y\\nc y\\nd\\n" > $t; (uniq -d -i $t; uniq -u -f 1 $t; uniq -c -s 2 $t) | cksum', 0, ['523682994 22'], ()),
+    ('text: tr -s -c -C -d', '(echo "aa  bb,,cc" | tr -s " ,"; echo hi yo | tr -cd "a-z\\n"; echo ab12 | tr -C a-z _; echo aabbcc | tr -s a-c x-z; echo abxx | tr -ds b x) | cksum', 0, ['1902473494 26'], ()),
+    ('text: sed negation, blocks, ranges', 't=/data/temp/text_e1; printf "1\\n2\\n3\\n4\\n" > $t; printf "2,3\\041d\\n/3/{s/3/x/;{p}}\\n" > $t.s; (sed -f $t.s $t; sed -n "/2/,/3/p" $t) | cksum', 0, ['225810929 10'], ()),
+    ('text: sed hold space', 't=/data/temp/text_e2; printf "1\\n2\\n3\\n" > $t; (sed -n "G;h;\\$p" $t; sed x $t; sed -n "H;\\${g;p}" $t) | cksum', 0, ['4251129057 19'], ()),
+    ('text: sed n N P D', 't=/data/temp/text_e3; printf "a\\nb\\nc\\nd\\ne\\n" > $t; (sed -n "n;p" $t; sed "N;P;D" $t; sed "N;s/\\n/+/" $t) | cksum', 0, ['2292379075 24'], ()),
+    ('text: regex on a 10k line', "t=/data/temp/text_e4;dd if=/dev/zero bs=10k count=1 | tr '\\000' x > $t; echo >> $t; (sed 's/\\(x\\)*/y\\1/' $t; grep -E -c '^(x|y)*$' $t) | cksum", 0, ['2873962514 5'], ()),
+    ("findtar: find ( ) -o -prune", "cd /data/temp; mkdir findtar-o; cd findtar-o; mkdir s; touch x.c y.h s/x.c; find . -name s -prune -o \\( -name '*.c' -o -name y.h \\) | cksum; cd /", 0, ["1055616647 16"], ()),
+    ("findtar: find precedence, -not", "cd /data/temp; mkdir findtar-n; cd findtar-n; touch x.c y.h; echo p$(find . -name x.c -o -name y.h -type d) q$(find . -type f -not -name '*.c'); cd /", 0, ["p./x.c q./y.h"], ()),
+    ("findtar: find -perm", "cd /data/temp; mkdir findtar-p; cd findtar-p; touch a b; chmod 751 a; echo q$(find . -perm -g+x -type f) $(find . -perm /o+w -o -perm 644); cd /", 0, ["q./a ./b"], ()),
+    ("findtar: find depth, size, -newer", "cd /data/temp; mkdir -p findtar-s/d; cd findtar-s; echo abc > d/f; echo u$(find . -mindepth 2 -size +3c) v$(find d -newer d/f); cd /", 0, ["u./d/f v"], ()),
+    ("findtar: find -mtime, -mmin", "cd /data/temp; mkdir findtar-m; cd findtar-m; touch f; echo w$(find . -mtime -99999 -mmin -99999999 | wc -l)$(find f -mtime +99999); cd /", 0, ["w2"], ()),
+    ("findtar: find -print0", "cd /data/temp; mkdir findtar-z; touch findtar-z/a; find findtar-z -name a -print0 | od -c | head -n 1; cd /; find / \\( -name a", 1, ["   r   -   z   /   a  \\0"], ()),
+    ("names: non-UTF-8 file", "t=/data/temp/names-b; mkdir $t; cd $t; n=$(printf 'a\\377b'); echo nonutf > $n; ls | od -c | head -n 1; cat $n; cp -r $t $t-copy; ls $t-copy | od -c | head -n 1; rm $n; echo n$(ls | wc -l); cd /", 0, ["   a 377   b  \\n", "nonutf", "n0"], ()),
+    ("names: non-UTF-8 arguments", "t=/data/temp/names-a; mkdir $t; cd $t; printf 'x\\376y\\0' | xargs -0 touch; find . -name 'x*' -print0 | od -c | head -n 1; sh -c 'printf %s \"$1\"' sh $(printf 'q\\377') | od -c | head -n 1; cd /", 0, ["   .   /   x 376   y  \\0", "   q 377"], ()),
+    ("names: non-UTF-8 environment, cwd", "t=/data/temp/names-e; mkdir $t; d=$t/$(printf 'e\\376'); mkdir $d; env $(printf 'V=\\377') sh -c 'printf %s \"$V\"' | od -c | head -n 1; cd $d; echo \"p$(basename \"$(pwd)\")\" | od -c | head -n 1; echo \"w$(basename \"$PWD\")\" | od -c | head -n 1; cd /", 0, ["0000000 377", "   p   e 376  \\n", "   w   e 376  \\n"], ()),
+    ("sh: quoted \"$@\"", "set -- 'a b' '' c; for x in \"$@\"; do echo \"[$x]\"; done; set -- \"$@\"; echo n$#; set --; set -- \"$@\"; echo z$#", 0, ["[a b]", "[]", "[c]", "n3", "z0"], ()),
+    ("findtar: tar -tv, stream", "cd /data/temp; t=findtar-t; mkdir -p $t/d; dd if=/dev/zero of=$t/d/z bs=1k count=300; ln -s z $t/d/s; tar -cf $t.tar $t; tar -tvf $t.tar; cd /", 0, ["drwxr-xr-x user/user          0 ", "-rw-r--r-- user/user     307200 ", "findtar-t/d/s -> z"], ()),
+    ("findtar: tar long name extract", "a=$(printf %050d 0); d=/data/temp/findtar-x/$a/$a; mkdir -p $d; echo deep > $d/f; tar -cf - $d | tar -xf - -C /home/user; cksum < /home/user$d/f", 0, ["2976348667 5"], ()),
+    # pax.tar (Python tarfile, pax format): global header, paxdir 750, paxdir/x 751 with
+    # an xattr record, symlink paxdir/l -> x, a 268-byte path; all with mtime 1000000000.
+    ("findtar: tar pax, mode, mtime", "cd /data/temp; tar -xf /data/test/pax.tar && stat -c '%a %Y' paxdir paxdir/x; cat paxdir/x; readlink paxdir/l; tar -xf /data/test/pax.tar; echo p$?; cd paxdir/a*; cat b*; cd /", 0, ["750 1000000000", "751 1000000000", "pax", "x", "p0", "long"], ()),
+    ("findtar: tar keeps mode", "t=/data/temp/findtar-k; mkdir -p $t/s $t/o; echo a > $t/s/f; chmod 751 $t/s/f; cd $t; tar -cf - s | tar -xf - -C o; stat -c %a o/s/f; cd /", 0, ["751"], ()),
+    ("findtar: stty", "stty raw; stty; stty sane; set -- $(stty size); stty rows 30 cols 90; stty size; stty rows $1 cols $2; stty -a; stty isig", 1, ["-icanon -echo", "30 90", "icanon echo"], ()),
+    ("findtar: more enter, q", "f=/data/temp/findtar-more; ls /system/bin > $f; set -- $(stty size); stty rows 5; echo m$(more $f | wc -l); stty rows $1", 0, ["m5"], ("keys:<ret>q",)),
+    ("findtar: diff -r", "t=/data/temp/findtar-d; mkdir -p $t/a/s $t/b/s; echo 1 > $t/a/s/f; echo 2 > $t/b/s/f; touch $t/a/o; diff -r $t/a $t/b; echo r$?", 0, ["Only in /data/temp/findtar-d/a: o", "diff -r /data/temp/findtar-d/a/s/f /data/temp/findtar-d/b/s/f", "r1"], ()),
+    ("findtar: chmod -R skips links", "t=/data/temp/findtar-c; mkdir -p $t/d; touch $t/o $t/d/f; chmod 600 $t/o; ln -s ../o $t/d/l; chmod -R 750 $t/d; stat -c %a $t/o $t/d/f | cksum", 0, ["759391673 8"], ()),
+    ("findtar: chown -R skips links", "t=/data/temp/findtar-w; mkdir $t; ln -s /system/bin/ls $t/l; touch $t/f; chown -R user:user $t; echo c$?", 0, ["c0"], ()),
+    ("newtools: seq", "seq 3 | cksum; seq -s, -w 8 2 12 | cksum; seq 1 0.5 2 | cksum; seq 5 1 | wc -c; seq 1 0 2", 1, ["846835361 6", "4168645482 9", "727756185 12", "0"], ()),
+    ("newtools: yes", "yes | head -n 3 | cksum; yes a b | head -n 2 | cksum", 0, ["849583255 6", "3396669156 8"], ()),
+    ("newtools: expr", "{ expr 2 + 3 '*' 4; expr abcde : 'ab\\(.*\\)'; expr abc : 'a.'; expr 3 '<' 10 '&' 1; expr length hello; } | cksum; expr 0; echo e$?; expr 1 / 0", 3, ["2229133784 13", "e1"], ()),
+    ("newtools: test, [", "/system/bin/test -d /system && /system/bin/[ 3 -lt 10 ] && echo t-ok; /system/bin/test -f /nope; echo f$?; /system/bin/[ 1 = 1", 2, ["t-ok", "f1"], ()),
+    ("newtools: readlink, realpath", "t=/data/temp/newtools_rl; mkdir -p $t/d; cd $t; ln -s d s; readlink s; readlink -f s/../s/x; realpath s .; cd /; realpath -e $t/s/nope", 1, ["d", "/data/temp/newtools_rl/d/x", "/data/temp/newtools_rl/d", "/data/temp/newtools_rl"], ()),
+    ("newtools: mktemp", 'f=$(mktemp); d=$(mktemp -d /data/temp/newtools_mtXXXX); dirname $f; stat -c "%a %F" $f $d; mktemp /data/temp/newtools_bad', 1, ["/data/temp", "600 regular", "700 directory"], ()),
+    ("newtools: du", "t=/data/temp/newtools_du; mkdir -p $t/s; cd $t; seq 1000 > s/f; { du s/f; du -k s/f; du -h s/f; du -s s/f; du -a | wc -l; } | cksum; cd /; du /x", 1, ["2491393387 29"], ()),
+    ("newtools: comm", 't=/data/temp/newtools_c; mkdir $t; cd $t; printf "a\\nb\\nd\\n" > 1; printf "b\\nc\\nd\\n" > 2; comm 1 2 | cksum; comm -12 1 2 | cksum; cd /; comm x', 1, ["1370793518 13", "1582836346 4"], ()),
+    ("newtools: comm -3", 'mkdir /data/temp/newtools_c3; cd /data/temp/newtools_c3; printf "a\\nb\\n" > 1; printf "b\\nc\\n" > 2; comm -3 1 2 | cksum; cd /', 0, ["3628880082 5"], ()),
+    ("newtools: paste", 'mkdir /data/temp/newtools_p; cd /data/temp/newtools_p; printf "1\\n2\\n" > 1; printf "a\\nb\\nc\\n" > 2; paste 1 2 | cksum; paste -d, -s 1 2 | cksum; cd /', 0, ["283668861 11", "1893965160 10"], ()),
+    ("newtools: paste stdin", 'printf "x\\ny\\nz\\n" | paste - - | cksum; paste /nope', 1, ["4139159637 7"], ()),
+    ("newtools: nl", 'cd /data/temp; printf "a\\n\\nb\\n" > newtools_n; nl newtools_n | cksum; nl -ba -nrz -w3 newtools_n | cksum; nl -nln -s: newtools_n | cksum; nl -bx x', 1, ["1848017199 26", "959597751 17", "2780491118 26"], ()),
+    ("newtools: basename -a -s", "basename -a /x/a.c /y/b.c | cksum; basename -s .c /x/a.c /y/b.c | cksum", 0, ["1868665862 8", "2174511615 4"], ()),
+    ("newtools: less", "echo short | less | cksum; seq 500 > /data/temp/newtools_l; less /data/temp/newtools_l", 0, ["1575283955 6", "400"], ("keys:/^4.0$<ret>Gq",)),
+    ("bsl: System",           "/data/test/bsl_system alpha", 0, ["PASS bsl_system"], ("yes",)),
+    ("bsl: IO",               "/data/test/bsl_io", 0, ["PASS bsl_io"], ("yes",)),
+    ("bsl: Display",          "/data/test/bsl_display", 0, ["PASS bsl_display"], ("yes",)),
+    ("bsl: Concurrency",      "/data/test/bsl_concurrency", 0, ["PASS bsl_concurrency"], ("yes",)),
+    ("bsl: Diagnostics",      "/data/test/bsl_diagnostics", 0, ["PASS bsl_diagnostics"], ("yes",)),
+    ("exec: rm 300 globbed files", "t=/data/temp/exec_many; mkdir $t; cd $t; for a in 0 1 2; do for b in 0 1 2 3 4 5 6 7 8 9; do for c in 0 1 2 3 4 5 6 7 8 9; do : > a_long_file_name_$a$b$c; done; done; done; echo n$(ls | wc -l); rm a_*; echo n$(ls | wc -l); cd /", 0, ["n300", "n0"], ()),
+    ("exec: ARG_MAX, E2BIG", "s=0123456789abcdef; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do s=$s$s; done; expr length $s; /system/bin/true $s $s 2>&1 | cat; /system/bin/true $s $s 2>/dev/null; echo s$?", 0, ["65536", "Argument list too long", "s126"], ()),
+    ("pin: raw svc gets SIGSYS", "/data/test/test_rawsvc", 159, ["PASS test_rawsvc child"], ("yes",)),
+    ("stress: 20 processes",  "for i in 1 2 3 4 5 6 7 8 9 10; do ls / | wc -l > /home/user/n; cat /home/user/n; done | wc -l", 0, ["10"], ()),
+    ("bpm: remember",         "/data/test/test_string", 0, ["PASS test_string"], ("always",)),
+    ("bpm: remembered",       "/data/test/test_string; bzpermctl verify /data/test/test_string", 0, ["PASS test_string", "allow"], ()),
+    ("bpm: deny",             "/data/test/test_hello", 126, [], ("no",)),
+    # bz-fba: any signal wakes a process blocked in exec for a decision. It
+    # used to take that wake-up as "no answer" and run with inherited
+    # permissions; SIGWINCH (ignored by default) must not grant anything.
+    # bz-tc4: a process outside the terminal's session cannot be asked, so
+    # an unknown binary is denied at once (the case would time out on a
+    # prompt nobody answers otherwise).
+    ("bpm: no terminal, no prompt", "/data/test/test_bpmnotty", 0, ["PASS test_bpmnotty"], ("yes",)),
+    ("bpm: a signal is not an answer", "/data/test/test_hello & p=$!; while kill -s WINCH $p 2> /dev/null; do :; done; wait $p", 126, [], ("no",)),
+    # bz-2i4: the identity covers the ELF header. A copy of the remembered
+    # test_string whose entry point differs in one byte has no record and is
+    # asked about again (answered "no", so the broken entry never runs).
+    ("bpm: entry point change is a new identity", "t=/data/temp/bpm_entry; cp /data/test/test_string $t; printf A | dd of=$t bs=1 seek=24 conv=notrunc 2> /dev/null; bzpermctl verify $t; $t", 126, ["no record"], ("no",)),
+    # bz-hb4: Tier 1 is decided by the file exec really runs, not by the
+    # text of the path: a link placed in /system/bin and a path that only
+    # passes through it both get the prompt.
+    ("bpm: symlink in /system/bin is not trusted", "printf 'system\\nln -s /data/test/test_hello /system/bin/bpm_link\\n' | su > /dev/null; /system/bin/bpm_link", 0, ["All libc tests passed."], ("yes",)),
+    ("bpm: .. out of /system/bin is not trusted", "/system/bin/../../data/test/test_hello", 0, ["All libc tests passed."], ("yes",)),
+    # bz-hb4: a request longer than permissiond's first buffer is not lost.
+    ("bpm: long exec path", "p=/data/temp/bpm_long; i=0; while (( i < 10 )); do p=$p/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn; (( i++ )); done; mkdir -p $p; cp /data/test/test_hello $p/t; echo len${#p}; $p/t", 0, ["len529", "All libc tests passed."], ("yes",)),
+    # bz-xx3: bad pointers to system calls return EFAULT.
+    ("usercopy: bad pointers give EFAULT", "/data/test/test_usercopy", 0, ["PASS test_usercopy"], ("yes",)),
+    # bz-3xv: a new image starts with clean FP/SIMD registers ("always":
+    # the test runs itself again through exec, which would ask again).
+    ("libc: fp state of a new image", "/data/test/test_fpleak", 0, ["PASS test_fpleak"], ("always",)),
+    ("edit: new file", "f=/data/temp/ed1; rm -f $f; edit $f; cksum $f; stat -c mode=%a $f", 0, ["3795442390 12", "mode=644"],
+     ("keys:helo<left>l<end><ret>wx<backspace>orld<ret><backspace><ctrl-s><ctrl-q>",)),
+    ("edit: change a line", "f=/data/temp/ed2; printf 'abcdef\\nline2\\n' > $f; chmod 640 $f; edit $f; cksum $f; stat -c mode=%a $f", 0, ["3752840457 15", "mode=640"],
+     ("keys:<pgdn><pgup><down><up><right><right><right>XY<end>!<down><home><delete><ctrl-s><ctrl-q>",)),
+    ("edit: quit asks to confirm", "f=/data/temp/ed3; echo keep > $f; edit $f; cksum $f", 0, ["Press Ctrl-Q again", "704589907 5"],
+     ("keys:x<ctrl-q><ctrl-q>",)),
+    # Ctrl-C shows how to quit and changes nothing; the editor keeps
+    # running (the x typed after it is saved).
+    ("edit: ctrl-c shows help", "f=/data/temp/ed9; echo keep > $f; edit $f; cksum $f", 0, ["Ctrl-Q quits, Ctrl-S saves, Ctrl-F finds", "3982201190 6"],
+     ("keys:<ctrl-c>x<ctrl-s><ctrl-q>",)),
+    ("edit: search", "f=/data/temp/ed4; printf 'one\\ntwo\\nthree two\\n' > $f; edit $f; cksum $f", 0, ["2775891915 20"],
+     ("keys:<ctrl-f>two<esc>Q<ctrl-f>two<down><up><down><ret>Z<ctrl-s><ctrl-q>",)),
+    # The save writes a temporary file next to the target, chmods it and
+    # renames it over the target, all by the relative name.
+    ("edit: save in a new directory of /home/user", "cd /home; cd user; mkdir ed; cd ed; edit testing.txt; cksum testing.txt; cd /", 0, ['"testing.txt" 6 bytes written', "3015617425 6 testing.txt"],
+     ("keys:hello<ctrl-s><ctrl-q>",)),
+    ("edit: save by relative path on the root volume", "cd /data; cd temp; mkdir ed5; cd ed5; edit t.txt; cksum t.txt; cd /", 0, ['"t.txt" 6 bytes written', "3015617425 6 t.txt"],
+     ("keys:hello<ctrl-s><ctrl-q>",)),
+    # edit draws on the alternate screen (ESC[?1049h) and leaves it on exit
+    # (ESC[?1049l), so "kept-line" is still on the first row afterwards.
+    ("edit: alternate screen keeps the shell's screen", "clear; echo kept-line; sleep 4; edit /data/temp/ed6", 0, ["?[?1049h", "?[?1049l"],
+     ("keys:<ctrl-q>", "screen-kept")),
+    # Killed from another process: on SIGTERM edit and less restore the
+    # terminal themselves (their own ESC[?1049l on stdout); SIGKILL cannot be
+    # caught, so sh resets the screen after a foreground job dies of a
+    # signal. `sh -c '... exec'` leaves the editor's pid in a file for the
+    # background killer. The runner types the end marker 3 s after the
+    # command, so the setup must be quick (seq, not a 200-turn sh loop):
+    # otherwise less is still running and eats the marker's first key.
+    ("edit: SIGTERM restores the terminal", "(sleep 1; kill -s TERM $(cat /data/temp/edpid)) & sh -c 'echo $$ > /data/temp/edpid; exec edit /data/temp/ed8'", 143, ["?[m?[?25h?[?1049l"],
+     ("keys:",)),
+    ("less: SIGTERM restores the terminal", "seq 200 > /data/temp/lessin; (sleep 1; kill -s TERM $(cat /data/temp/lesspid)) & sh -c 'echo $$ > /data/temp/lesspid; exec less /data/temp/lessin'", 143, ["?[?1049l"],
+     ("keys:",)),
+    ("edit: SIGKILL, sh restores the screen", "clear; echo kept-line; (sleep 6; kill -s KILL $(cat /data/temp/edpid)) & sleep 4; sh -c 'echo $$ > /data/temp/edpid; exec edit /data/temp/ed7'", 137, [],
+     ("keys:", "screen-kept")),
+    ("sh: alive after tests", "echo still-alive", 0, ["still-alive"], ()),
+    # Runs last, so the high-water marks cover the whole suite; 48 KiB keeps
+    # a quarter of the 64 KiB stacks as margin.
+    ("kernel: stack high-water", "cat /proc/kstack; while read name used; do case $name in *_used) [ $used -gt 0 ] && [ $used -lt 49152 ] && echo ok-$name;; esac; done < /proc/kstack", 0, ["ok-boot_stack_used", "ok-process_stack_used"], ()),
+]
+
+KEYS = {" ": "spc", "\n": "ret", "-": "minus", "=": "equal", "/": "slash", ".": "dot",
+        ",": "comma", ";": "semicolon", "'": "apostrophe", "\\": "backslash",
+        "[": "bracket_left", "]": "bracket_right", "`": "grave_accent"}
+SHIFTED = {"!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8",
+           "(": "9", ")": "0", "_": "minus", "+": "equal", "?": "slash", ">": "dot",
+           "<": "comma", ":": "semicolon", '"': "apostrophe", "|": "backslash",
+           "{": "bracket_left", "}": "bracket_right", "~": "grave_accent"}
+
+
+def key_name(char):
+    if char in KEYS:
+        return KEYS[char]
+    if char in SHIFTED:
+        return "shift-" + SHIFTED[char]
+    if char.isupper():
+        return "shift-" + char.lower()
+    return char
+
+
+def key_sequence(spec):
+    """QEMU key names for a spec where <name> is a key and other characters are typed."""
+    keys = []
+    for name, char in re.findall(r"<([^>]+)>|(.)", spec):
+        keys.append(name or key_name(char))
+    return keys
+
+
+class Guest:
+    def __init__(self, qemu_command):
+        self.directory = tempfile.mkdtemp(prefix="bazzulto-test-")
+        self.serial_path = os.path.join(self.directory, "serial.log")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        command = strip_options(qemu_command, ("-monitor", "-serial", "-display"))
+        command += ["-display", "none", "-serial", "file:" + self.serial_path,
+                    "-monitor", f"tcp:127.0.0.1:{port},server,nowait"]
+        self.process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        self.monitor = self.connect(port)
+        self.offset = 0
+
+    def connect(self, port):
+        deadline = time.time() + 10
+        while True:
+            try:
+                connection = socket.create_connection(("127.0.0.1", port), timeout=1)
+                connection.settimeout(0.05)
+                return connection
+            except OSError:
+                if self.process.poll() is not None:
+                    sys.exit("qemu exited: " + self.process.stderr.read().decode())
+                if time.time() > deadline:
+                    raise
+                time.sleep(0.2)
+
+    def log(self):
+        try:
+            with open(self.serial_path, "rb") as serial:
+                return serial.read().decode("latin1").replace("\r", "")
+        except FileNotFoundError:
+            return ""
+
+    def new_output(self):
+        """Return (stdout text, whole text) written since the last mark()."""
+        text = self.log()[self.offset:]
+        stdout = "".join(line[len("[stdout] "):] or "\n"
+                         for line in text.split("\n") if line.startswith("[stdout] "))
+        return stdout, text
+
+    def mark(self):
+        self.offset = len(self.log())
+
+    def press(self, key):
+        self.monitor.sendall(f"sendkey {key} 20\n".encode())
+        time.sleep(0.05)
+        try:
+            self.monitor.recv(65536)
+        except OSError:
+            pass
+
+    def type(self, text):
+        for char in text + "\n":
+            self.press(key_name(char))
+
+    def wait_for(self, pattern, timeout, stdout_only=True):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            stdout, text = self.new_output()
+            if "KERNEL PANIC" in text or "--- EXCEPTION:" in text:
+                return None
+            match = re.search(pattern, stdout if stdout_only else text)
+            if match:
+                return match
+            time.sleep(0.2)
+        return None
+
+    def first_text_row(self):
+        """Pixels of the first text row of the display, from a screendump."""
+        path = os.path.join(self.directory, "screen.ppm")
+        if os.path.exists(path):
+            os.remove(path)
+        self.monitor.sendall(f"screendump {path}\n".encode())
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            time.sleep(0.5)
+            try:
+                with open(path, "rb") as image:
+                    data = image.read()
+            except FileNotFoundError:
+                continue
+            # Binary PPM: "P6", width, height, maximum value, then RGB rows.
+            fields = data.split(maxsplit=4)
+            if len(fields) == 5 and fields[0] == b"P6":
+                width, height = int(fields[1]), int(fields[2])
+                pixels = fields[4]
+                if len(pixels) >= width * height * 3:
+                    # bzdisplayd: 8-pixel top margin, 16-pixel lines.
+                    return pixels[8 * width * 3:24 * width * 3]
+        return None
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait()
+
+
+def strip_options(command, names):
+    result, skip = [], False
+    for argument in command:
+        if skip:
+            skip = False
+        elif argument in names:
+            skip = True
+        else:
+            result.append(argument)
+    return result
+
+
+def run_case(guest, command, expected_status, expected_output, options):
+    guest.mark()
+    screen_before = None
+    control = {"interrupt": "ctrl-c", "suspend": "ctrl-z", "end-of-file": "ctrl-d"}
+    keys = [[control[option]] for option in options if option in control]
+    keys += [key_sequence(option[len("keys:"):]) for option in options if option.startswith("keys:")]
+    if keys:
+        command, _, follow_up = command.partition("\n")
+        guest.type(command)
+        if "screen-kept" in options:
+            time.sleep(1.5)
+            screen_before = guest.first_text_row()
+            time.sleep(4)
+        time.sleep(2)
+        for key in keys[0]:
+            guest.press(key)
+            time.sleep(0.3)
+        time.sleep(1)
+        guest.type(f"{follow_up}; echo {MARKER} $?" if follow_up else f"echo {MARKER} $?")
+    else:
+        guest.type(f"{command}; echo {MARKER} $?")
+    for answer in ("yes", "no", "always"):
+        if answer in options:
+            if not guest.wait_for(r"Allow execution\?", COMMAND_TIMEOUT):
+                return "no permission prompt"
+            guest.type(answer)
+    match = guest.wait_for(MARKER + r" (\d+)", COMMAND_TIMEOUT)
+    stdout, text = guest.new_output()
+    # A kernel fault prints "--- EXCEPTION: ..." and halts the machine.
+    if "KERNEL PANIC" in text or "--- EXCEPTION:" in text:
+        return "kernel panic"
+    if not match:
+        return "timeout"
+    if int(match.group(1)) != expected_status:
+        return f"exit status {match.group(1)}, expected {expected_status}"
+    missing = [item for item in expected_output if item not in stdout]
+    if missing:
+        return f"missing output {missing!r}"
+    if "screen-kept" in options and (screen_before is None or guest.first_text_row() != screen_before):
+        return "the screen before the command was not restored"
+    return None
+
+
+def main():
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    guest = Guest(sys.argv[1:])
+    failures = 0
+    try:
+        if not guest.wait_for(r"\[stderr\] \$ ", BOOT_TIMEOUT, stdout_only=False):
+            print("FAIL boot: no shell prompt\n" + guest.log()[-3000:])
+            return 1
+        print("PASS boot")
+        # CASE_PREFIX=bsl: runs only the cases whose name starts with it.
+        selected = [case for case in CASES if case[0].startswith(os.environ.get("CASE_PREFIX", ""))]
+        for name, command, status, output, options in selected:
+            error = run_case(guest, command, status, output, options)
+            if error is None:
+                note = "  (was a known failure: update CASES)" if "known-failure" in options else ""
+                print(f"PASS {name}{note}")
+            elif "known-failure" in options and error != "kernel panic":
+                print(f"KNOWN-FAIL {name}: {error}")
+            else:
+                failures += 1
+                print(f"FAIL {name}: {error}")
+                if error == "kernel panic":
+                    print(guest.log()[-3000:])
+                    break
+    finally:
+        guest.stop()
+    print(f"\n{'OK' if failures == 0 else 'FAILED'}: {failures} failure(s), serial log: {guest.serial_path}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
