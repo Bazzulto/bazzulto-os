@@ -1,16 +1,29 @@
 [workspace]
 members = [
+    # Bazzulto Standard Library (BSL)
+    "libraries/bsl/Bazzulto.System",
+    "libraries/bsl/Bazzulto.IO",
+    "libraries/bsl/Bazzulto.Display",
+    "libraries/bsl/Bazzulto.Concurrency",
+    "libraries/bsl/bsl-tests",
+
     # System programs — privileged OS components (init, daemons, control tools)
     "system/bzinit",
     "system/bzdisplayd",
     "system/bzctl",
     "system/fontmanager",
     "system/permissiond",
+    "system/bzpermctl",
 
     # User programs — shell and POSIX utilities
     "programs/sh",
     "programs/sh-tests",
     "programs/coreutils",
+    "programs/coreutils-tests",
+    "programs/edit",
+
+    # BSL integration test programs (tests/bsl, run inside QEMU)
+    "../tests/bsl",
 ]
 
 resolver = "2"

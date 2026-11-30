@@ -1,185 +1,96 @@
-//! Buffered line-oriented reader wrapping any `Read` implementation.
-//!
-//! Corresponds to `System.IO.StreamReader` in the .NET BCL.
-//! Works with any type that implements `crate::io_traits::Read`, including
-//! `File` and `MemoryStream`.  No syscalls are issued by this type; I/O is
-//! delegated entirely to the inner reader.
-
-extern crate alloc;
+//! Buffered line reader (`System.IO.StreamReader` in .NET terms).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 use crate::io_traits::Read;
+use crate::name_bytes::decode_name_bytes;
 
-// ---------------------------------------------------------------------------
-// StreamReader
-// ---------------------------------------------------------------------------
-
-/// A line-oriented reader that wraps any `R: Read`.
+/// Reads text by lines from any [`Read`] source.
 ///
-/// Maintains a small internal byte buffer to allow single-byte lookahead for
-/// newline detection without issuing one syscall per character.
+/// Bytes that are not UTF-8 are decoded with `bazzulto_system::name_bytes`,
+/// so `encode_name_text` gives back the exact input.
+///
+/// Thread safety: as `R`. Stability: stable.
 pub struct StreamReader<R: Read> {
-    inner:  R,
-    buffer: Vec<u8>,   // unconsumed bytes from the last kernel read
-    offset: usize,     // first unconsumed byte in `buffer`
-    done:   bool,      // true once the inner reader returned EOF
+    inner: R,
+    buffer: Vec<u8>,
+    offset: usize,
+    at_end: bool,
 }
 
 impl<R: Read> StreamReader<R> {
-    /// Wrap `reader` in a `StreamReader`.
+    /// Wrap `reader`. Stability: stable.
     pub fn new(reader: R) -> Self {
-        StreamReader {
-            inner:  reader,
-            buffer: Vec::new(),
-            offset: 0,
-            done:   false,
-        }
+        StreamReader { inner: reader, buffer: Vec::new(), offset: 0, at_end: false }
     }
 
-    /// Consume the `StreamReader` and return the inner reader.
+    /// Return the source; buffered bytes not yet consumed are lost.
+    ///
+    /// Stability: stable.
     pub fn into_inner(self) -> R {
         self.inner
     }
 
-    // -----------------------------------------------------------------------
-    // Internal helpers
-    // -----------------------------------------------------------------------
-
-    /// Refill `self.buffer` from the inner reader.
-    /// Returns `false` when the inner reader is exhausted.
-    fn refill(&mut self) -> bool {
-        if self.done {
-            return false;
+    /// Read more input into the buffer; `false` at end of input.
+    fn refill(&mut self) -> Result<bool, i32> {
+        if self.at_end {
+            return Ok(false);
         }
-        // Discard already-consumed bytes.
-        if self.offset > 0 {
-            self.buffer.drain(..self.offset);
-            self.offset = 0;
-        }
+        self.buffer.drain(..self.offset);
+        self.offset = 0;
         let start = self.buffer.len();
-        // Append room for the next chunk.
-        self.buffer.resize(start + 512, 0u8);
-        match self.inner.read(&mut self.buffer[start..]) {
-            Ok(0) | Err(_) => {
-                self.buffer.truncate(start);
-                self.done = true;
-                false
-            }
-            Ok(n) => {
-                self.buffer.truncate(start + n);
-                true
-            }
-        }
+        self.buffer.resize(start + 4096, 0);
+        let result = self.inner.read(&mut self.buffer[start..]);
+        let count = *result.as_ref().unwrap_or(&0);
+        self.buffer.truncate(start + count);
+        let count = result?;
+        self.at_end = count == 0;
+        Ok(count > 0)
     }
 
-    /// Read one byte from the internal buffer, refilling if needed.
-    /// Returns `None` at EOF.
-    fn next_byte(&mut self) -> Option<u8> {
-        loop {
-            if self.offset < self.buffer.len() {
-                let byte = self.buffer[self.offset];
-                self.offset += 1;
-                return Some(byte);
-            }
-            // Buffer exhausted — try to fill it.
-            self.buffer.clear();
-            self.offset = 0;
-            if !self.refill() {
-                return None;
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Public API
-    // -----------------------------------------------------------------------
-
-    /// Read bytes until a `'\n'` byte or EOF, returning the line as a `String`.
+    /// The next line, without its `\n` (a `\r` before it is removed too).
     ///
-    /// The trailing `'\n'` is stripped.  A `'\r'` immediately before `'\n'` is
-    /// also stripped (CRLF tolerance).  Returns `None` at EOF with no bytes
-    /// read.
-    pub fn read_line(&mut self) -> Option<String> {
-        let mut line: Vec<u8> = Vec::new();
+    /// Returns `Ok(None)` at end of input; a last line without `\n` is
+    /// returned. Errors: the source's read errors. Stability: stable.
+    pub fn read_line(&mut self) -> Result<Option<String>, i32> {
         loop {
-            match self.next_byte() {
-                None => {
-                    if line.is_empty() {
-                        return None;
-                    }
-                    break;
+            if let Some(newline) = self.buffer[self.offset..].iter().position(|&byte| byte == b'\n') {
+                let mut line = &self.buffer[self.offset..self.offset + newline];
+                self.offset += newline + 1;
+                if line.last() == Some(&b'\r') {
+                    line = &line[..line.len() - 1];
                 }
-                Some(b'\n') => break,
-                Some(byte) => line.push(byte),
+                return Ok(Some(decode_name_bytes(line)));
             }
-        }
-        // Strip trailing '\r' for CRLF compatibility.
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        Some(bytes_to_string_lossy(line))
-    }
-
-    /// Read all remaining lines into a `Vec<String>`.
-    ///
-    /// Each element is one line with the trailing newline stripped.
-    pub fn lines(&mut self) -> Vec<String> {
-        let mut result = Vec::new();
-        while let Some(line) = self.read_line() {
-            result.push(line);
-        }
-        result
-    }
-
-    /// Read all remaining bytes into a `String`.
-    ///
-    /// Invalid UTF-8 bytes are replaced with `'?'`.
-    pub fn read_to_string(&mut self) -> String {
-        let mut all_bytes: Vec<u8> = Vec::new();
-        let mut chunk = [0u8; 512];
-        loop {
-            match self.inner.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => all_bytes.extend_from_slice(&chunk[..n]),
-            }
-        }
-        bytes_to_string_lossy(all_bytes)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-/// Convert a byte vector to a String, replacing invalid UTF-8 with `'?'`.
-fn bytes_to_string_lossy(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(s) => s,
-        Err(error) => {
-            let raw = error.into_bytes();
-            let mut output = String::with_capacity(raw.len());
-            let mut position = 0usize;
-            while position < raw.len() {
-                match core::str::from_utf8(&raw[position..]) {
-                    Ok(valid) => {
-                        output.push_str(valid);
-                        break;
-                    }
-                    Err(utf8_error) => {
-                        let valid_up_to = utf8_error.valid_up_to();
-                        // SAFETY: valid_up_to is guaranteed to be a valid UTF-8 boundary.
-                        let valid_part = unsafe {
-                            core::str::from_utf8_unchecked(&raw[position..position + valid_up_to])
-                        };
-                        output.push_str(valid_part);
-                        output.push('?');
-                        let error_len = utf8_error.error_len().unwrap_or(1);
-                        position += valid_up_to + error_len;
-                    }
+            if !self.refill()? {
+                if self.offset == self.buffer.len() {
+                    return Ok(None);
                 }
+                let line = decode_name_bytes(&self.buffer[self.offset..]);
+                self.offset = self.buffer.len();
+                return Ok(Some(line));
             }
-            output
         }
+    }
+
+    /// Every remaining line. Errors: as for [`StreamReader::read_line`].
+    ///
+    /// Stability: stable.
+    pub fn lines(&mut self) -> Result<Vec<String>, i32> {
+        let mut lines = Vec::new();
+        while let Some(line) = self.read_line()? {
+            lines.push(line);
+        }
+        Ok(lines)
+    }
+
+    /// All remaining input as text. Errors: the source's read errors.
+    ///
+    /// Stability: stable.
+    pub fn read_to_string(&mut self) -> Result<String, i32> {
+        while self.refill()? {}
+        let text = decode_name_bytes(&self.buffer[self.offset..]);
+        self.offset = self.buffer.len();
+        Ok(text)
     }
 }

@@ -11,13 +11,16 @@
 extern "C" {
 #endif
 
+/* Version of the Bazzulto Standard Library API (BSL_VERSION in Rust). */
+#define BZL_VERSION "1.0.0"
+
 /* Print an informational message to stdout, followed by a newline. */
 void bzl_print_info(const char *message);
 
 /* Print an error message to stderr, followed by a newline. */
 void bzl_print_error(const char *message);
 
-/* Return the Bazzulto OS version string (e.g., "0.6.1"). */
+/* Return the BSL version of the loaded libbsl.so.1 (BZL_VERSION, "1.0.0"). */
 const char *bzl_version(void);
 
 #ifdef __cplusplus

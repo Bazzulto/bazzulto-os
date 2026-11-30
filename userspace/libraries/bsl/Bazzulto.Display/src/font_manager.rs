@@ -27,15 +27,6 @@ use alloc::string::{String, ToString};
 use bazzulto_system::raw;
 
 // ---------------------------------------------------------------------------
-// Optional embedded fallback font
-// ---------------------------------------------------------------------------
-
-// To activate, place a TTF in the source tree and uncomment:
-// pub static EMBEDDED_FALLBACK_FONT: Option<&[u8]> =
-//     Some(include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"));
-pub static EMBEDDED_FALLBACK_FONT: Option<&[u8]> = None;
-
-// ---------------------------------------------------------------------------
 // Font search directories
 // ---------------------------------------------------------------------------
 
@@ -53,22 +44,34 @@ pub const SYSTEM_FONT_DIRECTORIES: &[&str] = &[
 /// Typographic weight of a font variant.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FontWeight {
+    /// Weight 100.
     Thin,
+    /// Weight 200.
     ExtraLight,
+    /// Weight 300.
     Light,
+    /// Weight 400.
     Regular,
+    /// Weight 500.
     Medium,
+    /// Weight 600.
     SemiBold,
+    /// Weight 700.
     Bold,
+    /// Weight 800.
     ExtraBold,
+    /// Weight 900.
     Black,
 }
 
 /// Typographic style (posture) of a font variant.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FontStyle {
+    /// Upright.
     Normal,
+    /// Italic (designed slanted letterforms).
     Italic,
+    /// Oblique (slanted upright letterforms).
     Oblique,
 }
 
@@ -76,7 +79,9 @@ pub enum FontStyle {
 /// font family.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FontVariant {
+    /// Weight.
     pub weight: FontWeight,
+    /// Style.
     pub style:  FontStyle,
 }
 
@@ -148,7 +153,9 @@ struct GlyphKey {
 pub struct GlyphBitmap {
     /// Coverage values, one byte per pixel (0 = transparent, 255 = fully opaque).
     pub coverage:      Vec<u8>,
+    /// Bitmap width in pixels.
     pub width:         u32,
+    /// Bitmap height in pixels.
     pub height:        u32,
     /// Horizontal distance to advance to the next glyph origin (pixels).
     pub advance_width: f32,
@@ -192,36 +199,19 @@ impl GlyphCache {
 // FontManager
 // ---------------------------------------------------------------------------
 
+/// Loaded font faces and a cache of rasterized glyphs.
+///
+/// Thread safety: `Send`; methods take `&mut self` where they fill the cache.
+/// Stability: stable.
 pub struct FontManager {
     faces:            Vec<LoadedFace>,
     cache:            GlyphCache,
-    fallback_font_id: Option<FontId>,
 }
 
 impl FontManager {
-    /// Create a new FontManager.
-    ///
-    /// If `EMBEDDED_FALLBACK_FONT` is set the fallback face is loaded
-    /// immediately so the system always has a renderable font from the first
-    /// frame, even when `/system/fonts/` is not yet mounted.
+    /// An empty manager: no faces loaded. Stability: stable.
     pub fn new() -> FontManager {
-        let mut manager = FontManager {
-            faces:            Vec::new(),
-            cache:            GlyphCache::new(),
-            fallback_font_id: None,
-        };
-
-        if let Some(font_data) = EMBEDDED_FALLBACK_FONT {
-            if let Ok(font_id) = manager.load_from_bytes(
-                "JetBrainsMono",
-                FontVariant::default(),
-                font_data,
-            ) {
-                manager.fallback_font_id = Some(font_id);
-            }
-        }
-
-        manager
+        FontManager { faces: Vec::new(), cache: GlyphCache::new() }
     }
 
     /// Load a font face by family name and variant, searching system font
@@ -254,8 +244,8 @@ impl FontManager {
 
     /// Load a font face from raw TTF bytes without touching the filesystem.
     ///
-    /// Useful for embedded fallback fonts or for callers that obtained the
-    /// data through another channel.
+    /// For callers that obtained the data through another channel.
+    /// Errors: `FontError::ParseFailed`. Stability: stable.
     pub fn load_font_bytes(
         &mut self,
         family:  &str,
@@ -273,8 +263,8 @@ impl FontManager {
 
     /// Rasterize a single character at the given point size.
     ///
-    /// Uses the glyph cache.  Falls back to the embedded fallback font if the
-    /// requested font cannot produce a bitmap for the codepoint.
+    /// Uses the glyph cache. Returns `None` for an unknown `font_id` or a
+    /// character the font cannot rasterize. Stability: stable.
     pub fn rasterize(
         &mut self,
         font_id:    FontId,
@@ -294,28 +284,7 @@ impl FontManager {
             return self.cache.get(primary_key);
         }
 
-        // Try the fallback face.
-        let fallback_id = self.fallback_font_id?;
-        if fallback_id == font_id {
-            return None;
-        }
-
-        let fallback_key = GlyphKey { font_id: fallback_id, codepoint, size_fp };
-        if self.cache.get(fallback_key).is_some() {
-            return self.cache.get(fallback_key);
-        }
-
-        if let Some(bitmap) = self.rasterize_uncached(fallback_id, character, point_size) {
-            self.cache.insert(fallback_key, bitmap);
-            return self.cache.get(fallback_key);
-        }
-
         None
-    }
-
-    /// Return the fallback `FontId`, if one is loaded.
-    pub fn fallback_font_id(&self) -> Option<FontId> {
-        self.fallback_font_id
     }
 
     /// Ascender height in pixels for `font_id` at `point_size`.
@@ -454,7 +423,8 @@ impl FontManager {
 // Error type
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
+/// Why a font could not be loaded. Stability: stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontError {
     /// No font file found in any search directory under any layout.
     NotFound,
@@ -469,38 +439,31 @@ pub enum FontError {
 // ---------------------------------------------------------------------------
 
 fn file_exists(path: &str) -> bool {
-    let mut buf = [0u8; 512];
-    let len = path.len().min(511);
-    buf[..len].copy_from_slice(&path.as_bytes()[..len]);
-    let fd = raw::raw_open(buf.as_ptr(), 0 /* O_RDONLY */, 0);
-    if fd >= 0 {
-        raw::raw_close(fd as i32);
-        true
-    } else {
-        false
-    }
+    let Ok(path) = bazzulto_system::c_string(path) else { return false };
+    let mut record = [0u8; 128];
+    raw::raw_fstatat(raw::AT_FDCWD, path.as_ptr(), record.as_mut_ptr(), 0) == 0
 }
 
+/// Read the whole file at `path`.
+///
+/// Errors: `FontError::IoError` if it cannot be opened or read.
+/// Stability: stable.
 pub fn read_file(path: &str) -> Result<Vec<u8>, FontError> {
-    let mut buf = [0u8; 512];
-    let len = path.len().min(511);
-    buf[..len].copy_from_slice(&path.as_bytes()[..len]);
-    let fd = raw::raw_open(buf.as_ptr(), 0 /* O_RDONLY */, 0);
+    let path = bazzulto_system::c_string(path).map_err(|_| FontError::IoError)?;
+    let fd = raw::raw_open(path.as_ptr(), 0 /* O_RDONLY */, 0);
     if fd < 0 {
         return Err(FontError::IoError);
     }
     let fd = fd as i32;
-
     let mut buffer = Vec::new();
-    let mut chunk  = [0u8; 4096];
-    loop {
+    let mut chunk = [0u8; 4096];
+    let result = loop {
         let bytes_read = raw::raw_read(fd, chunk.as_mut_ptr(), chunk.len());
         if bytes_read <= 0 {
-            break;
+            break if bytes_read == 0 { Ok(buffer) } else { Err(FontError::IoError) };
         }
         buffer.extend_from_slice(&chunk[..bytes_read as usize]);
-    }
-
+    };
     raw::raw_close(fd);
-    Ok(buffer)
+    result
 }

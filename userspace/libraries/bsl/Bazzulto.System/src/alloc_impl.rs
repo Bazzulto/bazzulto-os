@@ -8,8 +8,8 @@
 //! arena is only requested from the kernel when the current one is exhausted.
 //!
 //! Large allocations (> 4096 bytes) use a direct `mmap`/`munmap` pair, with
-//! the total mapped size stored in an 8-byte header immediately before the
-//! returned pointer so `dealloc` can call `munmap` with the correct length.
+//! the total mapped size stored just before the returned pointer in a header
+//! as large as the alignment (at least 16 bytes).
 //!
 //! # Comparison with the previous allocator
 //!
@@ -21,10 +21,9 @@
 //!
 //! # Thread safety
 //!
-//! A test-and-set spinlock (`AtomicBool`) protects all state.  Suitable for
-//! single-threaded processes and for multi-threaded processes with low
-//! contention.  The spinlock is released before any blocking operation
-//! (there are none — mmap is non-blocking on Bazzulto).
+//! A test-and-set lock (`AtomicBool`) protects all state. A thread that
+//! finds it taken yields its time slice, so the holder (preempted on the
+//! single CPU) can finish.
 //!
 //! # Size classes
 //!
@@ -64,9 +63,16 @@ const NUM_SIZE_CLASSES: usize = 10; // 8 … 4096
 /// directly.
 const LARGE_THRESHOLD: usize = PAGE_SIZE; // 4096
 
-/// Bytes reserved at the start of a large-allocation mmap region to store the
-/// region length (so `dealloc` can call `munmap` with the correct size).
-const LARGE_HEADER_SIZE: usize = 8;
+/// Smallest header of a large allocation: the region length is stored in the
+/// 8 bytes just below the returned pointer, which stays 16-byte aligned.
+const LARGE_HEADER_MINIMUM: usize = 16;
+
+/// Header size for a large allocation of alignment `align`: the pointer is
+/// `base + header`, and `base` is page aligned.
+#[inline]
+fn large_header_size(align: usize) -> usize {
+    align.max(LARGE_HEADER_MINIMUM)
+}
 
 // mmap prot / flags constants (match kernel syscall/mod.rs).
 const PROT_READ_WRITE: i32 = 0x1 | 0x2;
@@ -98,12 +104,6 @@ const fn round_up_to_class_size(n: usize) -> usize {
 #[inline]
 const fn class_index(cell_size: usize) -> usize {
     cell_size.trailing_zeros() as usize - 3
-}
-
-/// Cell size for class `index` (inverse of `class_index`).
-#[inline]
-const fn cell_size_for_index(index: usize) -> usize {
-    8 << index
 }
 
 // ---------------------------------------------------------------------------
@@ -227,41 +227,38 @@ impl AllocatorState {
 // Large allocation helpers (no slab — direct mmap / munmap)
 // ---------------------------------------------------------------------------
 
-/// Allocate `size` bytes for a large allocation (bypasses slab).
+/// Allocate `size` bytes aligned to `align` with a direct mmap.
 ///
-/// Layout of the mmap region:
-/// ```
-/// [ 8-byte total_length ][ size bytes of user data ][ padding to page boundary ]
-/// ```
+/// Layout: `[ header (align, at least 16 bytes) | size bytes | page padding ]`,
+/// with the region length in the last 8 bytes of the header.
 ///
 /// # Safety
 /// No lock required — does not touch `AllocatorState`.
-unsafe fn alloc_large(size: usize) -> *mut u8 {
-    let total = round_up_to_page(size + LARGE_HEADER_SIZE);
+unsafe fn alloc_large(size: usize, align: usize) -> *mut u8 {
+    let header = large_header_size(align);
+    let Some(total) = size.checked_add(header).and_then(|length| length.checked_add(PAGE_SIZE - 1)) else {
+        return core::ptr::null_mut();
+    };
+    let total = total & !(PAGE_SIZE - 1);
     let result = raw::raw_mmap(0, total as u64, PROT_READ_WRITE, MAP_ANONYMOUS_PRIVATE);
     if result < 0 {
         return core::ptr::null_mut();
     }
-    let base = result as usize;
-    // Store the total mmap length so dealloc can call munmap correctly.
-    unsafe { *(base as *mut usize) = total };
-    (base + LARGE_HEADER_SIZE) as *mut u8
+    let pointer = result as usize + header;
+    unsafe { *((pointer - 8) as *mut usize) = total };
+    pointer as *mut u8
 }
 
-/// Free a large allocation returned by `alloc_large`.
+/// Free a large allocation returned by `alloc_large` with the same `align`.
 ///
 /// # Safety
-/// `ptr` must be a valid large allocation.
-unsafe fn dealloc_large(ptr: *mut u8) {
-    let base = (ptr as usize) - LARGE_HEADER_SIZE;
-    let total = unsafe { *(base as *mut usize) };
+/// `ptr` must be a live large allocation.
+unsafe fn dealloc_large(ptr: *mut u8, align: usize) {
+    let total = unsafe { *((ptr as usize - 8) as *const usize) };
+    let base = ptr as usize - large_header_size(align);
     raw::raw_munmap(base as u64, total as u64);
 }
 
-#[inline]
-fn round_up_to_page(size: usize) -> usize {
-    (size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1)
-}
 
 // ---------------------------------------------------------------------------
 // Spinlock
@@ -275,7 +272,7 @@ fn lock_acquire() {
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
-        core::hint::spin_loop();
+        raw::raw_yield();
     }
 }
 
@@ -318,7 +315,7 @@ unsafe impl GlobalAlloc for BazzultoAllocator {
 
         if effective > LARGE_THRESHOLD {
             // Large allocations bypass the slab — no lock needed.
-            return unsafe { alloc_large(effective) };
+            return unsafe { alloc_large(layout.size(), layout.align()) };
         }
 
         lock_acquire();
@@ -331,7 +328,7 @@ unsafe impl GlobalAlloc for BazzultoAllocator {
         let effective = layout.size().max(layout.align());
 
         if effective > LARGE_THRESHOLD {
-            unsafe { dealloc_large(ptr) };
+            unsafe { dealloc_large(ptr, layout.align()) };
             return;
         }
 

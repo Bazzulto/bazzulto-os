@@ -1,69 +1,78 @@
-//! Path helpers — normalize and join Bazzulto paths.
+//! Path strings: split and join without touching the filesystem.
 //!
-//! Both the `//scheme:authority/rest` form and standard Unix paths are valid.
-//! This module does not perform kernel I/O; it only manipulates strings.
+//! Works on `/`-separated POSIX paths. Bazzulto canonical paths
+//! (`//home:user/`) are only understood by `crate::create_dir_all`.
 
 use alloc::string::String;
-use alloc::vec::Vec;
 
-/// A heap-allocated absolute path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// An owned path string.
+///
+/// Thread safety: plain value. Stability: stable.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Path(String);
 
 impl Path {
-    /// Wrap a string that is already an absolute path.
-    pub fn new(s: &str) -> Self {
-        Path(String::from(s))
+    /// Wrap `path` (no normalization). Stability: stable.
+    pub fn new(path: &str) -> Self {
+        Path(String::from(path))
     }
 
-    /// Return the path as a `&str`.
+    /// The path as text. Stability: stable.
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Return the file name component (everything after the last `/`).
-    /// Returns the full string if there is no `/`.
+    /// Text after the last `/` (all of `path` without one; empty after a
+    /// trailing `/`). Stability: stable.
+    pub fn file_name_of(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+
+    /// Text after the last `.` of `name`; `None` for dotfiles (`.profile`)
+    /// and names without a dot. Stability: stable.
+    pub fn extension_of(name: &str) -> Option<&str> {
+        match name.rfind('.') {
+            Some(0) | None => None,
+            Some(dot) => Some(&name[dot + 1..]),
+        }
+    }
+
+    /// Last component; see [`Path::file_name_of`]. Stability: stable.
     pub fn file_name(&self) -> &str {
-        match self.0.rfind('/') {
-            Some(pos) => &self.0[pos + 1..],
-            None => &self.0,
-        }
+        Self::file_name_of(&self.0)
     }
 
-    /// Return the parent directory path, or `None` if already at root.
+    /// Parent directory (trailing `/`s ignored): `"/"` for a top-level path,
+    /// `None` for `/` itself and for paths without a `/`.
+    ///
+    /// Stability: stable.
     pub fn parent(&self) -> Option<Path> {
-        let s = self.0.trim_end_matches('/');
-        let pos = s.rfind('/')?;
-        if pos == 0 {
-            Some(Path(String::from("/")))
-        } else {
-            Some(Path(String::from(&s[..pos])))
-        }
+        let trimmed = self.0.trim_end_matches('/');
+        let slash = trimmed.rfind('/')?;
+        Some(Path::new(if slash == 0 { "/" } else { &trimmed[..slash] }))
     }
 
-    /// Append a path component.
+    /// This path followed by `/` and `component` (leading `/`s of
+    /// `component` are dropped, so the result stays under this path).
+    ///
+    /// Stability: stable.
     pub fn join(&self, component: &str) -> Path {
-        let mut result = self.0.clone();
-        if !result.ends_with('/') {
-            result.push('/');
+        let mut joined = self.0.clone();
+        if !joined.ends_with('/') {
+            joined.push('/');
         }
-        result.push_str(component.trim_start_matches('/'));
-        Path(result)
+        joined.push_str(component.trim_start_matches('/'));
+        Path(joined)
     }
 
-    /// Return the extension (everything after the last `.` in the file name),
-    /// or `None` if there is no extension.
+    /// Extension of the last component; see [`Path::extension_of`].
+    ///
+    /// Stability: stable.
     pub fn extension(&self) -> Option<&str> {
-        let name = self.file_name();
-        let dot = name.rfind('.')?;
-        if dot == 0 {
-            None // dotfiles like ".config" have no extension
-        } else {
-            Some(&name[dot + 1..])
-        }
+        Self::extension_of(self.file_name())
     }
 
-    /// True if this path ends with the given suffix (e.g. `.service`).
+    /// Whether the path text ends with `suffix`. Stability: stable.
     pub fn ends_with(&self, suffix: &str) -> bool {
         self.0.ends_with(suffix)
     }

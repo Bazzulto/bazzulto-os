@@ -156,3 +156,25 @@ impl Seek for File {
         Ok(new_offset as u64)
     }
 }
+
+impl<R: Read + ?Sized> Read for &mut R {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, i32> {
+        (**self).read(buf)
+    }
+}
+
+impl<W: Write + ?Sized> Write for &mut W {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, i32> {
+        (**self).write(buf)
+    }
+
+    fn flush(&mut self) -> Result<(), i32> {
+        (**self).flush()
+    }
+}
+
+impl<S: Seek + ?Sized> Seek for &mut S {
+    fn seek(&mut self, position: SeekFrom) -> Result<u64, i32> {
+        (**self).seek(position)
+    }
+}

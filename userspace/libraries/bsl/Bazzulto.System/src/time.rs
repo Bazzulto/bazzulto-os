@@ -1,11 +1,16 @@
-//! Time — Duration, Instant, SystemTime, and the Time facade.
+//! Time: durations, the monotonic and wall clocks, calendar dates.
+//!
+//! Calendar types work on Unix time from 1970 on (`DateTime` cannot hold an
+//! earlier instant).
+//!
+//! Thread safety: all types are plain values; every function is safe to call
+//! from any thread.
 
 use crate::raw;
 use alloc::string::String;
 
 const NANOS_PER_SEC:   u64 = 1_000_000_000;
 const NANOS_PER_MILLI: u64 = 1_000_000;
-const NANOS_PER_MICRO: u64 = 1_000;
 
 // Clock IDs matching the kernel.
 const CLOCK_REALTIME:  i32 = 0;
@@ -15,53 +20,70 @@ const CLOCK_MONOTONIC: i32 = 1;
 // Duration
 // ---------------------------------------------------------------------------
 
-/// A span of time, stored as nanoseconds.
+/// A span of time with nanosecond resolution (up to about 584 years).
+///
+/// Constructors and `+` saturate instead of overflowing; `-` stops at zero.
+///
+/// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Duration {
     nanos: u64,
 }
 
 impl Duration {
+    /// Zero length. Stability: stable.
     pub const ZERO: Duration = Duration { nanos: 0 };
 
-    pub fn ms(millis: u64) -> Duration {
-        Duration { nanos: millis * NANOS_PER_MILLI }
+    /// `nanoseconds` nanoseconds. Stability: stable.
+    pub const fn from_nanos(nanoseconds: u64) -> Duration {
+        Duration { nanos: nanoseconds }
     }
 
-    pub fn secs(seconds: u64) -> Duration {
-        Duration { nanos: seconds * NANOS_PER_SEC }
+    /// `millis` milliseconds. Stability: stable.
+    pub const fn ms(millis: u64) -> Duration {
+        Duration { nanos: millis.saturating_mul(NANOS_PER_MILLI) }
     }
 
-    pub fn mins(minutes: u64) -> Duration {
-        Duration { nanos: minutes * 60 * NANOS_PER_SEC }
+    /// `seconds` seconds. Stability: stable.
+    pub const fn secs(seconds: u64) -> Duration {
+        Duration { nanos: seconds.saturating_mul(NANOS_PER_SEC) }
     }
 
-    pub fn hours(hours: u64) -> Duration {
-        Duration { nanos: hours * 3600 * NANOS_PER_SEC }
+    /// `minutes` minutes. Stability: stable.
+    pub const fn mins(minutes: u64) -> Duration {
+        Duration::secs(minutes.saturating_mul(60))
     }
 
-    pub fn as_nanos(&self) -> u64 {
+    /// `hours` hours. Stability: stable.
+    pub const fn hours(hours: u64) -> Duration {
+        Duration::secs(hours.saturating_mul(3600))
+    }
+
+    /// Length in nanoseconds. Stability: stable.
+    pub const fn as_nanos(&self) -> u64 {
         self.nanos
     }
 
-    pub fn as_millis(&self) -> u64 {
+    /// Length in whole milliseconds. Stability: stable.
+    pub const fn as_millis(&self) -> u64 {
         self.nanos / NANOS_PER_MILLI
     }
 
-    pub fn as_secs(&self) -> u64 {
+    /// Length in whole seconds. Stability: stable.
+    pub const fn as_secs(&self) -> u64 {
         self.nanos / NANOS_PER_SEC
     }
 
-    /// Integer approximation of seconds (no f64 in no_std).
-    pub fn as_secs_f64_approx(&self) -> u64 {
-        self.as_secs()
+    /// Nanoseconds past the whole seconds (0..1e9). Stability: stable.
+    pub const fn subsec_nanos(&self) -> u32 {
+        (self.nanos % NANOS_PER_SEC) as u32
     }
 }
 
 impl core::ops::Add for Duration {
     type Output = Duration;
     fn add(self, rhs: Duration) -> Duration {
-        Duration { nanos: self.nanos + rhs.nanos }
+        Duration { nanos: self.nanos.saturating_add(rhs.nanos) }
     }
 }
 
@@ -76,8 +98,10 @@ impl core::ops::Sub for Duration {
 // Instant — monotonic
 // ---------------------------------------------------------------------------
 
-/// A monotonic timestamp (nanoseconds since boot).
-#[derive(Clone, Copy, Debug)]
+/// A point on the monotonic clock (time since boot); never goes back.
+///
+/// Stability: stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Instant {
     nanos: u64,
 }
@@ -89,15 +113,15 @@ impl Instant {
         if result < 0 {
             return 0;
         }
-        buf[0] * NANOS_PER_SEC + buf[1]
+        buf[0].saturating_mul(NANOS_PER_SEC).saturating_add(buf[1])
     }
 
-    /// Capture the current monotonic time.
+    /// The current monotonic time. Stability: stable.
     pub fn now() -> Instant {
         Instant { nanos: Self::read_monotonic() }
     }
 
-    /// Elapsed time since this Instant was captured.
+    /// Time since this instant. Stability: stable.
     pub fn elapsed(&self) -> Duration {
         let current = Self::read_monotonic();
         Duration { nanos: current.saturating_sub(self.nanos) }
@@ -108,15 +132,21 @@ impl Instant {
 // SystemTime — wall clock
 // ---------------------------------------------------------------------------
 
-/// A real-time (wall clock) timestamp.
-#[derive(Clone, Copy, Debug)]
+/// A wall-clock time (Unix time, UTC).
+///
+/// Stability: stable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SystemTime {
+    /// Seconds since 1970-01-01 00:00:00 UTC.
     pub secs: u64,
+    /// Nanoseconds past `secs` (0..1e9).
     pub nanos: u64,
 }
 
 impl SystemTime {
-    /// Read the real-time clock.
+    /// The current wall-clock time; the epoch if the clock cannot be read.
+    ///
+    /// Stability: stable.
     pub fn now() -> SystemTime {
         let mut buf = [0u64; 2];
         let result = raw::raw_clock_gettime(CLOCK_REALTIME, buf.as_mut_ptr());
@@ -126,74 +156,14 @@ impl SystemTime {
         SystemTime { secs: buf[0], nanos: buf[1] }
     }
 
-    /// Unix timestamp (seconds since epoch).
+    /// Seconds since the Unix epoch. Stability: stable.
     pub fn unix_timestamp(&self) -> u64 {
         self.secs
     }
 
-    /// Format as "YYYY-MM-DD HH:MM:SS" (UTC).
-    ///
-    /// Implements Gregorian calendar conversion from Unix timestamp.
+    /// `"YYYY-MM-DD HH:MM:SS"` in UTC. Stability: stable.
     pub fn format_iso8601(&self) -> String {
-        let unix_seconds = self.secs;
-
-        // Days since 1970-01-01
-        let days = unix_seconds / 86400;
-        let remaining_seconds = unix_seconds % 86400;
-
-        let hour   = remaining_seconds / 3600;
-        let minute = (remaining_seconds % 3600) / 60;
-        let second = remaining_seconds % 60;
-
-        // Gregorian calendar: 400-year cycle = 146097 days
-        // Shift epoch to 0000-03-01 for simplicity.
-        // Using algorithm from http://howardhinnant.github.io/date_algorithms.html
-        let z = days as i64 + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let day_of_era = (z - era * 146097) as u64;
-        let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
-        let year = year_of_era as i64 + era * 400;
-        let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-        let month_prime = (5 * day_of_year + 2) / 153;
-        let day   = day_of_year - (153 * month_prime + 2) / 5 + 1;
-        let month = if month_prime < 10 { month_prime + 3 } else { month_prime - 9 };
-        let year  = if month <= 2 { year + 1 } else { year };
-
-        // Format manually without format! floats.
-        let mut buf = [0u8; 19];
-        write_u64_padded(&mut buf[0..4], year as u64, 4);
-        buf[4] = b'-';
-        write_u64_padded(&mut buf[5..7], month, 2);
-        buf[7] = b'-';
-        write_u64_padded(&mut buf[8..10], day, 2);
-        buf[10] = b' ';
-        write_u64_padded(&mut buf[11..13], hour, 2);
-        buf[13] = b':';
-        write_u64_padded(&mut buf[14..16], minute, 2);
-        buf[16] = b':';
-        write_u64_padded(&mut buf[17..19], second, 2);
-
-        core::str::from_utf8(&buf).unwrap_or("0000-00-00 00:00:00").into()
-    }
-}
-
-fn write_u64_padded(buf: &mut [u8], value: u64, width: usize) {
-    let mut digits = [b'0'; 10];
-    let mut remaining = value;
-    let mut position = 0;
-    loop {
-        digits[position] = b'0' + (remaining % 10) as u8;
-        remaining /= 10;
-        position += 1;
-        if remaining == 0 {
-            break;
-        }
-    }
-    // Write into buf right-to-left, zero-padded.
-    for i in 0..width {
-        let digit_index = if i < position { position - 1 - i } else { 0 };
-        let digit = if i < position { digits[digit_index] } else { b'0' };
-        buf[width - 1 - i] = digit;
+        DateTime::from_unix(self.secs, self.nanos as u32).format_iso8601()
     }
 }
 
@@ -201,34 +171,33 @@ fn write_u64_padded(buf: &mut [u8], value: u64, width: usize) {
 // Time facade
 // ---------------------------------------------------------------------------
 
+/// Clock shortcuts.
+///
+/// Stability: stable.
 pub struct Time;
 
 impl Time {
-    /// Current monotonic timestamp.
+    /// The current monotonic time. Stability: stable.
     pub fn now() -> Instant {
         Instant::now()
     }
 
-    /// Current wall-clock time.
+    /// The current wall-clock time. Stability: stable.
     pub fn system_now() -> SystemTime {
         SystemTime::now()
     }
 
-    /// Unix timestamp (seconds since epoch).
+    /// Seconds since the Unix epoch, now. Stability: stable.
     pub fn unix_timestamp() -> u64 {
         SystemTime::now().unix_timestamp()
     }
 
-    /// Timezone string — always "UTC" in v1.0.
-    pub fn timezone() -> &'static str {
-        "UTC"
-    }
-
-    /// Sleep for the given duration.
+    /// Sleep for `duration`.
+    ///
+    /// Errors: `-EINTR` when a signal handler ran during the sleep.
+    /// Stability: stable.
     pub fn sleep(duration: Duration) -> Result<(), i32> {
-        let secs  = duration.as_secs();
-        let nanos = duration.as_nanos() % NANOS_PER_SEC;
-        let timespec = [secs, nanos];
+        let timespec = [duration.as_secs(), duration.subsec_nanos() as u64];
         let result = raw::raw_nanosleep(timespec.as_ptr());
         if result < 0 {
             Err(result as i32)
@@ -243,6 +212,13 @@ impl Time {
 // ---------------------------------------------------------------------------
 
 /// A calendar date and time in UTC.
+///
+/// The public fields are a decomposition of the instant for reading:
+/// assigning to them does not move the instant (comparison, arithmetic and
+/// `to_unix_time_seconds` use the instant). Build changed values with the
+/// `add_*`/`with_*` methods or [`DateTime::new`].
+///
+/// Stability: stable.
 ///
 /// Analogous to C#'s `System.DateTime` with `Kind = DateTimeKind.Utc`.
 /// Arithmetic is performed on the internal Unix timestamp; calendar fields
@@ -339,7 +315,8 @@ impl DateTime {
         DateTime::from_unix(st.secs, st.nanos as u32)
     }
 
-    /// Alias for `now()` — Bazzulto has no local timezone.
+    /// Same as [`DateTime::now`] (a `DateTime` is always UTC; see
+    /// `DateTimeLocal` for local time). Stability: stable.
     #[inline]
     pub fn utc_now() -> DateTime { DateTime::now() }
 
@@ -718,15 +695,24 @@ impl DateTime {
                     b'n' => result.push('\n'),
                     b't' => result.push('\t'),
                     b'%' => result.push('%'),
-                    other => { result.push('%'); result.push(other as char); }
+                    _ => { result.push('%'); push_format_literal(&mut result, fmt, &mut i); continue; }
                 }
             } else {
-                result.push(bytes[i] as char);
+                push_format_literal(&mut result, fmt, &mut i);
+                continue;
             }
             i += 1;
         }
         result
     }
+}
+
+/// Copy the literal character of `fmt` at byte `index` to `out` and advance
+/// past it (a whole UTF-8 sequence, not one byte).
+fn push_format_literal(out: &mut alloc::string::String, fmt: &str, index: &mut usize) {
+    let character = fmt[*index..].chars().next().unwrap_or('%');
+    out.push(character);
+    *index += character.len_utf8();
 }
 
 // ---------------------------------------------------------------------------
@@ -847,36 +833,44 @@ fn dt_push_u16_3(s: &mut alloc::string::String, v: u16) {
 }
 
 // ---------------------------------------------------------------------------
-// Legacy types kept for callers that used the old API
+// POSIX clock interface
 // ---------------------------------------------------------------------------
 
-/// Clock identifiers (POSIX-compatible).
+/// Clocks for [`clock_gettime`]. Stability: stable.
 #[repr(i32)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClockId {
+    /// Wall clock (CLOCK_REALTIME).
     Realtime  = 0,
+    /// Time since boot (CLOCK_MONOTONIC).
     Monotonic = 1,
 }
 
-/// POSIX `struct timespec` — seconds + nanoseconds.
+/// POSIX `struct timespec`. Stability: stable.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TimeSpec {
+    /// Whole seconds.
     pub seconds:     u64,
+    /// Nanoseconds past `seconds` (0..1e9).
     pub nanoseconds: u64,
 }
 
 impl TimeSpec {
+    /// `ms` milliseconds. Stability: stable.
     pub const fn from_millis(ms: u64) -> Self {
         TimeSpec { seconds: ms / 1_000, nanoseconds: (ms % 1_000) * 1_000_000 }
     }
 
+    /// `s` seconds. Stability: stable.
     pub const fn from_seconds(s: u64) -> Self {
         TimeSpec { seconds: s, nanoseconds: 0 }
     }
 }
 
-/// Read the specified clock. Returns `Ok(TimeSpec)` or `Err(errno)`.
+/// Read `clock`.
+///
+/// Errors: `-EINVAL` for an unknown clock. Stability: stable.
 pub fn clock_gettime(clock: ClockId) -> Result<TimeSpec, i32> {
     let mut ts = TimeSpec::default();
     let result = raw::raw_clock_gettime(clock as i32, &mut ts as *mut TimeSpec as *mut u64);
@@ -887,7 +881,10 @@ pub fn clock_gettime(clock: ClockId) -> Result<TimeSpec, i32> {
     }
 }
 
-/// Sleep for the duration described by `duration`. Returns `Ok(())` or `Err(errno)`.
+/// Sleep for `duration`.
+///
+/// Errors: `-EINTR` when a signal handler ran, `-EINVAL` for nanoseconds
+/// of 1e9 or more. Stability: stable.
 pub fn nanosleep(duration: &TimeSpec) -> Result<(), i32> {
     let result = raw::raw_nanosleep(duration as *const TimeSpec as *const u64);
     if result < 0 {
@@ -907,8 +904,8 @@ pub fn nanosleep(duration: &TimeSpec) -> Result<(), i32> {
 /// timezone offset and name.  The internal `utc` field is always UTC; the
 /// calendar fields (`year`, `month`, ...) are derived from the local time.
 ///
-/// `DateTimeLocal` does NOT implement `Copy` because it contains a `String`
-/// (the timezone abbreviation).  Use `.clone()` if you need a second copy.
+/// Stability: stable.
+#[derive(Clone, Debug)]
 pub struct DateTimeLocal {
     /// The underlying UTC time.
     pub utc:          DateTime,
@@ -923,7 +920,7 @@ pub struct DateTimeLocal {
 }
 
 impl DateTimeLocal {
-    /// Construct from a UTC `DateTime` and a resolved `Timezone`.
+    /// `utc` seen in timezone `tz`. Stability: stable.
     pub fn from_utc_and_tz(utc: DateTime, tz: &crate::timezone::Timezone) -> DateTimeLocal {
         let unix = utc.to_unix_time_seconds() as i64;
         let offset  = tz.utc_offset_at(unix);
@@ -939,7 +936,9 @@ impl DateTimeLocal {
         DateTimeLocal { utc, local, offset_secs: offset, tz_abbr: abbr, is_dst }
     }
 
-    /// Current local time using `resolve_timezone()`.
+    /// The current local time in the zone of `resolve_timezone()`.
+    ///
+    /// Stability: stable.
     pub fn now() -> DateTimeLocal {
         let utc = DateTime::now();
         let tz  = crate::timezone::resolve_timezone();
@@ -949,7 +948,7 @@ impl DateTimeLocal {
     /// Format the local time using strftime-style directives.
     ///
     /// Extends `DateTime::format` with `%Z` (timezone abbreviation) and
-    /// `%z` (UTC offset as `+HHMM`/`-HHMM`).
+    /// `%z` (UTC offset as `+HHMM`/`-HHMM`). Stability: stable.
     pub fn format(&self, fmt: &str) -> alloc::string::String {
         let mut result = alloc::string::String::new();
         let bytes = fmt.as_bytes();
@@ -970,14 +969,18 @@ impl DateTimeLocal {
                         dt_push_u8_2(&mut result, ((abs % 3600) / 60) as u8);
                     }
                     // All other specifiers delegate to the local DateTime.
-                    spec => {
-                        let mut tmp = alloc::string::String::from("%");
-                        tmp.push(spec as char);
-                        result.push_str(self.local.format(tmp.as_str()).as_str());
+                    _ => {
+                        let length = fmt[i..].chars().next().map_or(1, char::len_utf8);
+                        let mut directive = alloc::string::String::from("%");
+                        directive.push_str(&fmt[i..i + length]);
+                        result.push_str(self.local.format(&directive).as_str());
+                        i += length;
+                        continue;
                     }
                 }
             } else {
-                result.push(bytes[i] as char);
+                push_format_literal(&mut result, fmt, &mut i);
+                continue;
             }
             i += 1;
         }
@@ -985,6 +988,8 @@ impl DateTimeLocal {
     }
 
     /// `"Thu Jan  1 00:00:00 EST 1970"` — POSIX `date` format in local time.
+    ///
+    /// Stability: stable.
     pub fn format_posix_date(&self) -> alloc::string::String {
         let mut s = alloc::string::String::new();
         s.push_str(self.local.weekday_name_short()); s.push(' ');

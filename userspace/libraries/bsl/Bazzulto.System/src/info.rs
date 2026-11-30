@@ -1,168 +1,129 @@
-//! OS and hardware information — sourced from the kernel, not hardcoded.
+//! System information, read from the kernel (`uname`, `sysinfo`).
 //!
-//! `Info::os_name()`, `os_version()`, `kernel_version()`, and `arch()` call
-//! `sys_uname` (slot 41) and cache the result in process-local statics so
-//! subsequent calls are free (no syscall).
+//! The constant `uname` fields are fetched once and cached; the host name
+//! and the `sysinfo` values are read on every call.
 //!
-//! `Info::cpu_count()`, `memory_total()`, `uptime()` call `sys_sysinfo`
-//! (slot 42).  These are not cached — each call makes one syscall.
-//!
-//! Kernel buffer layouts:
-//!   uname (390 bytes): 6 fields × 65 bytes, NUL-terminated
-//!     [0..65]    sysname   (→ os_name)
-//!     [65..130]  nodename
-//!     [130..195] release   (→ kernel_version)
-//!     [195..260] version   (→ os_version / build description)
-//!     [260..325] machine   (→ arch)
-//!     [325..390] domainname
-//!
-//!   sysinfo (32 bytes): 4 × u64
-//!     [0]  uptime_seconds
-//!     [1]  total_ram_bytes
-//!     [2]  free_ram_bytes
-//!     [3]  process_count
+//! Thread safety: every function is safe to call from any thread.
 
-extern crate alloc;
-
+use alloc::string::String;
+use core::cell::UnsafeCell;
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::futex::RawLock;
 use crate::raw;
 use crate::time::{Duration, SystemTime};
-use core::sync::atomic::{AtomicBool, Ordering};
 
-// ---------------------------------------------------------------------------
-// uname cache — populated once on first call, then read from statics
-// ---------------------------------------------------------------------------
+const FIELD_LENGTH: usize = 65;
+const UNAME_LENGTH: usize = FIELD_LENGTH * 6;
+const FIELD_SYSNAME: usize = 0;
+const FIELD_NODENAME: usize = 1;
+const FIELD_RELEASE: usize = 2;
+const FIELD_VERSION: usize = 3;
+const FIELD_MACHINE: usize = 4;
 
-const FIELD_LEN: usize = 65;
-const UNAME_BUF_LEN: usize = FIELD_LEN * 6; // 390 bytes
-
-// Each field is stored as a fixed-size byte array.  The stored bytes are
-// NUL-terminated (kernel contract), so we can return &str slices into them.
-static UNAME_LOADED: AtomicBool = AtomicBool::new(false);
-
-// SAFETY: written once (under the UNAME_LOADED flag) before any read.
-static mut UNAME_BUF: [u8; UNAME_BUF_LEN] = [0u8; UNAME_BUF_LEN];
-
-/// Ensure the uname buffer has been fetched from the kernel.
-///
-/// Uses a simple flag — safe because Bazzulto userspace processes are
-/// single-threaded.  The AtomicBool provides the memory-ordering guarantee
-/// that the buffer write is visible before the flag is set.
-fn ensure_uname_loaded() {
-    if UNAME_LOADED.load(Ordering::Acquire) {
-        return;
-    }
-    let result = unsafe { raw::raw_uname(UNAME_BUF.as_mut_ptr()) };
-    if result == 0 {
-        UNAME_LOADED.store(true, Ordering::Release);
-    }
-    // If the syscall fails the buffer stays zeroed — callers get empty strings,
-    // which is safe and avoids a panic in early-boot contexts.
+struct UnameCache {
+    lock: RawLock,
+    loaded: AtomicBool,
+    buffer: UnsafeCell<[u8; UNAME_LENGTH]>,
 }
 
-/// Return a `&'static str` slice of field `index` (0–5) from the uname cache.
-///
-/// Strips the NUL terminator.
-fn uname_field(index: usize) -> &'static str {
-    ensure_uname_loaded();
-    let start = index * FIELD_LEN;
-    let field = unsafe { &UNAME_BUF[start..start + FIELD_LEN] };
-    // Find the NUL terminator.
-    let nul = field.iter().position(|&b| b == 0).unwrap_or(FIELD_LEN);
-    // SAFETY: the kernel writes valid UTF-8 into uname fields (ASCII names).
-    unsafe { core::str::from_utf8_unchecked(&field[..nul]) }
+// Safety: `buffer` is written once, under `lock`, before `loaded` is set;
+// afterwards it is only read.
+unsafe impl Sync for UnameCache {}
+
+static UNAME: UnameCache = UnameCache {
+    lock: RawLock::new(),
+    loaded: AtomicBool::new(false),
+    buffer: UnsafeCell::new([0; UNAME_LENGTH]),
+};
+
+fn field_text(field: &[u8]) -> &str {
+    let length = field.iter().position(|&byte| byte == 0).unwrap_or(field.len());
+    // The kernel's fields are ASCII; anything else reads as empty.
+    core::str::from_utf8(&field[..length]).unwrap_or("")
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
+fn cached_field(index: usize) -> &'static str {
+    if !UNAME.loaded.load(Ordering::Acquire) {
+        UNAME.lock.lock();
+        if !UNAME.loaded.load(Ordering::Relaxed) {
+            // Safety: the lock is held and no reader runs before `loaded`.
+            if raw::raw_uname(UNAME.buffer.get() as *mut u8) == 0 {
+                UNAME.loaded.store(true, Ordering::Release);
+            }
+        }
+        unsafe { UNAME.lock.unlock() };
+    }
+    if !UNAME.loaded.load(Ordering::Acquire) {
+        return "";
+    }
+    // Safety: loaded, so never written again.
+    let buffer: &'static [u8; UNAME_LENGTH] = unsafe { &*UNAME.buffer.get() };
+    field_text(&buffer[index * FIELD_LENGTH..(index + 1) * FIELD_LENGTH])
+}
 
-/// OS and hardware information, sourced from the kernel at runtime.
+/// System information.
+///
+/// Stability: stable.
 pub struct Info;
 
 impl Info {
-    /// Operating system name (e.g. `"Bazzulto"`).
-    ///
-    /// Sourced from `sys_uname` field `sysname`.
+    /// Operating system name (`uname -s`, "Bazzulto"). Stability: stable.
     pub fn os_name() -> &'static str {
-        uname_field(0)
+        cached_field(FIELD_SYSNAME)
     }
 
-    /// OS release/version string (e.g. `"Bazzulto 0.1.0 (AArch64)"`).
-    ///
-    /// Sourced from `sys_uname` field `version` (index 3), which contains
-    /// the human-readable build description.
+    /// Build description (`uname -v`). Stability: stable.
     pub fn os_version() -> &'static str {
-        uname_field(3)
+        cached_field(FIELD_VERSION)
     }
 
-    /// Kernel release version (e.g. `"0.1.0"`).
-    ///
-    /// Sourced from `sys_uname` field `release` (index 2).
+    /// Kernel release (`uname -r`). Stability: stable.
     pub fn kernel_version() -> &'static str {
-        uname_field(2)
+        cached_field(FIELD_RELEASE)
     }
 
-    /// CPU architecture (e.g. `"aarch64"`).
-    ///
-    /// Sourced from `sys_uname` field `machine` (index 4).
+    /// Machine architecture (`uname -m`, "aarch64"). Stability: stable.
     pub fn arch() -> &'static str {
-        uname_field(4)
+        cached_field(FIELD_MACHINE)
     }
 
-    /// PID of the current process.
-    pub fn pid() -> i32 {
-        raw::raw_getpid() as i32
-    }
-
-    /// PPID of the current process.
-    pub fn ppid() -> i32 {
-        raw::raw_getppid() as i32
-    }
-
-    /// CPU brand string — not available from kernel yet.
-    pub fn cpu_brand() -> Option<&'static str> {
-        None
-    }
-
-    /// Number of online CPUs.
+    /// Current host name (`uname -n`); `None` if `uname` fails.
     ///
-    /// Not yet reported by `sys_sysinfo`; returns `None` until the kernel
-    /// extends the sysinfo buffer with a cpu_count field.
-    pub fn cpu_count() -> Option<u32> {
-        None
-    }
-
-    /// Total physical RAM in bytes.
-    ///
-    /// Sourced from `sys_sysinfo` field `total_ram_bytes` (index 1).
-    pub fn memory_total() -> Option<u64> {
-        let mut buf = [0u64; 4];
-        let result = raw::raw_sysinfo(buf.as_mut_ptr());
-        if result == 0 && buf[1] > 0 { Some(buf[1]) } else { None }
-    }
-
-    /// System uptime as a `Duration`.
-    ///
-    /// Sourced from `sys_sysinfo` field `uptime_seconds` (index 0).
-    pub fn uptime() -> Option<Duration> {
-        let mut buf = [0u64; 4];
-        let result = raw::raw_sysinfo(buf.as_mut_ptr());
-        if result == 0 { Some(Duration::secs(buf[0])) } else { None }
-    }
-
-    /// Boot time — derived from `SystemTime::now()` minus uptime.
-    pub fn boot_time() -> Option<SystemTime> {
-        let uptime_secs = Self::uptime()?.as_secs();
-        let now = SystemTime::now();
-        if now.secs >= uptime_secs {
-            Some(SystemTime { secs: now.secs - uptime_secs, nanos: 0 })
-        } else {
-            None
+    /// Stability: stable.
+    pub fn hostname() -> Option<String> {
+        let mut buffer = [0u8; UNAME_LENGTH];
+        if raw::raw_uname(buffer.as_mut_ptr()) != 0 {
+            return None;
         }
+        Some(crate::text_from_c_bytes(&buffer[FIELD_NODENAME * FIELD_LENGTH..(FIELD_NODENAME + 1) * FIELD_LENGTH]))
     }
 
-    /// Path to the current executable — not yet implemented.
-    pub fn executable() -> Option<alloc::string::String> {
-        None
+    /// Number of CPUs the kernel runs on: always 1 (no SMP). Stability: stable.
+    pub fn cpu_count() -> u32 {
+        1
+    }
+
+    /// Total physical RAM in bytes. Stability: stable.
+    pub fn memory_total() -> Option<u64> {
+        crate::memory::Memory::total()
+    }
+
+    /// Number of live processes. Stability: stable.
+    pub fn process_count() -> Option<u64> {
+        crate::memory::sysinfo().map(|info| info[3])
+    }
+
+    /// Time since boot, in whole seconds. Stability: stable.
+    pub fn uptime() -> Option<Duration> {
+        crate::memory::sysinfo().map(|info| Duration::secs(info[0]))
+    }
+
+    /// Wall-clock time of the boot: now minus [`Info::uptime`].
+    ///
+    /// Stability: stable.
+    pub fn boot_time() -> Option<SystemTime> {
+        let uptime = Self::uptime()?.as_secs();
+        let now = SystemTime::now();
+        now.secs.checked_sub(uptime).map(|secs| SystemTime { secs, nanos: 0 })
     }
 }

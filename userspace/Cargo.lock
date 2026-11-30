@@ -15,8 +15,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bazzulto-concurrency"
+version = "1.0.0"
+dependencies = [
+ "bazzulto-system",
+]
+
+[[package]]
 name = "bazzulto-display"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bazzulto-system",
  "fontdue",
@@ -24,14 +31,28 @@ dependencies = [
 
 [[package]]
 name = "bazzulto-io"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "bazzulto-system",
 ]
 
 [[package]]
 name = "bazzulto-system"
-version = "0.1.0"
+version = "1.0.0"
+
+[[package]]
+name = "bsl-integration-tests"
+version = "1.0.0"
+dependencies = [
+ "bazzulto-concurrency",
+ "bazzulto-display",
+ "bazzulto-io",
+ "bazzulto-system",
+]
+
+[[package]]
+name = "bsl-tests"
+version = "1.0.0"
 
 [[package]]
 name = "bzctl"
@@ -58,6 +79,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "bzpermctl"
+version = "0.1.0"
+dependencies = [
+ "bazzulto-io",
+ "bazzulto-system",
+ "coreutils",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -69,6 +99,18 @@ version = "0.1.0"
 dependencies = [
  "bazzulto-io",
  "bazzulto-system",
+]
+
+[[package]]
+name = "coreutils-tests"
+version = "0.1.0"
+
+[[package]]
+name = "edit"
+version = "0.1.0"
+dependencies = [
+ "bazzulto-system",
+ "coreutils",
 ]
 
 [[package]]
