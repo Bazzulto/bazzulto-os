@@ -1,103 +1,98 @@
-// POSIX — id
+// POSIX — id | id -G [-n] | id -g [-nr] | id -u [-nr]
 //
-// Print real and effective user and group IDs.
-// Output: uid=N(name) gid=N(name) [euid=N(name)] [egid=N(name)] [groups=N(name),...]
+// Without options: uid=N(name) gid=N(name) [euid=N(name)] [egid=N(name)] [groups=N(name),...]
+//   -u  effective user ID       -g  effective group ID
+//   -G  all group IDs           -n  names instead of numbers
+//   -r  real instead of effective ID
 
 #![no_std]
 #![no_main]
 extern crate alloc;
 extern crate coreutils;
 
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use bazzulto_system::raw;
-use bazzulto_system::environment::{Environment, SpecialFile};
-use coreutils::write_stdout;
+use coreutils::{args, die, parse_options, write_stdout, IdentityDatabase};
+
+const USAGE: &str = "usage: id [-G [-n] | -g [-nr] | -u [-nr]]";
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
-
+    let arguments = args();
+    let (options, operands) = parse_options("id", &arguments, "Ggnru", USAGE, 1);
+    let has = |flag: char| options.iter().any(|(option, _)| *option == flag);
+    let selections = ['G', 'g', 'u'].iter().filter(|flag| has(**flag)).count();
+    if !operands.is_empty() || selections > 1 || (selections == 0 && (has('n') || has('r'))) || (has('G') && has('r')) {
+        die(USAGE);
+    }
     let uid  = raw::raw_getuid();
     let gid  = raw::raw_getgid();
     let euid = raw::raw_geteuid();
     let egid = raw::raw_getegid();
+    let mut groups_buf = [0u32; 16];
+    let group_count = raw::raw_getgroups(16, groups_buf.as_mut_ptr()).max(0) as usize;
+    let supplementary = &groups_buf[..group_count];
 
-    let passwd = read_special_file(SpecialFile::Passwd);
-    let group  = read_special_file(SpecialFile::Group);
+    let database = IdentityDatabase::load();
+    let user  = |id: u32| (id, database.user_name(id));
+    let group = |id: u32| (id, database.group_name(id));
+
+    if selections == 1 {
+        let ids: Vec<(u32, Option<String>)> = if has('u') {
+            alloc::vec![user(if has('r') { uid } else { euid })]
+        } else if has('g') {
+            alloc::vec![group(if has('r') { gid } else { egid })]
+        } else {
+            let mut unique: Vec<u32> = Vec::new();
+            for id in [egid, gid].into_iter().chain(supplementary.iter().copied()) {
+                if !unique.contains(&id) {
+                    unique.push(id);
+                }
+            }
+            unique.into_iter().map(group).collect()
+        };
+        let words: Vec<String> = ids
+            .into_iter()
+            .map(|(id, name)| match name {
+                Some(name) if has('n') => name,
+                _ => format!("{}", id),
+            })
+            .collect();
+        write_stdout(&format!("{}\n", words.join(" ")));
+        raw::raw_exit(0);
+    }
 
     write_stdout("uid=");
-    print_id(uid, passwd.as_deref(), true);
-
+    print_id(user(uid));
     write_stdout(" gid=");
-    print_id(gid, group.as_deref(), false);
-
+    print_id(group(gid));
     if euid != uid {
         write_stdout(" euid=");
-        print_id(euid, passwd.as_deref(), true);
+        print_id(user(euid));
     }
     if egid != gid {
         write_stdout(" egid=");
-        print_id(egid, group.as_deref(), false);
+        print_id(group(egid));
     }
-
-    let mut groups_buf = [0u32; 16];
-    let ngroups = raw::raw_getgroups(16, groups_buf.as_mut_ptr());
-    if ngroups > 0 {
+    if !supplementary.is_empty() {
         write_stdout(" groups=");
-        for i in 0..ngroups as usize {
-            if i > 0 { write_stdout(","); }
-            print_id(groups_buf[i], group.as_deref(), false);
+        for (index, id) in supplementary.iter().enumerate() {
+            if index > 0 { write_stdout(","); }
+            print_id(group(*id));
         }
     }
-
     write_stdout("\n");
     raw::raw_exit(0)
 }
 
-fn print_id(id: u32, db: Option<&str>, is_passwd: bool) {
-    let mut buf = [0u8; 16];
-    write_stdout(format_u32(id, &mut buf));
-    if let Some(content) = db {
-        if let Some(name) = resolve_name(id, content) {
-            write_stdout("(");
-            write_stdout(&name);
-            write_stdout(")");
-        }
+fn print_id((id, name): (u32, Option<String>)) {
+    match name {
+        Some(name) => write_stdout(&format!("{}({})", id, name)),
+        None       => write_stdout(&format!("{}", id)),
     }
-}
-
-fn resolve_name(id: u32, content: &str) -> Option<String> {
-    for line in content.lines() {
-        let mut fields = line.splitn(4, ':');
-        let name = fields.next()?;
-        let _x = fields.next();
-        let id_str = fields.next()?;
-        if let Ok(file_id) = id_str.parse::<u32>() {
-            if file_id == id { return Some(String::from(name)); }
-        }
-    }
-    None
-}
-
-fn read_special_file(file: SpecialFile) -> Option<String> {
-    let path = Environment::get_special_file(file);
-    let mut path_buf = [0u8; 64];
-    let plen = path.len().min(63);
-    path_buf[..plen].copy_from_slice(&path.as_bytes()[..plen]);
-    let fd = raw::raw_open(path_buf.as_ptr(), 0, 0);
-    if fd < 0 { return None; }
-    let mut buf = [0u8; 2048];
-    let n = raw::raw_read(fd as i32, buf.as_mut_ptr(), buf.len());
-    raw::raw_close(fd as i32);
-    if n <= 0 { return None; }
-    core::str::from_utf8(&buf[..n as usize]).ok().map(String::from)
-}
-
-fn format_u32(mut val: u32, buf: &mut [u8; 16]) -> &str {
-    if val == 0 { return "0"; }
-    let mut i = 15;
-    while val > 0 { buf[i] = b'0' + (val % 10) as u8; val /= 10; i -= 1; }
-    core::str::from_utf8(&buf[i + 1..]).unwrap_or("?")
 }
 
 #[panic_handler]

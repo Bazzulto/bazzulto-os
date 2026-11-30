@@ -1,0 +1,22 @@
+[package]
+name    = "coreutils-tests"
+version = "0.1.0"
+edition = "2021"
+
+# No dependencies: test modules include coreutils source files directly via #[path].
+
+[[test]]
+name = "regex"
+path = "tests/regex.rs"
+
+[[test]]
+name = "find_glob"
+path = "tests/find_glob.rs"
+
+[[test]]
+name = "tar"
+path = "tests/tar.rs"
+
+[[test]]
+name = "binary_hash"
+path = "tests/binary_hash.rs"

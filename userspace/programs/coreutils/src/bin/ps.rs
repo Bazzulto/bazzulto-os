@@ -5,7 +5,6 @@
 // -e / -A:        all processes (default: same euid only)
 //
 // Reads process info from /proc/<pid>/ virtual filesystem.
-// Written without alloc (stack buffers only).
 //
 // Reference: https://pubs.opengroup.org/onlinepubs/9799919799/utilities/ps.html
 
@@ -43,8 +42,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
     let my_euid = raw::raw_geteuid();
 
     // Load passwd for UID→name resolution (only for -f).
-    let mut passwd_buf = [0u8; 1024];
-    let passwd_len = if opts.full { read_file_to_buf(SpecialFile::Passwd, &mut passwd_buf) } else { 0 };
+    let passwd = if opts.full {
+        coreutils::read_file(Environment::get_special_file(SpecialFile::Passwd)).unwrap_or_default()
+    } else {
+        Default::default()
+    };
 
     // Print header.
     if opts.full {
@@ -78,7 +80,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
             // Only numeric directories (PIDs).
             if dtype == DT_DIR && name.iter().all(|&b| b >= b'0' && b <= b'9') {
                 let pid = parse_u32(name);
-                print_process(pid, name, &opts, my_euid, &passwd_buf[..passwd_len]);
+                print_process(pid, name, &opts, my_euid, &passwd);
             }
 
             off += reclen;
@@ -91,7 +93,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
 fn print_process(pid: u32, pid_str: &[u8], opts: &Options, my_euid: u32, passwd: &[u8]) {
     // Read /proc/<pid>/status for uid, ppid, comm.
     let mut path = [0u8; 48];
-    let plen = build_proc_path(&mut path, pid_str, b"/status");
+    build_proc_path(&mut path, pid_str, b"/status");
     let status_fd = raw::raw_open(path.as_ptr(), 0, 0);
     if status_fd < 0 { return; }
     let mut sbuf = [0u8; 512];
@@ -227,26 +229,13 @@ fn resolve_uid_name(uid: u32, passwd: &[u8]) -> [u8; 16] {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn build_proc_path(path: &mut [u8; 48], pid: &[u8], suffix: &[u8]) -> usize {
+fn build_proc_path(path: &mut [u8; 48], pid: &[u8], suffix: &[u8]) {
     let prefix = b"/proc/";
     let mut i = 0;
     for &b in prefix { path[i] = b; i += 1; }
     for &b in pid { path[i] = b; i += 1; }
     for &b in suffix { path[i] = b; i += 1; }
     path[i] = 0;
-    i
-}
-
-fn read_file_to_buf(file: SpecialFile, buf: &mut [u8]) -> usize {
-    let path = Environment::get_special_file(file);
-    let mut path_buf = [0u8; 64];
-    let plen = path.len().min(63);
-    path_buf[..plen].copy_from_slice(&path.as_bytes()[..plen]);
-    let fd = raw::raw_open(path_buf.as_ptr(), 0, 0);
-    if fd < 0 { return 0; }
-    let n = raw::raw_read(fd as i32, buf.as_mut_ptr(), buf.len());
-    raw::raw_close(fd as i32);
-    if n > 0 { n as usize } else { 0 }
 }
 
 fn parse_u32(bytes: &[u8]) -> u32 {

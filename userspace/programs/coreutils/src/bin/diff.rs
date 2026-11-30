@@ -1,48 +1,34 @@
-// POSIX.1-2024 — diff
-// https://pubs.opengroup.org/onlinepubs/9799919799.2024edition/utilities/diff.html
+// POSIX — diff [-b] [-c | -C n | -e | -f | -u | -U n] [-r] file1 file2
 //
-// Compare two files and write a list of changes to standard output.
-// No output is produced if the files are identical.
+// Compare two files line by line, or the files of two directories.
+//   -b        ignore changes in the amount of white space
+//   -c, -C n  context format with 3 or n lines of context
+//   -u, -U n  unified format with 3 or n lines of context
+//   -e        ed script            -f  reversed ed script (not for ed)
+//   -r        descend into common subdirectories
+// Exit status: 0 no differences, 1 differences, 2 an error occurred.
 //
-// Supported options:
-//   -b        Ignore changes in the amount of white space.
-//   -c        Context diff (3 lines of context).
-//   -C n      Context diff with n lines of context.
-//   -e        Output as an ed(1) script.
-//   -f        Output as a reverse ed(1) script.
-//   -u        Unified diff (3 lines of context).
-//   -U n      Unified diff with n lines of context.
-//   -r        Recursive directory comparison via getdents64.
-//
-// Exit status:
-//   0   No differences found.
-//   1   Differences found and output successfully.
-//   >1  An error occurred.
-//
-// Algorithm: Myers O(ND) shortest edit script.
-// Reference: E.W. Myers, "An O(ND) Difference Algorithm and Its Variations",
-//            Algorithmica 1(2), 1986, pp. 251–266.
+// Algorithm: E. W. Myers, "An O(ND) Difference Algorithm and Its Variations",
+// Algorithmica 1(2), 1986.
 
 #![no_std]
 #![no_main]
 extern crate alloc;
 extern crate coreutils;
 
-use alloc::vec::Vec;
-use alloc::vec;
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use bazzulto_system::raw;
-use bazzulto_system::time::{DateTime, SystemTime};
-use bazzulto_io::directory::read_dir;
-use coreutils::{args, open_file, read_fd_to_end, read_stdin_to_end, write_stdout, write_stderr};
+use bazzulto_system::time::DateTime;
+use coreutils::{args, base_name, directory_entries, join_path, parse_options, read_input, target_status, write_bytes_stdout, write_error, write_stderr, write_stdout};
 
-// ---------------------------------------------------------------------------
-// Types
-// ---------------------------------------------------------------------------
+const USAGE: &str = "usage: diff [-b] [-c | -C n | -e | -f | -u | -U n] [-r] file1 file2";
+const CLOCK_REALTIME: i32 = 0;
 
 #[derive(Clone, Copy, PartialEq)]
-enum OutputFormat {
-    Default,
+enum Format {
+    Normal,
     EdScript,
     ReverseEdScript,
     Context,
@@ -50,1315 +36,455 @@ enum OutputFormat {
 }
 
 struct Options {
-    format:                OutputFormat,
-    context_lines:         usize,
-    ignore_whitespace:     bool,
-    recursive:             bool,
+    format: Format,
+    context_lines: usize,
+    ignore_whitespace: bool,
+    recursive: bool,
 }
 
-/// A contiguous block of differing lines between the two files.
-/// All line numbers are 1-based and inclusive.
-/// old_end < old_start means a pure insertion (no lines removed from old).
-/// new_end < new_start means a pure deletion (no lines added from new).
-struct Hunk {
+/// A run of differing lines: `old_count` lines from 0-based index `old_start`
+/// are replaced by `new_count` lines from `new_start`.
+struct Change {
     old_start: usize,
-    old_end:   usize,
+    old_count: usize,
     new_start: usize,
-    new_end:   usize,
+    new_count: usize,
 }
 
 // ---------------------------------------------------------------------------
-// Argument parsing
+// Comparison
 // ---------------------------------------------------------------------------
 
-fn parse_options(arguments: &[String]) -> (Options, &str, &str) {
-    let mut format             = OutputFormat::Default;
-    let mut context_lines      = 3usize;
-    let mut ignore_whitespace  = false;
-    let mut recursive          = false;
-    let mut positional: Vec<&str> = Vec::new();
-    let mut end_of_options     = false;
-    let mut index              = 0usize;
+/// -b: runs of blanks compare equal and trailing blanks are ignored.
+fn normalized(line: &[u8]) -> Vec<u8> {
+    let mut result: Vec<u8> = Vec::new();
+    for word in line.split(|byte| matches!(byte, b' ' | b'\t' | b'\n')) {
+        if !word.is_empty() {
+            result.extend_from_slice(word);
+            result.push(b' ');
+        } else if result.last().map_or(true, |&last| last != b' ') {
+            result.push(b' ');
+        }
+    }
+    while result.last() == Some(&b' ') {
+        result.pop();
+    }
+    result
+}
 
-    while index < arguments.len() {
-        let argument = arguments[index].as_str();
-        if end_of_options || !argument.starts_with('-') || argument == "-" {
-            positional.push(argument);
-            index += 1;
+/// The changes that turn `old` into `new`, in order.
+fn compare_lines(old: &[&[u8]], new: &[&[u8]]) -> Vec<Change> {
+    let prefix = old.iter().zip(new.iter()).take_while(|(left, right)| left == right).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(left, right)| left == right).count();
+    let old_middle = &old[prefix..old.len() - suffix];
+    let new_middle = &new[prefix..new.len() - suffix];
+
+    // Walk the edit script, merging adjacent deletions and insertions.
+    let mut changes: Vec<Change> = Vec::new();
+    let (mut old_index, mut new_index) = (prefix, prefix);
+    let mut previous_was_edit = false;
+    for step in shortest_edit_script(old_middle, new_middle) {
+        if step != Step::Keep && !previous_was_edit {
+            changes.push(Change { old_start: old_index, old_count: 0, new_start: new_index, new_count: 0 });
+        }
+        previous_was_edit = step != Step::Keep;
+        let last = changes.len().saturating_sub(1);
+        match step {
+            Step::Keep => {
+                old_index += 1;
+                new_index += 1;
+            }
+            Step::Delete => {
+                changes[last].old_count += 1;
+                old_index += 1;
+            }
+            Step::Insert => {
+                changes[last].new_count += 1;
+                new_index += 1;
+            }
+        }
+    }
+    changes
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Keep,
+    Delete,
+    Insert,
+}
+
+fn shortest_edit_script(old: &[&[u8]], new: &[&[u8]]) -> Vec<Step> {
+    // ponytail: the trace takes O(D^2) memory, so past this many edits the
+    // result is "delete everything, insert everything": correct, not minimal.
+    // Use the linear-space refinement of the paper if large diffs matter.
+    const MAXIMUM_EDITS: isize = 1000;
+
+    let (old_length, new_length) = (old.len() as isize, new.len() as isize);
+    let offset = old_length + new_length + 1;
+    // furthest[offset + k] is the furthest old index reached on diagonal k.
+    let mut furthest: Vec<isize> = alloc::vec![0; 2 * offset as usize + 1];
+    // trace[d] is the window of `furthest` that round d reads: diagonals -d-1 to d+1.
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let previous_diagonal = |row: &dyn Fn(isize) -> isize, diagonal: isize, edits: isize| {
+        if diagonal == -edits || (diagonal != edits && row(diagonal - 1) < row(diagonal + 1)) {
+            diagonal + 1
+        } else {
+            diagonal - 1
+        }
+    };
+
+    let mut found = false;
+    'rounds: for edits in 0..=(old_length + new_length).min(MAXIMUM_EDITS) {
+        trace.push(furthest[(offset - edits - 1) as usize..=(offset + edits + 1) as usize].to_vec());
+        for diagonal in (-edits..=edits).step_by(2) {
+            let from = previous_diagonal(&|k| furthest[(offset + k) as usize], diagonal, edits);
+            let mut old_index = furthest[(offset + from) as usize] + if from < diagonal { 1 } else { 0 };
+            while old_index < old_length && old_index - diagonal < new_length && old[old_index as usize] == new[(old_index - diagonal) as usize] {
+                old_index += 1;
+            }
+            furthest[(offset + diagonal) as usize] = old_index;
+            if old_index >= old_length && old_index - diagonal >= new_length {
+                found = true;
+                break 'rounds;
+            }
+        }
+    }
+    if !found {
+        let mut steps = alloc::vec![Step::Delete; old.len()];
+        steps.resize(old.len() + new.len(), Step::Insert);
+        return steps;
+    }
+
+    // Walk back from the end through the saved rounds.
+    let mut steps: Vec<Step> = Vec::new();
+    let (mut old_index, mut new_index) = (old_length, new_length);
+    for edits in (0..trace.len() as isize).rev() {
+        let row = &trace[edits as usize];
+        let diagonal = old_index - new_index;
+        let from = previous_diagonal(&|k| row[(k + edits + 1) as usize], diagonal, edits);
+        let from_old_index = row[(from + edits + 1) as usize];
+        while old_index > from_old_index.max(0) && new_index > (from_old_index - from).max(0) {
+            steps.push(Step::Keep);
+            old_index -= 1;
+            new_index -= 1;
+        }
+        if edits > 0 {
+            if from < diagonal {
+                steps.push(Step::Delete);
+                old_index -= 1;
+            } else {
+                steps.push(Step::Insert);
+                new_index -= 1;
+            }
+        }
+    }
+    steps.reverse();
+    steps
+}
+
+// ---------------------------------------------------------------------------
+// Output
+// ---------------------------------------------------------------------------
+
+fn push_line(output: &mut Vec<u8>, prefix: &str, line: &[u8]) {
+    output.extend_from_slice(prefix.as_bytes());
+    output.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+        output.extend_from_slice(b"\n\\ No newline at end of file\n");
+    }
+}
+
+/// "first,last" for `count` lines from 0-based `start`; one number for a
+/// single line, and the line before for an empty range.
+fn line_range(start: usize, count: usize, separator: &str) -> String {
+    match count {
+        0 => format!("{}", start),
+        1 => format!("{}", start + 1),
+        _ => format!("{}{}{}", start + 1, separator, start + count),
+    }
+}
+
+fn write_normal(changes: &[Change], old: &[&[u8]], new: &[&[u8]], output: &mut Vec<u8>) {
+    for change in changes {
+        let command = if change.old_count == 0 { 'a' } else if change.new_count == 0 { 'd' } else { 'c' };
+        output.extend_from_slice(
+            format!("{}{}{}\n", line_range(change.old_start, change.old_count, ","), command, line_range(change.new_start, change.new_count, ",")).as_bytes(),
+        );
+        for line in &old[change.old_start..change.old_start + change.old_count] {
+            push_line(output, "< ", line);
+        }
+        if command == 'c' {
+            output.extend_from_slice(b"---\n");
+        }
+        for line in &new[change.new_start..change.new_start + change.new_count] {
+            push_line(output, "> ", line);
+        }
+    }
+}
+
+/// -e applies from the end of the file backwards so that line numbers stay
+/// valid; -f lists the same commands forwards with the letter first.
+fn write_ed_script(changes: &[Change], new: &[&[u8]], reversed: bool, output: &mut Vec<u8>) {
+    let ordered: Vec<&Change> = if reversed { changes.iter().collect() } else { changes.iter().rev().collect() };
+    for change in ordered {
+        let command = if change.old_count == 0 { 'a' } else if change.new_count == 0 { 'd' } else { 'c' };
+        let header = if reversed {
+            format!("{}{}\n", command, line_range(change.old_start, change.old_count, " "))
+        } else {
+            format!("{}{}\n", line_range(change.old_start, change.old_count, ","), command)
+        };
+        output.extend_from_slice(header.as_bytes());
+        if change.new_count == 0 {
             continue;
         }
-        if argument == "--" {
-            end_of_options = true;
-            index += 1;
-            continue;
-        }
-        // Strip the leading '-' and process each character.
-        let chars: Vec<char> = argument[1..].chars().collect();
-        let mut char_index = 0usize;
-        while char_index < chars.len() {
-            match chars[char_index] {
-                'b' => ignore_whitespace = true,
-                'r' => recursive = true,
-                'c' => { format = OutputFormat::Context; context_lines = 3; }
-                'u' => { format = OutputFormat::Unified; context_lines = 3; }
-                'e' => format = OutputFormat::EdScript,
-                'f' => format = OutputFormat::ReverseEdScript,
-                'r' => {
-                    write_stderr("diff: -r (recursive) is not supported\n");
-                    raw::raw_exit(2);
-                }
-                'C' | 'U' => {
-                    let requested_format = if chars[char_index] == 'C' {
-                        OutputFormat::Context
-                    } else {
-                        OutputFormat::Unified
-                    };
-                    format = requested_format;
-                    // The number may be attached (e.g. -C5) or separate (e.g. -C 5).
-                    let rest: String = chars[char_index + 1..].iter().collect();
-                    if !rest.is_empty() {
-                        context_lines = parse_usize_or_die(&rest, chars[char_index]);
-                        char_index = chars.len(); // consumed rest of this argument
-                    } else {
-                        index += 1;
-                        if index >= arguments.len() {
-                            write_stderr("diff: option requires an argument\n");
-                            raw::raw_exit(2);
-                        }
-                        context_lines = parse_usize_or_die(arguments[index].as_str(), chars[char_index]);
-                    }
-                }
-                other => {
-                    write_stderr("diff: invalid option -- '");
-                    let mut byte_buf = [0u8; 4];
-                    write_stderr(other.encode_utf8(&mut byte_buf));
-                    write_stderr("'\n");
-                    raw::raw_exit(2);
+        for line in &new[change.new_start..change.new_start + change.new_count] {
+            if !reversed && (*line == b".\n" || *line == b".") {
+                // A lone "." would end the text: enter "..", fix it, resume.
+                output.extend_from_slice(b"..\n.\ns/.//\na\n");
+            } else {
+                output.extend_from_slice(line);
+                if !line.ends_with(b"\n") {
+                    output.push(b'\n');
                 }
             }
-            char_index += 1;
         }
-        index += 1;
+        output.extend_from_slice(b".\n");
     }
+}
 
-    if positional.len() != 2 {
-        write_stderr("diff: requires exactly two file operands\n");
-        raw::raw_exit(2);
-    }
-
-    (
-        Options { format, context_lines, ignore_whitespace, recursive },
-        positional[0],
-        positional[1],
+fn timestamp() -> String {
+    let mut clock = [0u64; 2];
+    raw::raw_clock_gettime(CLOCK_REALTIME, clock.as_mut_ptr());
+    let now = DateTime::from_unix(clock[0], 0);
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.000000000 +0000",
+        now.year, now.month, now.day, now.hour, now.minute, now.second
     )
 }
 
-fn parse_usize_or_die(source: &str, option_char: char) -> usize {
-    let mut result = 0usize;
-    let mut has_digit = false;
-    for character in source.chars() {
-        if let Some(digit) = character.to_digit(10) {
-            result = result.saturating_mul(10).saturating_add(digit as usize);
-            has_digit = true;
-        } else {
-            break;
+/// -c and -u: changes closer than twice the context share a hunk.
+fn write_with_context(changes: &[Change], old: &[&[u8]], new: &[&[u8]], names: (&str, &str), options: &Options, output: &mut Vec<u8>) {
+    let unified = options.format == Format::Unified;
+    let context = options.context_lines;
+    let (old_mark, new_mark) = if unified { ("---", "+++") } else { ("***", "---") };
+    // The filesystems keep no modification times, so the headers carry the current time.
+    let time = timestamp();
+    output.extend_from_slice(format!("{} {}\t{}\n{} {}\t{}\n", old_mark, names.0, time, new_mark, names.1, time).as_bytes());
+
+    let mut first = 0;
+    while first < changes.len() {
+        let mut last = first;
+        while last + 1 < changes.len() && changes[last + 1].old_start - (changes[last].old_start + changes[last].old_count) <= 2 * context {
+            last += 1;
         }
-    }
-    if !has_digit {
-        write_stderr("diff: option -");
-        let mut byte_buf = [0u8; 4];
-        write_stderr(option_char.encode_utf8(&mut byte_buf));
-        write_stderr(" requires a numeric argument\n");
-        raw::raw_exit(2);
-    }
-    result
-}
+        let hunk = &changes[first..=last];
+        let old_start = hunk[0].old_start.saturating_sub(context);
+        let new_start = hunk[0].new_start.saturating_sub(context);
+        let old_end = (changes[last].old_start + changes[last].old_count + context).min(old.len());
+        let new_end = (changes[last].new_start + changes[last].new_count + context).min(new.len());
 
-// ---------------------------------------------------------------------------
-// Myers O(ND) diff — returns list of edits as (old_index, new_index) pairs
-// ---------------------------------------------------------------------------
-
-/// Compute the shortest edit script between `old_lines` and `new_lines`.
-/// Returns a Vec<(old_index_opt, new_index_opt)> where:
-///   (Some(i), None)       = delete old_lines[i]
-///   (None,    Some(j))    = insert new_lines[j]
-///   (Some(i), Some(j))    = equal (old_lines[i] == new_lines[j])
-fn myers_diff<'a>(
-    old_lines: &'a [&'a str],
-    new_lines: &'a [&'a str],
-    ignore_whitespace: bool,
-) -> Vec<(Option<usize>, Option<usize>)> {
-    let old_len = old_lines.len();
-    let new_len = new_lines.len();
-
-    // Trim common prefix.
-    let mut prefix_len = 0usize;
-    while prefix_len < old_len
-        && prefix_len < new_len
-        && lines_equal(old_lines[prefix_len], new_lines[prefix_len], ignore_whitespace)
-    {
-        prefix_len += 1;
-    }
-
-    // Trim common suffix.
-    let mut suffix_len = 0usize;
-    while suffix_len < old_len - prefix_len
-        && suffix_len < new_len - prefix_len
-        && lines_equal(
-            old_lines[old_len - 1 - suffix_len],
-            new_lines[new_len - 1 - suffix_len],
-            ignore_whitespace,
-        )
-    {
-        suffix_len += 1;
-    }
-
-    let old_trimmed = &old_lines[prefix_len..old_len - suffix_len];
-    let new_trimmed = &new_lines[prefix_len..new_len - suffix_len];
-
-    let mut result: Vec<(Option<usize>, Option<usize>)> = Vec::new();
-
-    // Emit common prefix as equal pairs.
-    for i in 0..prefix_len {
-        result.push((Some(i), Some(i)));
-    }
-
-    if old_trimmed.is_empty() && new_trimmed.is_empty() {
-        // Emit common suffix.
-        for k in 0..suffix_len {
-            result.push((Some(prefix_len + k), Some(prefix_len + k)));
-        }
-        return result;
-    }
-
-    // Run Myers on the trimmed middle.
-    let middle_edits = myers_core(old_trimmed, new_trimmed, ignore_whitespace, prefix_len);
-    result.extend(middle_edits);
-
-    // Emit common suffix.
-    for k in 0..suffix_len {
-        let old_idx = old_len - suffix_len + k;
-        let new_idx = new_len - suffix_len + k;
-        result.push((Some(old_idx), Some(new_idx)));
-    }
-
-    result
-}
-
-fn myers_core(
-    old_lines: &[&str],
-    new_lines: &[&str],
-    ignore_whitespace: bool,
-    old_offset: usize,
-) -> Vec<(Option<usize>, Option<usize>)> {
-    let old_len = old_lines.len();
-    let new_len = new_lines.len();
-    let max_d   = old_len + new_len;
-
-    if max_d == 0 {
-        return Vec::new();
-    }
-
-    // Guard against pathological inputs that would exhaust memory.
-    // If files are very large and very different, output a simplified diff.
-    if max_d > 40_000 {
-        let mut result = Vec::new();
-        for (i, _) in old_lines.iter().enumerate() {
-            result.push((Some(old_offset + i), None));
-        }
-        for (j, _) in new_lines.iter().enumerate() {
-            result.push((None, Some(j)));
-        }
-        return result;
-    }
-
-    // v[k + max_d] = furthest x reached on diagonal k.
-    let vector_size = 2 * max_d + 2;
-    let mut forward_vector: Vec<i64> = vec![0i64; vector_size];
-    // Store snapshots of forward_vector after each d step for backtracking.
-    let mut history: Vec<Vec<i64>> = Vec::new();
-
-    let mut found_d = max_d + 1;
-    let mut found_k = 0i64;
-
-    'search: for d in 0..=max_d {
-        for k_raw in (-(d as i64)..=(d as i64)).step_by(2) {
-            let k = k_raw;
-            let ki = (k + max_d as i64) as usize;
-
-            let mut x = if k == -(d as i64) || (k != d as i64 && forward_vector[ki - 1] < forward_vector[ki + 1]) {
-                forward_vector[ki + 1] as usize
-            } else {
-                forward_vector[ki - 1] as usize + 1
+        if unified {
+            let range = |start: usize, count: usize| match count {
+                0 => format!("{},0", start),
+                1 => format!("{}", start + 1),
+                _ => format!("{},{}", start + 1, count),
             };
-
-            let mut y = (x as i64 - k) as usize;
-
-            // Extend along the snake (equal lines).
-            while x < old_len
-                && y < new_len
-                && lines_equal(old_lines[x], new_lines[y], ignore_whitespace)
-            {
-                x += 1;
-                y += 1;
+            output.extend_from_slice(format!("@@ -{} +{} @@\n", range(old_start, old_end - old_start), range(new_start, new_end - new_start)).as_bytes());
+            let mut position = old_start;
+            for change in hunk {
+                for line in &old[position..change.old_start] {
+                    push_line(output, " ", line);
+                }
+                for line in &old[change.old_start..change.old_start + change.old_count] {
+                    push_line(output, "-", line);
+                }
+                for line in &new[change.new_start..change.new_start + change.new_count] {
+                    push_line(output, "+", line);
+                }
+                position = change.old_start + change.old_count;
             }
-
-            forward_vector[ki] = x as i64;
-
-            if x >= old_len && y >= new_len {
-                found_d = d;
-                found_k = k;
-                history.push(forward_vector.clone());
-                break 'search;
-            }
-        }
-        history.push(forward_vector.clone());
-    }
-
-    // Backtrack through history to reconstruct the edit sequence.
-    let mut edits: Vec<(Option<usize>, Option<usize>)> = Vec::new();
-    let mut x = old_len;
-    let mut y = new_len;
-    let mut d = found_d;
-    let mut k = found_k;
-
-    while d > 0 {
-        let previous_snapshot = &history[d - 1];
-        let ki = (k + max_d as i64) as usize;
-
-        let previous_k_is_above = k == -(d as i64)
-            || (k != d as i64 && previous_snapshot[ki - 1] < previous_snapshot[ki + 1]);
-
-        let previous_k = if previous_k_is_above { k + 1 } else { k - 1 };
-        let previous_ki = (previous_k + max_d as i64) as usize;
-        let previous_x = previous_snapshot[previous_ki] as usize;
-        let previous_y = (previous_x as i64 - previous_k) as usize;
-
-        // Walk back the snake (equal lines, in reverse).
-        while x > previous_x + (if previous_k_is_above { 0 } else { 1 })
-            && y > previous_y + (if previous_k_is_above { 1 } else { 0 })
-        {
-            x -= 1;
-            y -= 1;
-            edits.push((Some(old_offset + x), Some(x - old_offset + y - (y - previous_y - (if previous_k_is_above { 1 } else { 0})))));
-        }
-
-        if previous_k_is_above {
-            // Vertical move: insert from new.
-            if y > 0 {
-                y -= 1;
-                edits.push((None, Some(y)));
+            for line in &old[position..old_end] {
+                push_line(output, " ", line);
             }
         } else {
-            // Horizontal move: delete from old.
-            if x > 0 {
-                x -= 1;
-                edits.push((Some(old_offset + x), None));
-            }
-        }
-
-        k = previous_k;
-        d -= 1;
-    }
-
-    // Walk back the remaining snake at d=0.
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        edits.push((Some(old_offset + x), Some(old_offset + x)));
-    }
-
-    edits.reverse();
-    edits
-}
-
-// ---------------------------------------------------------------------------
-// Hunk grouping
-// ---------------------------------------------------------------------------
-
-/// Group the flat edit list into Hunks (contiguous changed regions).
-/// Context-aware: hunks that overlap when context_lines are added get merged.
-fn group_into_hunks(
-    edits: &[(Option<usize>, Option<usize>)],
-    context_lines: usize,
-) -> Vec<Hunk> {
-    // Collect the changed line pairs, tracking positions in each file.
-    let mut changed_ranges: Vec<(usize, usize, usize, usize)> = Vec::new(); // (old_start, old_end, new_start, new_end)
-
-    let mut old_pos = 1usize;
-    let mut new_pos = 1usize;
-    let mut current_old_start = 0usize;
-    let mut current_new_start = 0usize;
-    let mut in_change = false;
-
-    for &(old_opt, new_opt) in edits {
-        match (old_opt, new_opt) {
-            (Some(_), Some(_)) => {
-                // Equal line.
-                if in_change {
-                    changed_ranges.push((current_old_start, old_pos - 1, current_new_start, new_pos - 1));
-                    in_change = false;
-                }
-                old_pos += 1;
-                new_pos += 1;
-            }
-            (Some(_), None) => {
-                // Deletion.
-                if !in_change {
-                    current_old_start = old_pos;
-                    current_new_start = new_pos;
-                    in_change = true;
-                }
-                old_pos += 1;
-            }
-            (None, Some(_)) => {
-                // Insertion.
-                if !in_change {
-                    current_old_start = old_pos;
-                    current_new_start = new_pos;
-                    in_change = true;
-                }
-                new_pos += 1;
-            }
-            (None, None) => {}
-        }
-    }
-    if in_change {
-        changed_ranges.push((current_old_start, old_pos - 1, current_new_start, new_pos - 1));
-    }
-
-    if changed_ranges.is_empty() {
-        return Vec::new();
-    }
-
-    // Build hunks with context, merging overlapping ones.
-    let mut hunks: Vec<Hunk> = Vec::new();
-
-    let first = &changed_ranges[0];
-    let mut current_hunk = Hunk {
-        old_start: first.0.saturating_sub(context_lines).max(1),
-        old_end:   first.1 + context_lines,
-        new_start: first.2.saturating_sub(context_lines).max(1),
-        new_end:   first.3 + context_lines,
-    };
-
-    for range in &changed_ranges[1..] {
-        let next_old_start = range.0.saturating_sub(context_lines).max(1);
-        if next_old_start <= current_hunk.old_end + 1 {
-            // Overlaps — merge.
-            current_hunk.old_end = current_hunk.old_end.max(range.1 + context_lines);
-            current_hunk.new_end = current_hunk.new_end.max(range.3 + context_lines);
-        } else {
-            hunks.push(current_hunk);
-            current_hunk = Hunk {
-                old_start: next_old_start,
-                old_end:   range.1 + context_lines,
-                new_start: range.2.saturating_sub(context_lines).max(1),
-                new_end:   range.3 + context_lines,
-            };
-        }
-    }
-    hunks.push(current_hunk);
-
-    hunks
-}
-
-// ---------------------------------------------------------------------------
-// Output: default ed-style
-// ---------------------------------------------------------------------------
-
-fn output_default(
-    edits: &[(Option<usize>, Option<usize>)],
-    old_lines: &[&str],
-    new_lines: &[&str],
-) {
-    // Group into basic change blocks (no context).
-    let mut old_pos = 1usize;
-    let mut new_pos = 1usize;
-    let mut block_old_start = 0usize;
-    let mut block_new_start = 0usize;
-    let mut block_old_lines: Vec<&str> = Vec::new();
-    let mut block_new_lines: Vec<&str> = Vec::new();
-    let mut in_block = false;
-
-    let flush_block = |old_start: usize,
-                       old_end: usize,
-                       new_start: usize,
-                       new_end: usize,
-                       old_block: &[&str],
-                       new_block: &[&str]| {
-        // Range header: format is "n1[,n2]a|d|c n3[,n4]"
-        if old_block.is_empty() {
-            // Pure insertion.
-            write_num(old_start.saturating_sub(1));
-            write_stdout("a");
-            write_range(new_start, new_end);
-        } else if new_block.is_empty() {
-            // Pure deletion.
-            write_range(old_start, old_end);
-            write_stdout("d");
-            write_num(new_start.saturating_sub(1));
-        } else {
-            // Change.
-            write_range(old_start, old_end);
-            write_stdout("c");
-            write_range(new_start, new_end);
-        }
-        write_stdout("\n");
-
-        for line in old_block {
-            write_stdout("< ");
-            write_stdout(line);
-            if !line.ends_with('\n') { write_stdout("\n"); }
-        }
-        if !old_block.is_empty() && !new_block.is_empty() {
-            write_stdout("---\n");
-        }
-        for line in new_block {
-            write_stdout("> ");
-            write_stdout(line);
-            if !line.ends_with('\n') { write_stdout("\n"); }
-        }
-    };
-
-    for &(old_opt, new_opt) in edits {
-        match (old_opt, new_opt) {
-            (Some(oi), Some(_)) => {
-                if in_block {
-                    flush_block(
-                        block_old_start, old_pos - 1,
-                        block_new_start, new_pos - 1,
-                        &block_old_lines, &block_new_lines,
-                    );
-                    block_old_lines.clear();
-                    block_new_lines.clear();
-                    in_block = false;
-                }
-                old_pos += 1;
-                new_pos += 1;
-                let _ = oi;
-            }
-            (Some(oi), None) => {
-                if !in_block {
-                    block_old_start = old_pos;
-                    block_new_start = new_pos;
-                    in_block = true;
-                }
-                block_old_lines.push(old_lines[oi]);
-                old_pos += 1;
-            }
-            (None, Some(ni)) => {
-                if !in_block {
-                    block_old_start = old_pos;
-                    block_new_start = new_pos;
-                    in_block = true;
-                }
-                block_new_lines.push(new_lines[ni]);
-                new_pos += 1;
-            }
-            (None, None) => {}
-        }
-    }
-    if in_block {
-        flush_block(
-            block_old_start, old_pos - 1,
-            block_new_start, new_pos - 1,
-            &block_old_lines, &block_new_lines,
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Output: -e ed script (hunks in reverse order)
-// ---------------------------------------------------------------------------
-
-fn output_ed_script(
-    edits: &[(Option<usize>, Option<usize>)],
-    old_lines: &[&str],
-    new_lines: &[&str],
-) {
-    // Collect change blocks then emit in reverse order.
-    let mut blocks: Vec<(usize, usize, usize, usize, Vec<&str>, Vec<&str>)> = Vec::new();
-    let mut old_pos = 1usize;
-    let mut new_pos = 1usize;
-    let mut block_old_start = 0usize;
-    let mut block_new_start = 0usize;
-    let mut block_old_lines: Vec<&str> = Vec::new();
-    let mut block_new_lines: Vec<&str> = Vec::new();
-    let mut in_block = false;
-
-    for &(old_opt, new_opt) in edits {
-        match (old_opt, new_opt) {
-            (Some(_), Some(_)) => {
-                if in_block {
-                    blocks.push((block_old_start, old_pos - 1, block_new_start, new_pos - 1,
-                                 block_old_lines.clone(), block_new_lines.clone()));
-                    block_old_lines.clear();
-                    block_new_lines.clear();
-                    in_block = false;
-                }
-                old_pos += 1;
-                new_pos += 1;
-            }
-            (Some(oi), None) => {
-                if !in_block {
-                    block_old_start = old_pos;
-                    block_new_start = new_pos;
-                    in_block = true;
-                }
-                block_old_lines.push(old_lines[oi]);
-                old_pos += 1;
-            }
-            (None, Some(ni)) => {
-                if !in_block {
-                    block_old_start = old_pos;
-                    block_new_start = new_pos;
-                    in_block = true;
-                }
-                block_new_lines.push(new_lines[ni]);
-                new_pos += 1;
-            }
-            (None, None) => {}
-        }
-    }
-    if in_block {
-        blocks.push((block_old_start, old_pos - 1, block_new_start, new_pos - 1,
-                     block_old_lines.clone(), block_new_lines.clone()));
-    }
-
-    // Emit in reverse order (so applying the script doesn't shift line numbers).
-    for (old_start, old_end, new_start, _new_end, old_block, new_block) in blocks.iter().rev() {
-        if old_block.is_empty() {
-            // Append after old_start - 1.
-            write_num(old_start.saturating_sub(1));
-            write_stdout("a\n");
-        } else if new_block.is_empty() {
-            write_range(*old_start, *old_end);
-            write_stdout("d\n");
-            continue; // no text body
-        } else {
-            write_range(*old_start, *old_end);
-            write_stdout("c\n");
-        }
-        for line in new_block {
-            // Protect lone '.' lines per POSIX rationale.
-            if *line == "." || line.starts_with('.') {
-                write_stdout("s/^\\./../\n");
-            }
-            write_stdout(line);
-            if !line.ends_with('\n') { write_stdout("\n"); }
-        }
-        write_stdout(".\n");
-        let _ = new_start;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Output: -f reverse ed script (forward order)
-// ---------------------------------------------------------------------------
-
-fn output_reverse_ed_script(
-    edits: &[(Option<usize>, Option<usize>)],
-    old_lines: &[&str],
-    new_lines: &[&str],
-) {
-    let mut old_pos = 1usize;
-    let mut new_pos = 1usize;
-    let mut block_old_start = 0usize;
-    let mut block_new_start = 0usize;
-    let mut block_old_lines: Vec<&str> = Vec::new();
-    let mut block_new_lines: Vec<&str> = Vec::new();
-    let mut in_block = false;
-
-    let emit_block = |old_start: usize,
-                      old_end: usize,
-                      new_start: usize,
-                      new_end: usize,
-                      old_block: &[&str],
-                      new_block: &[&str]| {
-        // -f: command letter comes first, ranges use space separator.
-        if old_block.is_empty() {
-            write_stdout("a");
-            write_num(new_start);
-            if new_end > new_start { write_stdout(" "); write_num(new_end); }
-        } else if new_block.is_empty() {
-            write_stdout("d");
-            write_num(old_start);
-            if old_end > old_start { write_stdout(" "); write_num(old_end); }
-        } else {
-            write_stdout("c");
-            write_num(old_start);
-            if old_end > old_start { write_stdout(" "); write_num(old_end); }
-        }
-        write_stdout("\n");
-        for line in new_block {
-            write_stdout(line);
-            if !line.ends_with('\n') { write_stdout("\n"); }
-        }
-        if !new_block.is_empty() {
-            write_stdout(".\n");
-        }
-        let _ = (new_end, old_end);
-    };
-
-    for &(old_opt, new_opt) in edits {
-        match (old_opt, new_opt) {
-            (Some(_), Some(_)) => {
-                if in_block {
-                    emit_block(block_old_start, old_pos - 1, block_new_start, new_pos - 1,
-                               &block_old_lines, &block_new_lines);
-                    block_old_lines.clear();
-                    block_new_lines.clear();
-                    in_block = false;
-                }
-                old_pos += 1;
-                new_pos += 1;
-            }
-            (Some(oi), None) => {
-                if !in_block { block_old_start = old_pos; block_new_start = new_pos; in_block = true; }
-                block_old_lines.push(old_lines[oi]);
-                old_pos += 1;
-            }
-            (None, Some(ni)) => {
-                if !in_block { block_old_start = old_pos; block_new_start = new_pos; in_block = true; }
-                block_new_lines.push(new_lines[ni]);
-                new_pos += 1;
-            }
-            (None, None) => {}
-        }
-    }
-    if in_block {
-        emit_block(block_old_start, old_pos - 1, block_new_start, new_pos - 1,
-                   &block_old_lines, &block_new_lines);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Output: -c / -C context format
-// ---------------------------------------------------------------------------
-
-fn output_context(
-    edits: &[(Option<usize>, Option<usize>)],
-    old_lines: &[&str],
-    new_lines: &[&str],
-    old_name: &str,
-    new_name: &str,
-    context_lines: usize,
-) {
-    let hunks = group_into_hunks(edits, context_lines);
-    if hunks.is_empty() { return; }
-
-    let old_timestamp = current_timestamp();
-    let new_timestamp = current_timestamp();
-
-    write_stdout("*** ");
-    write_stdout(old_name);
-    write_stdout("\t");
-    write_stdout(&old_timestamp);
-    write_stdout("\n--- ");
-    write_stdout(new_name);
-    write_stdout("\t");
-    write_stdout(&new_timestamp);
-    write_stdout("\n");
-
-    // Build edit classification per-line from the flat edit list.
-    // old_class[i] = true if old line i was changed/deleted.
-    // new_class[j] = true if new line j was changed/inserted.
-    let mut old_changed: Vec<bool> = vec![false; old_lines.len()];
-    let mut new_changed: Vec<bool> = vec![false; new_lines.len()];
-
-    let mut old_pos_track = 0usize;
-    let mut new_pos_track = 0usize;
-    for &(old_opt, new_opt) in edits {
-        match (old_opt, new_opt) {
-            (Some(oi), Some(_)) => { old_pos_track = oi + 1; new_pos_track += 1; }
-            (Some(oi), None)    => { old_changed[oi] = true; old_pos_track = oi + 1; }
-            (None, Some(ni))    => { new_changed[ni] = true; new_pos_track = ni + 1; }
-            (None, None)        => {}
-        }
-        let _ = (old_pos_track, new_pos_track);
-    }
-
-    for hunk in &hunks {
-        write_stdout("***************\n");
-
-        // Old-side header.
-        let old_hunk_start = hunk.old_start;
-        let old_hunk_end   = hunk.old_end.min(old_lines.len());
-        if old_hunk_start == old_hunk_end {
-            write_stdout("*** ");
-            write_num(old_hunk_end);
-            write_stdout(" ****\n");
-        } else {
-            write_stdout("*** ");
-            write_num(old_hunk_start);
-            write_stdout(",");
-            write_num(old_hunk_end);
-            write_stdout(" ****\n");
-        }
-
-        // Old-side lines — only emit if there are any changes in this hunk.
-        let old_has_changes = (old_hunk_start..=old_hunk_end)
-            .any(|n| n >= 1 && n <= old_lines.len() && old_changed[n - 1]);
-        if old_has_changes {
-            for line_number in old_hunk_start..=old_hunk_end {
-                if line_number < 1 || line_number > old_lines.len() { continue; }
-                let line = old_lines[line_number - 1];
-                if old_changed[line_number - 1] {
-                    write_stdout("- ");
-                } else {
-                    write_stdout("  ");
-                }
-                write_stdout(line);
-                if !line.ends_with('\n') { write_stdout("\n"); }
-            }
-        }
-
-        // New-side header.
-        let new_hunk_start = hunk.new_start;
-        let new_hunk_end   = hunk.new_end.min(new_lines.len());
-        if new_hunk_start == new_hunk_end {
-            write_stdout("--- ");
-            write_num(new_hunk_end);
-            write_stdout(" ----\n");
-        } else {
-            write_stdout("--- ");
-            write_num(new_hunk_start);
-            write_stdout(",");
-            write_num(new_hunk_end);
-            write_stdout(" ----\n");
-        }
-
-        // New-side lines — only emit if there are any changes in this hunk.
-        let new_has_changes = (new_hunk_start..=new_hunk_end)
-            .any(|n| n >= 1 && n <= new_lines.len() && new_changed[n - 1]);
-        if new_has_changes {
-            for line_number in new_hunk_start..=new_hunk_end {
-                if line_number < 1 || line_number > new_lines.len() { continue; }
-                let line = new_lines[line_number - 1];
-                if new_changed[line_number - 1] {
-                    write_stdout("+ ");
-                } else {
-                    write_stdout("  ");
-                }
-                write_stdout(line);
-                if !line.ends_with('\n') { write_stdout("\n"); }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Output: -u / -U unified format
-// ---------------------------------------------------------------------------
-
-fn output_unified(
-    edits: &[(Option<usize>, Option<usize>)],
-    old_lines: &[&str],
-    new_lines: &[&str],
-    old_name: &str,
-    new_name: &str,
-    context_lines: usize,
-) {
-    let hunks = group_into_hunks(edits, context_lines);
-    if hunks.is_empty() { return; }
-
-    let old_timestamp = current_timestamp();
-    let new_timestamp = current_timestamp();
-
-    write_stdout("--- ");
-    write_stdout(old_name);
-    write_stdout("\t");
-    write_stdout(&old_timestamp);
-    write_stdout("\n+++ ");
-    write_stdout(new_name);
-    write_stdout("\t");
-    write_stdout(&new_timestamp);
-    write_stdout("\n");
-
-    // Build change classification per line.
-    let mut old_changed: Vec<bool> = vec![false; old_lines.len()];
-    let mut new_changed: Vec<bool> = vec![false; new_lines.len()];
-    for &(old_opt, new_opt) in edits {
-        match (old_opt, new_opt) {
-            (Some(oi), None) => old_changed[oi] = true,
-            (None, Some(ni)) => new_changed[ni] = true,
-            _ => {}
-        }
-    }
-
-    // For each hunk, walk both sides simultaneously using the edit list.
-    // We rebuild a per-hunk edit list from the global one for simplicity.
-    for hunk in &hunks {
-        let old_start = hunk.old_start;
-        let old_end   = hunk.old_end.min(old_lines.len());
-        let new_start = hunk.new_start;
-        let new_end   = hunk.new_end.min(new_lines.len());
-
-        let old_count = if old_end >= old_start { old_end - old_start + 1 } else { 0 };
-        let new_count = if new_end >= new_start { new_end - new_start + 1 } else { 0 };
-
-        // @@ header: POSIX uses %1d (no zero-padding, allows leading spaces).
-        write_stdout("@@ -");
-        write_num(old_start);
-        write_stdout(",");
-        write_num(old_count);
-        write_stdout(" +");
-        write_num(new_start);
-        write_stdout(",");
-        write_num(new_count);
-        write_stdout(" @@\n");
-
-        // Emit unified hunk body.
-        // Strategy: walk old_start..old_end emitting context/deleted lines,
-        // interleaving inserted new lines when old_changed transitions.
-        let mut new_cursor = new_start;
-
-        for old_line_number in old_start..=old_end {
-            if old_line_number < 1 || old_line_number > old_lines.len() { break; }
-            let old_line = old_lines[old_line_number - 1];
-
-            if old_changed[old_line_number - 1] {
-                // Emit any new lines that precede this deletion.
-                while new_cursor <= new_end
-                    && new_cursor >= 1
-                    && new_cursor <= new_lines.len()
-                    && new_changed[new_cursor - 1]
-                {
-                    write_stdout("+");
-                    write_stdout(new_lines[new_cursor - 1]);
-                    if !new_lines[new_cursor - 1].ends_with('\n') { write_stdout("\n"); }
-                    new_cursor += 1;
-                }
-                write_stdout("-");
-                write_stdout(old_line);
-                if !old_line.ends_with('\n') { write_stdout("\n"); }
-            } else {
-                // Context line — advance new_cursor past any pending insertions.
-                while new_cursor <= new_end
-                    && new_cursor >= 1
-                    && new_cursor <= new_lines.len()
-                    && new_changed[new_cursor - 1]
-                {
-                    write_stdout("+");
-                    write_stdout(new_lines[new_cursor - 1]);
-                    if !new_lines[new_cursor - 1].ends_with('\n') { write_stdout("\n"); }
-                    new_cursor += 1;
-                }
-                write_stdout(" ");
-                write_stdout(old_line);
-                if !old_line.ends_with('\n') { write_stdout("\n"); }
-                new_cursor += 1;
-            }
-        }
-
-        // Emit any trailing insertions.
-        while new_cursor <= new_end
-            && new_cursor >= 1
-            && new_cursor <= new_lines.len()
-        {
-            if new_changed[new_cursor - 1] {
-                write_stdout("+");
-                write_stdout(new_lines[new_cursor - 1]);
-                if !new_lines[new_cursor - 1].ends_with('\n') { write_stdout("\n"); }
-            }
-            new_cursor += 1;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Whitespace comparison helper
-// ---------------------------------------------------------------------------
-
-fn lines_equal(a: &str, b: &str, ignore_whitespace: bool) -> bool {
-    if !ignore_whitespace {
-        return a == b;
-    }
-    // POSIX -b: trailing whitespace ignored; internal whitespace runs collapsed.
-    let a_trimmed = a.trim_end();
-    let b_trimmed = b.trim_end();
-    let mut a_words = a_trimmed.split_whitespace();
-    let mut b_words = b_trimmed.split_whitespace();
-    loop {
-        match (a_words.next(), b_words.next()) {
-            (None, None)                => return true,
-            (Some(x), Some(y)) if x == y => continue,
-            _                           => return false,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Timestamp formatting for -c/-u headers
-// ---------------------------------------------------------------------------
-
-fn current_timestamp() -> String {
-    let system_time = SystemTime::now();
-    let unix_seconds = system_time.unix_timestamp();
-    let datetime = DateTime::from_unix(unix_seconds, 0);
-
-    let mut output = String::new();
-    push_padded_u32(&mut output, datetime.year as u32, 4);
-    output.push('-');
-    push_padded_u32(&mut output, datetime.month as u32, 2);
-    output.push('-');
-    push_padded_u32(&mut output, datetime.day as u32, 2);
-    output.push(' ');
-    push_padded_u32(&mut output, datetime.hour as u32, 2);
-    output.push(':');
-    push_padded_u32(&mut output, datetime.minute as u32, 2);
-    output.push(':');
-    push_padded_u32(&mut output, datetime.second as u32, 2);
-    output.push_str(".000000000 +0000");
-    output
-}
-
-fn push_padded_u32(target: &mut String, value: u32, width: usize) {
-    let mut buffer = [b'0'; 10];
-    let mut pos = 10usize;
-    let mut remaining = value;
-    if remaining == 0 {
-        pos -= 1;
-        buffer[pos] = b'0';
-    } else {
-        while remaining > 0 {
-            pos -= 1;
-            buffer[pos] = b'0' + (remaining % 10) as u8;
-            remaining /= 10;
-        }
-    }
-    let digit_count = 10 - pos;
-    for _ in digit_count..width {
-        target.push('0');
-    }
-    for &byte in &buffer[pos..] {
-        target.push(byte as char);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Number formatting helpers
-// ---------------------------------------------------------------------------
-
-/// Write a usize as decimal to stdout.
-fn write_num(value: usize) {
-    let mut buffer = [0u8; 24];
-    let mut pos = 24usize;
-    let mut remaining = value;
-    if remaining == 0 {
-        pos -= 1;
-        buffer[pos] = b'0';
-    } else {
-        while remaining > 0 {
-            pos -= 1;
-            buffer[pos] = b'0' + (remaining % 10) as u8;
-            remaining /= 10;
-        }
-    }
-    let slice = unsafe { core::str::from_utf8_unchecked(&buffer[pos..]) };
-    write_stdout(slice);
-}
-
-/// Write a range "n" or "n1,n2".
-fn write_range(start: usize, end: usize) {
-    write_num(start);
-    if end > start {
-        write_stdout(",");
-        write_num(end);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Recursive directory diff (-r)
-// ---------------------------------------------------------------------------
-
-/// Compare two directories recursively.
-/// Returns true if any differences were found.
-fn diff_directories(
-    old_dir: &str,
-    new_dir: &str,
-    options: &Options,
-    had_diff: &mut bool,
-) {
-    // Ensure paths end with '/' for concatenation.
-    let old_prefix: String = if old_dir.ends_with('/') {
-        String::from(old_dir)
-    } else {
-        let mut s = String::from(old_dir);
-        s.push('/');
-        s
-    };
-    let new_prefix: String = if new_dir.ends_with('/') {
-        String::from(new_dir)
-    } else {
-        let mut s = String::from(new_dir);
-        s.push('/');
-        s
-    };
-
-    let mut old_entries = read_dir(&old_prefix);
-    let mut new_entries = read_dir(&new_prefix);
-
-    old_entries.sort_unstable();
-    new_entries.sort_unstable();
-
-    let mut old_index = 0usize;
-    let mut new_index = 0usize;
-
-    while old_index < old_entries.len() || new_index < new_entries.len() {
-        let old_name = old_entries.get(old_index).map(|s| s.as_str());
-        let new_name = new_entries.get(new_index).map(|s| s.as_str());
-
-        match (old_name, new_name) {
-            (Some(old), Some(new)) if old == new => {
-                // Entry exists in both — compare.
-                let mut old_path = old_prefix.clone();
-                old_path.push_str(old);
-                let mut new_path = new_prefix.clone();
-                new_path.push_str(new);
-
-                // Try to read as directory first (read_dir returns non-empty).
-                let old_is_dir = !read_dir(&{
-                    let mut p = old_path.clone(); p.push('/'); p
-                }).is_empty() || old_path.ends_with('/');
-
-                // Attempt to open as file; if it fails treat as directory.
-                match open_file(&old_path) {
-                    Ok(fd) => {
-                        raw::raw_close(fd);
-                        // It's a file — diff it.
-                        diff_two_files(&old_path, &new_path, options, had_diff);
+            output.extend_from_slice(format!("***************\n*** {} ****\n", line_range(old_start, old_end - old_start, ",")).as_bytes());
+            // Each side is listed only when the hunk changes it.
+            if hunk.iter().any(|change| change.old_count > 0) {
+                let mut position = old_start;
+                for change in hunk {
+                    for line in &old[position..change.old_start] {
+                        push_line(output, "  ", line);
                     }
-                    Err(_) => {
-                        // Likely a directory — recurse.
-                        if options.recursive {
-                            write_stdout("Common subdirectories: ");
-                            write_stdout(&old_path);
-                            write_stdout(" and ");
-                            write_stdout(&new_path);
-                            write_stdout("\n");
-                            diff_directories(&old_path, &new_path, options, had_diff);
-                        }
+                    for line in &old[change.old_start..change.old_start + change.old_count] {
+                        push_line(output, if change.new_count > 0 { "! " } else { "- " }, line);
                     }
+                    position = change.old_start + change.old_count;
                 }
-                let _ = old_is_dir;
-                old_index += 1;
-                new_index += 1;
+                for line in &old[position..old_end] {
+                    push_line(output, "  ", line);
+                }
             }
-            (Some(old), Some(new)) if old < new => {
-                // Entry only in old dir.
-                write_stdout("Only in ");
-                write_stdout(&old_prefix);
-                write_stdout(": ");
-                write_stdout(old);
-                write_stdout("\n");
-                *had_diff = true;
-                old_index += 1;
+            output.extend_from_slice(format!("--- {} ----\n", line_range(new_start, new_end - new_start, ",")).as_bytes());
+            if hunk.iter().any(|change| change.new_count > 0) {
+                let mut position = new_start;
+                for change in hunk {
+                    for line in &new[position..change.new_start] {
+                        push_line(output, "  ", line);
+                    }
+                    for line in &new[change.new_start..change.new_start + change.new_count] {
+                        push_line(output, if change.old_count > 0 { "! " } else { "+ " }, line);
+                    }
+                    position = change.new_start + change.new_count;
+                }
+                for line in &new[position..new_end] {
+                    push_line(output, "  ", line);
+                }
             }
-            (Some(_), Some(_)) => {
-                // Entry only in new dir.
-                write_stdout("Only in ");
-                write_stdout(&new_prefix);
-                write_stdout(": ");
-                write_stdout(new_name.unwrap());
-                write_stdout("\n");
-                *had_diff = true;
-                new_index += 1;
-            }
-            (Some(old), None) => {
-                write_stdout("Only in ");
-                write_stdout(&old_prefix);
-                write_stdout(": ");
-                write_stdout(old);
-                write_stdout("\n");
-                *had_diff = true;
-                old_index += 1;
-            }
-            (None, Some(new)) => {
-                write_stdout("Only in ");
-                write_stdout(&new_prefix);
-                write_stdout(": ");
-                write_stdout(new);
-                write_stdout("\n");
-                *had_diff = true;
-                new_index += 1;
-            }
-            (None, None) => break,
         }
-    }
-}
-
-/// Diff two regular files, emitting output according to options.
-/// Updates `had_diff` if differences are found.
-fn diff_two_files(
-    old_path: &str,
-    new_path: &str,
-    options: &Options,
-    had_diff: &mut bool,
-) {
-    let old_data = match open_file(old_path) {
-        Ok(fd) => { let d = read_fd_to_end(fd); raw::raw_close(fd); d }
-        Err(errno) => {
-            write_stderr("diff: ");
-            write_stderr(old_path);
-            write_stderr(": ");
-            write_stderr(coreutils::strerror(errno));
-            write_stderr("\n");
-            return;
-        }
-    };
-    let new_data = match open_file(new_path) {
-        Ok(fd) => { let d = read_fd_to_end(fd); raw::raw_close(fd); d }
-        Err(errno) => {
-            write_stderr("diff: ");
-            write_stderr(new_path);
-            write_stderr(": ");
-            write_stderr(coreutils::strerror(errno));
-            write_stderr("\n");
-            return;
-        }
-    };
-
-    let old_lines: Vec<&str> = split_lines(&old_data);
-    let new_lines: Vec<&str> = split_lines(&new_data);
-    let edits = myers_diff(&old_lines, &new_lines, options.ignore_whitespace);
-    let has_differences = edits.iter().any(|&(o, n)| o.is_none() || n.is_none());
-
-    if !has_differences { return; }
-    *had_diff = true;
-
-    // POSIX: "diff %s %s %s\n" header when comparing within -r.
-    write_stdout("diff ");
-    match options.format {
-        OutputFormat::Context  => write_stdout("-c "),
-        OutputFormat::Unified  => write_stdout("-u "),
-        OutputFormat::EdScript => write_stdout("-e "),
-        OutputFormat::ReverseEdScript => write_stdout("-f "),
-        OutputFormat::Default  => {}
-    }
-    write_stdout(old_path);
-    write_stdout(" ");
-    write_stdout(new_path);
-    write_stdout("\n");
-
-    emit_diff(&edits, &old_lines, &new_lines, old_path, new_path, options);
-}
-
-/// Emit the diff output for a computed edit list.
-fn emit_diff(
-    edits: &[(Option<usize>, Option<usize>)],
-    old_lines: &[&str],
-    new_lines: &[&str],
-    old_name: &str,
-    new_name: &str,
-    options: &Options,
-) {
-    match options.format {
-        OutputFormat::Default         => output_default(edits, old_lines, new_lines),
-        OutputFormat::EdScript        => output_ed_script(edits, old_lines, new_lines),
-        OutputFormat::ReverseEdScript => output_reverse_ed_script(edits, old_lines, new_lines),
-        OutputFormat::Context         => output_context(edits, old_lines, new_lines, old_name, new_name, options.context_lines),
-        OutputFormat::Unified         => output_unified(edits, old_lines, new_lines, old_name, new_name, options.context_lines),
+        first = last + 1;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Entry point
+// Files and directories
 // ---------------------------------------------------------------------------
+
+/// Exit status so far: errors outrank differences.
+struct Outcome(i32);
+
+impl Outcome {
+    fn raise(&mut self, status: i32) {
+        self.0 = self.0.max(status);
+    }
+}
+
+fn compare_files(old_path: &str, new_path: &str, options: &Options, nested: bool, outcome: &mut Outcome) {
+    let mut read = |path: &str| {
+        read_input(path).map_err(|errno| {
+            write_error("diff", path, errno);
+            outcome.raise(2);
+        })
+    };
+    let (old_data, new_data) = match (read(old_path), read(new_path)) {
+        (Ok(old_data), Ok(new_data)) => (old_data, new_data),
+        _ => return,
+    };
+    let old: Vec<&[u8]> = old_data.split_inclusive(|&byte| byte == b'\n').collect();
+    let new: Vec<&[u8]> = new_data.split_inclusive(|&byte| byte == b'\n').collect();
+    let changes = if options.ignore_whitespace {
+        let old_keys: Vec<Vec<u8>> = old.iter().map(|line| normalized(line)).collect();
+        let new_keys: Vec<Vec<u8>> = new.iter().map(|line| normalized(line)).collect();
+        let old_keys: Vec<&[u8]> = old_keys.iter().map(|key| key.as_slice()).collect();
+        let new_keys: Vec<&[u8]> = new_keys.iter().map(|key| key.as_slice()).collect();
+        compare_lines(&old_keys, &new_keys)
+    } else {
+        compare_lines(&old, &new)
+    };
+    if changes.is_empty() {
+        return;
+    }
+    outcome.raise(1);
+
+    let mut output: Vec<u8> = Vec::new();
+    if nested {
+        let option = match options.format {
+            Format::Normal => "",
+            Format::EdScript => "-e ",
+            Format::ReverseEdScript => "-f ",
+            Format::Context => "-c ",
+            Format::Unified => "-u ",
+        };
+        let recursive = if options.recursive { "-r " } else { "" };
+        output.extend_from_slice(format!("diff {}{}{} {}\n", option, recursive, old_path, new_path).as_bytes());
+    }
+    match options.format {
+        Format::Normal => write_normal(&changes, &old, &new, &mut output),
+        Format::EdScript => write_ed_script(&changes, &new, false, &mut output),
+        Format::ReverseEdScript => write_ed_script(&changes, &new, true, &mut output),
+        Format::Context | Format::Unified => write_with_context(&changes, &old, &new, (old_path, new_path), options, &mut output),
+    }
+    write_bytes_stdout(&output);
+}
+
+fn is_directory(path: &str) -> bool {
+    path != "-" && target_status(path).map_or(false, |status| status.is_directory())
+}
+
+fn compare_directories(old_directory: &str, new_directory: &str, options: &Options, outcome: &mut Outcome) {
+    let mut entries = |directory: &str| {
+        directory_entries(directory).unwrap_or_else(|errno| {
+            write_error("diff", directory, errno);
+            outcome.raise(2);
+            Vec::new()
+        })
+    };
+    let (old_names, new_names) = (entries(old_directory), entries(new_directory));
+    let mut names: Vec<&String> = old_names.iter().chain(new_names.iter()).collect();
+    names.sort_unstable();
+    names.dedup();
+    for name in names {
+        let (in_old, in_new) = (old_names.binary_search(name).is_ok(), new_names.binary_search(name).is_ok());
+        if !in_old || !in_new {
+            let directory = if in_old { old_directory } else { new_directory };
+            write_stdout(&format!("Only in {}: {}\n", directory, name));
+            outcome.raise(1);
+            continue;
+        }
+        let (old_path, new_path) = (join_path(old_directory, name), join_path(new_directory, name));
+        match (is_directory(&old_path), is_directory(&new_path)) {
+            (true, true) if options.recursive => compare_directories(&old_path, &new_path, options, outcome),
+            (true, true) => write_stdout(&format!("Common subdirectories: {} and {}\n", old_path, new_path)),
+            (false, false) => compare_files(&old_path, &new_path, options, true, outcome),
+            (old_is_directory, _) => {
+                let kinds = if old_is_directory { ("a directory", "a regular file") } else { ("a regular file", "a directory") };
+                write_stdout(&format!("File {} is {} while file {} is {}\n", old_path, kinds.0, new_path, kinds.1));
+                outcome.raise(1);
+            }
+        }
+    }
+}
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
     let arguments = args();
-
-    if arguments.len() < 2 {
-        write_stderr("diff: requires exactly two file operands\n");
+    let (flags, operands) = parse_options("diff", &arguments, "bcefruC:U:", USAGE, 2);
+    let mut options = Options { format: Format::Normal, context_lines: 3, ignore_whitespace: false, recursive: false };
+    for (flag, value) in flags {
+        match flag {
+            'b' => options.ignore_whitespace = true,
+            'r' => options.recursive = true,
+            'e' => options.format = Format::EdScript,
+            'f' => options.format = Format::ReverseEdScript,
+            _ => {
+                options.format = if flag == 'c' || flag == 'C' { Format::Context } else { Format::Unified };
+                options.context_lines = if flag.is_ascii_uppercase() {
+                    value.parse::<usize>().unwrap_or_else(|_| {
+                        write_stderr(&format!("diff: invalid context length '{}'\n", value));
+                        raw::raw_exit(2)
+                    })
+                } else {
+                    3
+                };
+            }
+        }
+    }
+    if operands.len() != 2 {
+        write_stderr(&format!("{}\n", USAGE));
         raw::raw_exit(2);
     }
 
-    let (options, old_name, new_name) = parse_options(&arguments[1..]);
-
-    // ---------------------------------------------------------------------------
-    // Recursive directory mode (-r).
-    // ---------------------------------------------------------------------------
-    if options.recursive {
-        let mut had_diff = false;
-        diff_directories(old_name, new_name, &options, &mut had_diff);
-        raw::raw_exit(if had_diff { 1 } else { 0 });
+    let (old_path, new_path) = (operands[0], operands[1]);
+    let mut outcome = Outcome(0);
+    match (is_directory(old_path), is_directory(new_path)) {
+        (true, true) => compare_directories(old_path, new_path, &options, &mut outcome),
+        // POSIX: a directory operand stands for the file of the same name in it.
+        (true, false) => compare_files(&join_path(old_path, base_name(new_path)), new_path, &options, false, &mut outcome),
+        (false, true) => compare_files(old_path, &join_path(new_path, base_name(old_path)), &options, false, &mut outcome),
+        (false, false) => compare_files(old_path, new_path, &options, false, &mut outcome),
     }
-
-    // ---------------------------------------------------------------------------
-    // Single-file mode.
-    // ---------------------------------------------------------------------------
-    let old_data = if old_name == "-" {
-        read_stdin_to_end()
-    } else {
-        match open_file(old_name) {
-            Ok(fd) => {
-                let data = read_fd_to_end(fd);
-                raw::raw_close(fd);
-                data
-            }
-            Err(_) => {
-                write_stderr("diff: ");
-                write_stderr(old_name);
-                write_stderr(": No such file or directory\n");
-                raw::raw_exit(2);
-            }
-        }
-    };
-
-    let new_data = if new_name == "-" {
-        read_stdin_to_end()
-    } else {
-        match open_file(new_name) {
-            Ok(fd) => {
-                let data = read_fd_to_end(fd);
-                raw::raw_close(fd);
-                data
-            }
-            Err(_) => {
-                write_stderr("diff: ");
-                write_stderr(new_name);
-                write_stderr(": No such file or directory\n");
-                raw::raw_exit(2);
-            }
-        }
-    };
-
-    let old_lines: Vec<&str> = split_lines(&old_data);
-    let new_lines: Vec<&str> = split_lines(&new_data);
-    let edits = myers_diff(&old_lines, &new_lines, options.ignore_whitespace);
-    let has_differences = edits.iter().any(|&(o, n)| o.is_none() || n.is_none());
-
-    if !has_differences {
-        raw::raw_exit(0);
-    }
-
-    emit_diff(&edits, &old_lines, &new_lines, old_name, new_name, &options);
-    raw::raw_exit(1)
-}
-
-/// Split bytes into lines, keeping the trailing '\n' in each line.
-/// The last line is included even if it has no trailing newline.
-fn split_lines(data: &[u8]) -> Vec<&str> {
-    let mut lines: Vec<&str> = Vec::new();
-    let mut start = 0usize;
-    for (index, &byte) in data.iter().enumerate() {
-        if byte == b'\n' {
-            if let Ok(s) = core::str::from_utf8(&data[start..=index]) {
-                lines.push(s);
-            }
-            start = index + 1;
-        }
-    }
-    if start < data.len() {
-        if let Ok(s) = core::str::from_utf8(&data[start..]) {
-            lines.push(s);
-        }
-    }
-    lines
+    raw::raw_exit(outcome.0)
 }
 
 #[panic_handler]

@@ -5,8 +5,10 @@
 //
 // Usage: su [username]   (default: "system")
 //
-// Written WITHOUT alloc — only stack buffers and raw syscalls.
-// The userspace heap allocator has issues in setuid binaries.
+// The shadow password field is "$5b$<salt>$<hex>": <hex> is the lowercase
+// hex of D(PASSWORD_ROUNDS), where D(1) = SHA-256(salt || password) and
+// D(n) = SHA-256(D(n-1) || password). "*" or "!" locks the account; any
+// other field never matches.
 
 #![no_std]
 #![no_main]
@@ -14,6 +16,12 @@ extern crate coreutils;
 
 use bazzulto_system::raw;
 use bazzulto_system::environment::{Environment, SpecialFile};
+
+#[allow(dead_code)]
+#[path = "../../../../../kernel/src/crypto/sha256.rs"]
+mod sha256;
+
+const PASSWORD_ROUNDS: usize = 5000;
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *const u8) -> ! {
@@ -34,7 +42,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
     let mut shell_buf = [0u8; 128];
     let mut shell_len: usize = 0;
     if !resolve_user_from_passwd(target_user, &mut target_uid, &mut target_gid, &mut shell_buf, &mut shell_len) {
-        raw::raw_write(1, b"su: unknown user\n".as_ptr(), 17);
+        raw::raw_write(2, b"su: unknown user\n".as_ptr(), 17);
         raw::raw_exit(1);
     }
 
@@ -44,12 +52,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
         let mut expected_hash = [0u8; 128];
         let mut hash_len: usize = 0;
         if !read_shadow_hash(target_user, &mut expected_hash, &mut hash_len) {
-            raw::raw_write(1, b"su: authentication failure\n".as_ptr(), 27);
+            raw::raw_write(2, b"su: authentication failure\n".as_ptr(), 27);
             raw::raw_exit(1);
         }
         // Locked account (* or !)
         if hash_len == 1 && (expected_hash[0] == b'*' || expected_hash[0] == b'!') {
-            raw::raw_write(1, b"su: account locked\n".as_ptr(), 19);
+            raw::raw_write(2, b"su: account locked\n".as_ptr(), 19);
             raw::raw_exit(1);
         }
 
@@ -91,8 +99,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
         raw::raw_tcsetattr(0, 0, saved_termios.as_ptr());
         raw::raw_write(1, b"\n".as_ptr(), 1);
 
-        if input_len != hash_len || input[..input_len] != expected_hash[..hash_len] {
-            raw::raw_write(1, b"\nsu: authentication failure\n".as_ptr(), 28);
+        if !password_matches(&expected_hash[..hash_len], &input[..input_len]) {
+            raw::raw_write(2, b"\nsu: authentication failure\n".as_ptr(), 28);
             raw::raw_exit(1);
         }
     }
@@ -103,7 +111,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
     // properly resumes when the user types `exit`.
     let pid = raw::raw_fork();
     if pid < 0 {
-        raw::raw_write(1, b"su: fork failed\n".as_ptr(), 16);
+        raw::raw_write(2, b"su: fork failed\n".as_ptr(), 16);
         raw::raw_exit(1);
     }
     if pid == 0 {
@@ -113,14 +121,14 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
         let argv_exec: [*const u8; 1] = [core::ptr::null()];
         let envp_exec: [*const u8; 1] = [core::ptr::null()];
         raw::raw_exec(shell_buf.as_ptr(), argv_exec.as_ptr(), envp_exec.as_ptr());
-        raw::raw_write(1, b"su: exec failed\n".as_ptr(), 16);
+        raw::raw_write(2, b"su: exec failed\n".as_ptr(), 16);
         raw::raw_exit(1);
     }
     // Parent (su): wait for the child shell to exit.
     let mut status: i32 = 0;
     raw::raw_wait(pid as i32, &mut status, 0);
-    // Child exited — su exits too, returning control to the original shell.
-    raw::raw_exit(0)
+    // Child exited — su exits with its status, returning control to the original shell.
+    raw::raw_exit((status >> 8) & 0xFF)
 }
 
 /// Read /system/config/passwd and find the line matching `username`.
@@ -132,20 +140,12 @@ fn resolve_user_from_passwd(
     shell: &mut [u8; 128],
     shell_len: &mut usize,
 ) -> bool {
-    let path = Environment::get_special_file(SpecialFile::Passwd);
-    let mut path_buf = [0u8; 64];
-    let plen = path.len().min(63);
-    path_buf[..plen].copy_from_slice(&path.as_bytes()[..plen]);
-
-    let fd = raw::raw_open(path_buf.as_ptr(), 0, 0);
-    if fd < 0 { return false; }
-    let mut buf = [0u8; 1024];
-    let n = raw::raw_read(fd as i32, buf.as_mut_ptr(), buf.len());
-    raw::raw_close(fd as i32);
-    if n <= 0 { return false; }
+    let content = match coreutils::read_file(Environment::get_special_file(SpecialFile::Passwd)) {
+        Ok(content) => content,
+        Err(_) => return false,
+    };
 
     // Parse: name:x:uid:gid:gecos:home:shell
-    let content = &buf[..n as usize];
     let mut start = 0;
     while start < content.len() {
         let end = content[start..].iter().position(|&b| b == b'\n')
@@ -180,19 +180,11 @@ fn resolve_user_from_passwd(
 
 /// Read /system/config/shadow and find the hash for `username`.
 fn read_shadow_hash(username: &[u8], hash: &mut [u8; 128], hash_len: &mut usize) -> bool {
-    let path = Environment::get_special_file(SpecialFile::Shadow);
-    let mut path_buf = [0u8; 64];
-    let plen = path.len().min(63);
-    path_buf[..plen].copy_from_slice(&path.as_bytes()[..plen]);
+    let content = match coreutils::read_file(Environment::get_special_file(SpecialFile::Shadow)) {
+        Ok(content) => content,
+        Err(_) => return false,
+    };
 
-    let fd = raw::raw_open(path_buf.as_ptr(), 0, 0);
-    if fd < 0 { return false; }
-    let mut buf = [0u8; 1024];
-    let n = raw::raw_read(fd as i32, buf.as_mut_ptr(), buf.len());
-    raw::raw_close(fd as i32);
-    if n <= 0 { return false; }
-
-    let content = &buf[..n as usize];
     let mut start = 0;
     while start < content.len() {
         let end = content[start..].iter().position(|&b| b == b'\n')
@@ -217,6 +209,24 @@ fn read_shadow_hash(username: &[u8], hash: &mut [u8; 128], hash_len: &mut usize)
         return true;
     }
     false
+}
+
+fn password_matches(field: &[u8], password: &[u8]) -> bool {
+    let Some(salt_and_hex) = field.strip_prefix(b"$5b$") else { return false };
+    let Some(separator) = salt_and_hex.iter().rposition(|&b| b == b'$') else { return false };
+    let (salt, expected_hex) = (&salt_and_hex[..separator], &salt_and_hex[separator + 1..]);
+    if expected_hex.len() != 64 { return false; }
+    let mut digest = [0u8; 32];
+    for round in 0..PASSWORD_ROUNDS {
+        let mut hasher = sha256::Sha256::new();
+        hasher.update(if round == 0 { salt } else { &digest });
+        hasher.update(password);
+        digest = hasher.finalize();
+    }
+    let mut actual_hex = [0u8; 64];
+    sha256::hex_digest(&digest, &mut actual_hex);
+    // Constant time: the comparison does not stop at the first mismatch.
+    actual_hex.iter().zip(expected_hex).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
 }
 
 fn parse_u32(bytes: &[u8]) -> u32 {

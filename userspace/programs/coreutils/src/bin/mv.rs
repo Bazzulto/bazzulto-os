@@ -1,50 +1,57 @@
+// POSIX — mv source target | mv source... directory
+//
+// Rename files and directories. A regular file is copied and removed when
+// the target is on another filesystem.
+
 #![no_std]
 #![no_main]
 extern crate alloc;
 extern crate coreutils;
 
+use alloc::string::String;
 use bazzulto_system::raw;
-use coreutils::{args, read_file_or_stdin, write_stderr, die};
+use coreutils::{args, base_name, c_path, copy_file, die, join_path, parse_options, target_status, write_error};
+
+const USAGE: &str = "usage: mv source... target";
+const EXDEV: i64 = -18;
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *const u8) -> ! {
     bazzulto_system::init_with_args_envp(argc, argv, envp);
     let arguments = args();
-    if arguments.len() < 3 {
-        die("usage: mv <source> <destination>");
+    let (_, operands) = parse_options("mv", &arguments, "", USAGE, 1);
+    if operands.len() < 2 {
+        die(USAGE);
     }
-    let source = &arguments[1];
-    let destination = &arguments[2];
-
-    let data = match read_file_or_stdin(Some(source)) {
-        Ok(d) => d,
-        Err(_) => {
-            write_stderr("mv: cannot read '");
-            write_stderr(source);
-            write_stderr("'\n");
-            raw::raw_exit(1)
-        }
-    };
-
-    let mut destination_buf = [0u8; 512];
-    let destination_len = destination.len().min(511);
-    destination_buf[..destination_len].copy_from_slice(&destination.as_bytes()[..destination_len]);
-    let destination_fd = raw::raw_creat(destination_buf.as_ptr(), 0o644);
-    if destination_fd < 0 {
-        write_stderr("mv: cannot create '");
-        write_stderr(destination);
-        write_stderr("'\n");
+    let (target, sources) = operands.split_last().unwrap_or_else(|| die(USAGE));
+    let target_is_directory = target_status(target).map(|status| status.is_directory()).unwrap_or(false);
+    if sources.len() > 1 && !target_is_directory {
+        write_error("mv", target, -20);
         raw::raw_exit(1);
     }
-    raw::raw_write(destination_fd as i32, data.as_ptr(), data.len());
-    raw::raw_close(destination_fd as i32);
 
-    // Remove the source after successful copy.
-    let mut source_buf = [0u8; 512];
-    let source_len = source.len().min(511);
-    source_buf[..source_len].copy_from_slice(&source.as_bytes()[..source_len]);
-    raw::raw_unlink(source_buf.as_ptr());
-    raw::raw_exit(0)
+    let mut exit_code = 0;
+    for source in sources {
+        let destination = if target_is_directory { join_path(target, base_name(source)) } else { String::from(*target) };
+        let mut failure = match raw::raw_rename(c_path(source).as_ptr(), c_path(&destination).as_ptr()) {
+            0 => None,
+            errno => Some((*source, errno)),
+        };
+        if matches!(failure, Some((_, EXDEV))) {
+            failure = match copy_file(source, &destination) {
+                Ok(()) => match raw::raw_unlink(c_path(source).as_ptr()) {
+                    0 => None,
+                    errno => Some((*source, errno)),
+                },
+                Err(failure) => Some(failure),
+            };
+        }
+        if let Some((path, errno)) = failure {
+            write_error("mv", path, errno);
+            exit_code = 1;
+        }
+    }
+    raw::raw_exit(exit_code)
 }
 
 #[panic_handler]
