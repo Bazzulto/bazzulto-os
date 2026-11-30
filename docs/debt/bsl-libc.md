@@ -10,8 +10,8 @@ What counts as debt, and how to add an item: [README](README.md).
 - Where: `userspace/libraries/bsl/Bazzulto.System/src/raw.rs` (for example `raw_open(name: *const u8, ...)`).
 - Limitation: the functions are not `unsafe fn`, yet the caller answers for pointer validity as if they were.
 - Impact: safe Rust code can pass a dangling pointer to the kernel without an `unsafe` block.
-- Fix: mark them `unsafe fn` (about 700 call sites in `userspace/`), or keep `raw` provisional and out of the frozen API.
-- Issue: bz-xj2.
+- Fix: mark them `unsafe fn` (about 700 call sites in `userspace/`). `raw` is provisional, outside the BSL 1.x promise, so this can happen in a minor release.
+- Issue: none yet.
 
 ### Futex wakes reach everyone, and `join` can hang
 
@@ -34,8 +34,8 @@ What counts as debt, and how to add an item: [README](README.md).
 - Where: `userspace/libraries/bsl/Bazzulto.Display/src/surface.rs`.
 - Limitation: the type is provisional: there is no protocol to hand a surface to `bzdisplayd`.
 - Impact: the API exists but draws nothing on screen.
-- Fix: define the protocol with the UI milestone, or keep `Surface` out of the frozen API.
-- Issue: bz-xj2.
+- Fix: the display protocol (RFC 0010, to be written). `Surface` stays provisional until then.
+- Issue: bz-3ef.
 
 ### `Console::read_char` drops bytes after a malformed sequence
 
@@ -44,14 +44,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Impact: binary or Latin-1 input loses keys.
 - Fix: keep the unread bytes in a small buffer for the next call.
 - Issue: none yet.
-
-### `DateTime` cannot represent instants before 1970
-
-- Where: `userspace/libraries/bsl/Bazzulto.System/src/time.rs` `DateTime`.
-- Limitation: the cached `unix_seconds` field and `DateTime::from_unix` use `u64`.
-- Impact: file times or dates before 1970 cannot be shown or computed.
-- Fix: a signed seconds field, before the BSL 1.0 freeze.
-- Issue: bz-xj2.
 
 ## musl
 

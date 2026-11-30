@@ -161,8 +161,11 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   and names cross to the kernel through `bazzulto_system::c_string`, which
   undoes the `name_bytes` mapping and never truncates; names, arguments and
   environment read back are decoded with `name_bytes`, so nothing is lost.
-  `bazzulto_system::raw` and `vdso` are provisional; the rest is frozen 1.0
-  (`BSL_VERSION`, `BZL_VERSION` in `include/bazzulto/diagnostics.h`).
+  `bazzulto_system::raw`, `vdso` and `Bazzulto.Display::surface` are
+  provisional; the rest is frozen 1.0 under SemVer
+  (`docs/specs/bsl-stability.md`): a break needs a major, an unwanted
+  `stable` item is `#[deprecated]` until 2.0. `BSL_VERSION`, `BZL_VERSION`
+  (`include/bazzulto/diagnostics.h`) and the crate versions must agree.
 - **BSL futex wakes wake all**: kernel futex keys are virtual addresses
   shared across processes, so every BSL wake (`futex::wake_all`, Mutex,
   Condvar, RwLock) wakes all waiters and they re-check. `Thread::spawn`

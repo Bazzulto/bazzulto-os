@@ -56,4 +56,4 @@ To add your own, put a new file in `userspace/programs/coreutils/src/bin/`.
 `make` builds it, and the `Makefile` installs every binary from that build into `/system/bin` (see `_BSL_ALL_BINS`).
 Limitation: `_BSL_ALL_BINS` lists the build folder when `make` starts, so a brand-new binary reaches the disk image only on the second `make`.
 
-Limitation: the BSL API is not frozen yet (bz-xj2); see [`docs/specs/bsl-stability.md`](../specs/bsl-stability.md).
+The BSL 1.0 API is frozen: items marked `stable` keep working for all of 1.x. What may still change is listed in [`docs/specs/bsl-stability.md`](../specs/bsl-stability.md).

@@ -75,7 +75,7 @@ What counts as debt, and how to add an item: [README](README.md).
 - Limitation: each invalid byte becomes U+10FF00 + byte and is turned back on the way out. Text that really contains U+10FF80..U+10FFFF comes back as raw bytes.
 - Impact: a real name with those code points is corrupted; `tar` writes the text form into ustar headers; the shell still decodes the environment lossily (U+FFFD).
 - Fix: a byte-clean VFS and BSL (paths as `&[u8]`), which removes the mapping.
-- Issue: none yet (BSL side: bz-xj2, helpers: bz-p3k).
+- Issue: none yet (helpers: bz-p3k). BSL 1.x froze `&str` paths with this mapping, so byte paths in the BSL would be a 2.0 change.
 
 ### `getmounts` cuts strings at 255 bytes
 

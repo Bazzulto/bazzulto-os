@@ -1,6 +1,6 @@
 # BSL stability
 
-This spec records what is actually promised today about the stability of the Bazzulto Standard Library (BSL, `userspace/libraries/bsl`) and its C library `libbsl.so.1`. The promise has three parts: the system call numbers under BSL never change, every public BSL item carries a `Stability:` note, and items marked `stable` are frozen for BSL 1.x. The rest of a compatibility policy has not been decided. This spec says so instead of inventing one.
+This spec records what is actually promised today about the stability of the Bazzulto Standard Library (BSL, `userspace/libraries/bsl`) and its C library `libbsl.so.1`. BSL 1.0 is frozen: the system call numbers under BSL never change, every public BSL item carries a `Stability:` note, items marked `stable` keep source compatibility for all of 1.x, and the version, break and deprecation rules below decide what each kind of change does to the version.
 
 Start reading at `userspace/libraries/bsl/Bazzulto.System/src/lib.rs`, the "Conventions" section of the crate documentation, which defines the `stable` and `provisional` notes.
 
@@ -36,28 +36,28 @@ pub fn raw_open(name: *const u8, flags: i32, mode: u32) -> i64   // raw.rs: may 
 | System call numbers | Never renumbered; slot N is call N | `abi_verify.rs`, BSL and libbsl READMEs | build-time `abi_frozen!` assertions (not all numbers, see syscall-abi.md) |
 | vDSO address and slot size | `0x1000`, 8 bytes per slot | `kernel/src/vdso/mod.rs` `VDSO_BASE_VA` doc ("This value is permanent") | nothing; the value is compiled into BSL, libbsl and musl |
 | BSL items marked `stable` | Frozen for BSL 1.x | `Bazzulto.System/src/lib.rs` crate docs, BSL README | review only |
-| BSL items marked `provisional` (`raw`, `vdso`) | May change in a 1.x release | `raw.rs`, `vdso.rs`, crate docs | n/a |
+| BSL items marked `provisional` (`raw`, `vdso`, `Bazzulto.Display::surface`) | May change in a 1.x release | `raw.rs`, `vdso.rs`, `surface.rs`, crate docs | n/a |
 | Items with no note | Inherit their module's note | `Bazzulto.System/src/lib.rs` crate docs | `#![warn(missing_docs)]` checks that docs exist, not the note |
-| Version | `BSL_VERSION = "1.0.0"`; `BZL_VERSION` must equal it | `lib.rs`, `diagnostics.h`, libbsl README | nothing checks that they agree |
+| Version | `BSL_VERSION = "1.0.0"`; `BZL_VERSION` and the crate versions must equal it | `lib.rs`, `diagnostics.h`, libbsl README | `bsl-tests` host test `version_strings_agree` |
 | Shared library | soname `libbsl.so.1`, installed as `/system/lib/libbsl.so.1` | `Makefile`, libbsl README | the dynamic linker matches the soname |
 
-### What "frozen for 1.x" means today
+### What "frozen for 1.x" means
 
-- Source compatibility is implied by "frozen" for `stable` items. Nothing states whether binary compatibility is promised for Rust code, which links BSL statically.
-- For `libbsl.so.1`, the soname carries major version 1. No rule says when it changes.
+BSL 1.0 is frozen (bz-xj2). The policy is RFC 0001 section 3.8, adopted as written, plus the rules below that the RFC left open.
 
-### Not decided
-
-- Not decided: whether the BSL API is frozen at all yet. Issue bz-xj2 ("Freeze BSL API (M13)") is open, and the libbsl README says "The BSL API, including this C surface, is not frozen yet (bz-xj2)". The `stable` notes are a declared intent, not a release commitment.
-- Not decided: when the `libbsl.so` soname major is bumped, and whether `libc.so` follows the same rule.
-- Not decided: what counts as a breaking change for a `stable` item (behaviour, added struct fields, added enum variants, trait implementations).
-- Not decided: how `BSL_VERSION` moves (SemVer or otherwise) and whether the crate versions in `Cargo.toml` track it.
-- Not decided: deprecation and removal rules for `stable` items, and a minimum supported Rust nightly.
-- Not decided: whether system call semantics, not only numbers, are frozen.
-- `docs/rfcs/0001-developer-experience.md` section 3.8 "Version and ABI compatibility rules" proposes answers (soname major bump on any break, `[STABLE]` syscall semantics within a major version, static load layout for 1.x and 2.x). That RFC is marked "Proposal"; none of section 3.8 is adopted.
+- **Versioning is SemVer.** `BSL_VERSION`, `BZL_VERSION` and the `version` of every BSL crate carry the same `MAJOR.MINOR.PATCH`; a host test (`bsl-tests`, `version_strings_agree`) fails when they differ. A bug fix is a patch, an addition is a minor, a break is a major.
+- **What is a break** follows the Cargo SemVer reference (Rust RFC 1105). For a `stable` item these are major changes:
+  - removing or renaming an item, or changing a function signature or a trait;
+  - adding a public field to a struct, or a variant to an enum, that is not `#[non_exhaustive]`;
+  - changing documented behaviour. The documentation is part of the contract: what an item's docs promise, it keeps.
+  Adding functions, methods, types, modules or trait implementations that cannot clash is a minor change.
+- **Retiring an item**: a `stable` item that should go is marked `#[deprecated]` with its replacement in the note during 1.x, and removed only in 2.0.
+- **`libbsl.so`**: any break bumps the soname major (`libbsl.so.1` to `libbsl.so.2`), together with the BSL major. `libc.so` follows the same rule.
+- **System calls**: numbers are never renumbered or reused; a syscall marked `[STABLE]` keeps its behaviour within a major version. New behaviour needs a new number or a new flag.
+- **Binary compatibility**: Rust programs link BSL statically, so a BSL change never breaks an installed binary, only rebuilding it. What a built program depends on at run time is the kernel interface: syscall numbers and semantics, the vDSO at `0x1000`, and the static load layout (RFC 0001 section 3.8).
+- **Provisional items** (`raw`, `vdso`, `Bazzulto.Display::surface`) may change in a minor release. `Surface` stays provisional until the display protocol (bz-3ef) gives it a way to the screen.
 
 ## Limitations
 
-- Limitation: nothing checks that `BZL_VERSION` in `diagnostics.h` and `BSL_VERSION` in Rust agree.
 - Limitation: `libbsl.c` does not include `system.h`, so the compiler does not check the `system.h` signatures against the definitions (libbsl README).
-- Limitation: the `raw` module still has the unused length argument of the kernel `open` behind `raw_open` (bz-xj2 lists cleaning it before a freeze).
+- Limitation: the provisional `raw` module still has the unused length argument of the kernel `open` behind `raw_open`, and its functions take raw pointers without being `unsafe fn`. It stays out of the 1.x promise instead of being cleaned up first.
