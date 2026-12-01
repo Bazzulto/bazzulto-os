@@ -14,5 +14,6 @@ Start a new record from [`0000-template.md`](0000-template.md).
 | [0006](0006-single-gpt-qcow2-release-image.md) | One GPT qcow2 release image instead of an ISO | accepted, implemented (bz-mi0) |
 | [0007](0007-kernel-heap-for-user-path-copies.md) | Kernel heap for user path copies, PATH_MAX 4096 | accepted, implemented (bz-1yo) |
 | [0008](0008-didactic-code-comments.md) | Didactic comments in the source | accepted |
-| [0009](0009-hardware-abstraction-layer.md) | Route the kernel through the HAL; `platform::qemu_virt` keeps board facts and virtio | proposed (bz-cu2) |
+| [0009](0009-hardware-abstraction-layer.md) | Route the kernel through the HAL; `platform::qemu_virt` keeps board facts and virtio | proposed (bz-cu2); per-board steps superseded by 0011 |
 | [0010](0010-microkernel-as-long-term-architecture.md) | Microkernel as the long-term architecture; 1.0 ships monolithic | accepted (bz-mkr) |
+| [0011](0011-generic-arm-platform-baseline.md) | Target the Arm generic platform standards (BSA, BBR, SystemReady); discover everything at run time | accepted (bz-i35) |

@@ -15,6 +15,12 @@ A proposal for new behaviour is an [RFC](../rfcs/README.md), not a spec.
 | [bzdisplayd-escapes.md](bzdisplayd-escapes.md) | Escape sequences `bzdisplayd` handles, deferred wrap, `TIOCSWINSZ` at start |
 | [bsl-stability.md](bsl-stability.md) | What is stable in the BSL today, and what is not decided |
 
+## Hardware baseline (normative target of 1.1; not implemented yet, bz-i35)
+
+| Spec | Contract |
+|---|---|
+| [arm-platform-baseline.md](arm-platform-baseline.md) | What Bazzulto requires, supports and never assumes from a machine, per Arm BSA, BBR (SBBR/EBBR), ACPI, devicetree and PSCI; discovery order ACPI, then devicetree, else refuse; fixtures in [`tests/firmware/`](../../tests/firmware/README.md) |
+
 ## Design specs (moved from `docs/features/`; mostly not implemented)
 
 These describe a target design. Large parts do not match the code; see the list below.
