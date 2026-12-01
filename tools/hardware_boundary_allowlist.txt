@@ -1,0 +1,7 @@
+# Known exceptions to tools/check_hardware_boundary.py, one per line:
+#   <path> <literal> <reason>
+#
+# A literal is listed only when it is not a hardware fact (a false
+# positive) or is debt with an issue that removes it. The check fails on an
+# entry that no longer matches, so this list only shrinks.
+kernel/src/process/mod.rs 0x08000000 SA_ONSTACK, a Linux sa_flags bit (asm-generic/signal.h), not the GIC address

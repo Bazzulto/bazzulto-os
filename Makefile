@@ -466,12 +466,19 @@ run: kernel disk disk2
 	$(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP) -display cocoa
 
 # Boot headless and run the regression suite (shell, libc, dynamic linker).
-# The Rust shell and coreutils unit tests run on the host first.
+# The hardware boundary check (no board facts outside kernel/src/platform)
+# and the Rust shell and coreutils unit tests run on the host first.
 .PHONY: test
-test: kernel disk disk2
+test: check-hardware-boundary kernel disk disk2
 	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p accounts-tests -p bzinit-tests -p bzdisplayd-tests -p bsl-tests
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
+
+# Fail when kernel code outside kernel/src/platform names the board module
+# or hardcodes a QEMU virt address or an interrupt number (release 1.1 P1).
+.PHONY: check-hardware-boundary
+check-hardware-boundary:
+	python3 tools/check_hardware_boundary.py
 
 # Only the BSL tests: the host unit tests, then the tests/bsl programs in QEMU.
 .PHONY: test-bsl
