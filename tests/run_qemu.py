@@ -11,6 +11,7 @@ fd 1 / fd 2 as `[stdout] ...` / `[stderr] ...` lines.
 import os
 import re
 import socket
+import string
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,8 @@ STEP_MARKER = "S-T-E-P"
 # (userspace/system/bzdisplayd/src/main.rs, text_renderer.rs).
 TEXT_TOP = 8
 LINE_HEIGHT = 16
+TEXT_LEFT = 8
+CELL_WIDTH = 8
 
 # (name, command, expected exit status, substrings expected on stdout, options)
 # options: "yes" / "no" / "always" answer the Binary Permission Model prompt,
@@ -373,6 +376,165 @@ def check_big_output_is_fast(guest):
                "time cat /home/user/wide /home/user/wide 2> /home/user/took; set -- $(cat /home/user/took); "
                "echo took-$2; [ ${2%%.*} -lt 2 ] && echo fast-enough")
     return run_case(guest, command, 0, ["fast-enough"], ())
+
+
+def grid_columns(screen):
+    """Columns of bzdisplayd's text grid on this screendump."""
+    return (screen[0] - TEXT_LEFT) // CELL_WIDTH
+
+
+def text_row(screen, row, masked_column=None):
+    """The pixels of text row `row`, with the cell at `masked_column`
+    blacked out (the blinking cursor)."""
+    width, _, data = screen
+    lines = []
+    for y in range(LINE_HEIGHT):
+        start = (TEXT_TOP + row * LINE_HEIGHT + y) * width * 3
+        line = bytearray(data[start:start + width * 3])
+        if masked_column is not None:
+            x = TEXT_LEFT + masked_column * CELL_WIDTH
+            line[x * 3:(x + CELL_WIDTH) * 3] = bytes(CELL_WIDTH * 3)
+        lines.append(bytes(line))
+    return lines
+
+
+def alphabet(length):
+    return "".join(string.ascii_lowercase[index % 26] for index in range(length))
+
+
+def press_all(guest, keys):
+    for key in keys:
+        guest.press(key)
+
+
+def check_wrapped_line_editing(guest):
+    # sh's line editor on a line longer than the screen is wide: move left
+    # across the wrap, delete and insert there (the rest of the line moves
+    # back over the wrap, and its old last cells are erased), go Home and
+    # insert (the line moves forward over the wrap), go End. The rows must
+    # be the same pixels as the text drawn by printf, and again when the
+    # line comes back from the history.
+    columns = grid_columns(guest.screendump())
+    line = list("echo " + alphabet(columns + 12))
+    keys = [key_name(char) for char in line]
+    position = len(line)
+    keys += ["left"] * 20
+    position -= 20
+    keys += ["backspace"] * 4
+    del line[position - 4:position]
+    position -= 4
+    keys += ["shift-x", "shift-y"]
+    line[position:position] = list("XY")
+    keys += ["home"] + ["right"] * 5 + ["shift-q"]
+    line.insert(5, "Q")
+    keys += ["end"]
+    final = "".join(line)
+    end = 2 + len(final)  # after "$ "
+    rows, cursor = range(end // columns + 1), end % columns
+    if end // columns < 1:
+        return "the line does not wrap"
+
+    def line_rows(screen):
+        return [text_row(screen, row, cursor if row == end // columns else None) for row in rows]
+
+    guest.type("clear")
+    time.sleep(2)
+    press_all(guest, keys)
+    time.sleep(1.5)
+    edited = guest.screendump()
+    guest.mark()
+    guest.press("ret")
+    if not guest.wait_for(re.escape(final[5:]), COMMAND_TIMEOUT):
+        return f"the edited line did not run as {final!r}"
+    guest.type("clear")
+    time.sleep(2)
+    press_all(guest, ["up", "up"])
+    time.sleep(1.5)
+    recalled = guest.screendump()
+    guest.press("ctrl-c")
+    time.sleep(1)
+    error = run_case(guest, f"clear; printf '%s\\n' '$ {final}'", 0, [], ())
+    if error:
+        return error
+    time.sleep(1.5)
+    expected = line_rows(guest.screendump())
+    if line_rows(edited) != expected:
+        return "the edited line is not drawn as its text"
+    if line_rows(recalled) != expected:
+        return "the line recalled from the history is not drawn as its text"
+    return None
+
+
+def check_cooked_erase_across_wrap(guest):
+    # The kernel's cooked-mode echo of an erase (BS SPACE BS) at the left
+    # margin of a row the wrap started goes back to the row above: after
+    # typing past the edge, erasing back over it and typing again, the
+    # echoed row is the same pixels as the line `read` got, printed below.
+    columns = grid_columns(guest.screendump())
+    typed = alphabet(columns + 5)
+    expected = typed[:columns - 3] + "XYZ"
+    guest.type("clear")
+    time.sleep(2)
+    guest.mark()
+    guest.type('read -r x; printf "%s\\n" "$x"')
+    time.sleep(1.5)
+    press_all(guest, [key_name(char) for char in typed] + ["backspace"] * 8 + ["shift-x", "shift-y", "shift-z", "ret"])
+    if not guest.wait_for(re.escape(expected), COMMAND_TIMEOUT):
+        return f"read did not get {expected!r}"
+    time.sleep(1.5)
+    screen = guest.screendump()
+    # Row 0: the command; row 1: the echo; row 2: what printf wrote.
+    if not text_rows(screen)[:3] == [0, 1, 2]:
+        return f"text rows {text_rows(screen)[:4]}, expected the command, the echo and the line"
+    return None if text_row(screen, 1) == text_row(screen, 2) else "the echo of the erased line differs from the line"
+
+
+def check_cursor_movement(guest):
+    # Drawn with ESC[A, B, G and J: up 3, down 2, column 3, erase below
+    # (row 2 keeps "cc", row 3 and below go), up 1 and an X over "bbbb";
+    # then a full row of f (the cursor waits in the deferred wrap) and
+    # ESC[A, which ends the wait on the last column of the row above: Y
+    # lands there. The rows must be the pixels of the same text printed
+    # plainly.
+    moved = ("clear; printf 'aaaa\\nbbbb\\ncccc\\n\\033[3A\\033[2B\\033[3G\\033[J\\033[1AX\\033[2B\\n'; "
+             "head -c $(tput cols) /dev/zero | tr '\\0' f; printf '\\033[AY\\033[2B\\n'")
+    plain = ("clear; printf 'aaaa\\nbbXb\\ncc\\n'; printf \"%$(( $(tput cols) - 1 ))sY\\n\" ''; "
+             "head -c $(tput cols) /dev/zero | tr '\\0' f; echo")
+    screens = []
+    for command in (moved, plain):
+        error = run_case(guest, command, 0, [], ())
+        if error:
+            return error
+        time.sleep(1.5)
+        screens.append([text_row(guest.screendump(), row) for row in range(5)])
+    if screens[0] != screens[1]:
+        differing = [row for row in range(5) if screens[0][row] != screens[1][row]]
+        return f"rows {differing} differ from the text printed plainly"
+    return None
+
+
+def check_echo_kept_while_display_stalled(guest):
+    # bzdisplayd is stopped (by root, for 20 s) while a program fills its
+    # stdout pipe with 70000 carriage returns (drawn as nothing), and keys
+    # are typed: their echo does not fit in the pipe and waits in the
+    # kernel. Once bzdisplayd reads again, the echoed row is on screen:
+    # the same pixels as the line `read` got, printed by echo.
+    stall = "set -- $(ps -e | grep bzdisplayd); kill -STOP $1; sleep 20; kill -CONT $1"
+    command = (f"clear; printf '%s\\n' '{stall}' > /home/user/stall.sh; "
+               "printf 'sh /home/user/stall.sh > /dev/null 2>&1 &\\n' | su\n"
+               "head -c 70000 /dev/zero | tr '\\0' '\\r'; read -r x; echo \"$x\"")
+    error = run_case(guest, command, 0, ["stalled-echo"], ("keys:system<ret>", "keys:stalled-echo<ret>"))
+    if error:
+        return error
+    time.sleep(1.5)
+    screen = guest.screendump()
+    error = run_case(guest, "clear; echo stalled-echo", 0, [], ())
+    if error:
+        return error
+    time.sleep(1.5)
+    reference = text_row(guest.screendump(), 0)
+    rows = [row for row in range(len(row_kinds(screen, {}))) if text_row(screen, row) == reference]
+    return None if len(rows) >= 2 else f"rows showing stalled-echo: {rows} (the echo and echo's output expected)"
 
 
 CASES = [
@@ -821,17 +983,22 @@ CASES = [
     ("display: 256-color and true-color backgrounds", check_extended_colors, 0, [], ()),
     ("display: a big cat is drawn fast", check_big_output_is_fast, 0, [], ()),
     ("sh: a trap that prints while typing redraws the prompt and line", check_trap_redraws_the_line, 0, [], ()),
+    ("sh: editing a line that wraps past the screen width", check_wrapped_line_editing, 0, [], ()),
+    ("display: cooked-mode erase goes back over the wrap", check_cooked_erase_across_wrap, 0, [], ()),
+    ("display: key echo waits while bzdisplayd is stalled", check_echo_kept_while_display_stalled, 0, [], ()),
+    ("display: cursor up, down, column and erase below", check_cursor_movement, 0, [], ()),
     # Shift-PgUp/PgDn go to bzdisplayd, never to the program reading keys.
     ("display: Shift-PgUp is not delivered to the program", 'read -r x; echo "got[$x]"', 0, ["got[abc]"],
      ("keys:<shift-pgup><shift-pgdn>abc<ret>",)),
     ("tput: cols and lines match stty size", '[ "$(tput lines) $(tput cols)" = "$(stty size)" ] && echo tput-size-ok', 0, ["tput-size-ok"], ()),
     ("tput: escape sequences",
-     "for c in 'setaf 1' 'setaf 9' 'setab 4' 'setab 12' 'setaf 208' 'cup 2 3' bold sgr0 el civis cnorm smcup rmcup clear; do tput $c | od -An -c; done",
+     "for c in 'setaf 1' 'setaf 9' 'setab 4' 'setab 12' 'setaf 208' 'cup 2 3' bold sgr0 el civis cnorm smcup rmcup clear ed cuu1 cud1 'cuu 3' 'cud 12' 'hpa 4'; do tput $c | od -An -c; done",
      0, ["033   [   3   1   m", "033   [   9   1   m", "033   [   4   4   m", "033   [   1   0   4   m",
          "033   [   3   8   ;   5   ;   2   0   8   m",
          "033   [   3   ;   4   H", "033   [   1   m", "033   [   m", "033   [   K", "033   [   ?   2   5   l",
          "033   [   ?   2   5   h", "033   [   ?   1   0   4   9   h", "033   [   ?   1   0   4   9   l",
-         "033   [   H 033   [   2   J"], ()),
+         "033   [   H 033   [   2   J", "033   [   J", "033   [   A", "033   [   B", "033   [   3   A",
+         "033   [   1   2   B", "033   [   5   G"], ()),
     ("tput: errors", "tput setaf 256; echo a$?; tput nosuch; echo b$?; tput cup 1; echo c$?", 0, ["a2", "b4", "c2"], ()),
     ("sh: read with more names than fields", "printf '\\n' | { read a b; echo \"r[$a][$b]\"; }; echo x | { read a b c; echo \"s[$a][$b][$c]\"; }", 0, ["r[][]", "s[x][][]"], ()),
     ("sh: alive after tests", "echo still-alive", 0, ["still-alive"], ()),

@@ -242,6 +242,37 @@ terminal's default foreground) before them and `ESC[m` after
 error output stays red. Password prompts are not the shell's: `su` and
 `passwd` write theirs to `/dev/tty`.
 
+### A line longer than the screen
+
+The terminal wraps a line that does not fit on its row, so the line being
+edited may cover several rows. The editor keeps track of where the
+terminal's cursor is (`LineView` in `main.rs`) as a *cell offset* from the
+first cell of the prompt, and turns offsets into rows and columns with the
+screen width from `TIOCGWINSZ` (`line_layout.rs`):
+
+```text
+  columns = 10, prompt "$ ", line "echo hello world"
+  row 0   $ _ e c h o _ h e l        byte i of the line is at offset 2 + i:
+  row 1   l o _ w o r l d            row = offset / 10, column = offset % 10
+```
+
+- Every move goes through `LineView::move_to`, which writes cursor up or
+  down (`ESC[<n>A`, `ESC[<n>B`) and then right or left (`ESC[<n>C`,
+  `ESC[<n>D`): Left, Right, Home, End and Ctrl-A/E/B/F cross the wrap.
+- Every change of the line goes through `LineView::show`: it redraws from
+  the first changed byte to the end, then erases the rest of the screen
+  (`ESC[J`), which also clears the row a shorter line no longer reaches
+  (Backspace, Delete, Ctrl-K/U/W, a shorter history entry).
+- When the text drawn ends exactly at the right margin, the terminal's
+  cursor waits there (deferred wrap) instead of being on the next row as
+  the arithmetic says; `show` writes a newline to put it there.
+- Enter, Ctrl-C, a trap's output and a Tab listing first move the cursor
+  below the end of the line (`LineView::leave`), so nothing is drawn over
+  its last rows.
+
+Relative moves keep working on a line that fits its row when the prompt did
+not start at the left margin; a line that wraps assumes it did.
+
 ## Traps
 
 `trap action condition...` (`builtins.rs` `builtin_trap`) stores the action
@@ -324,6 +355,10 @@ cargo test --manifest-path userspace/Cargo.toml -p sh-tests
 ```
 
 End-to-end cases are in `tests/run_qemu.py` `CASES`, run by `make test`.
+`sh: editing a line that wraps past the screen width` types a line longer
+than the screen, moves left over the wrap, deletes and inserts there, goes
+Home and End, and compares the rows on a screendump with the same text
+printed by `printf`, then again after recalling the line from the history.
 
 ## Files
 
@@ -339,6 +374,7 @@ End-to-end cases are in `tests/run_qemu.py` `CASES`, run by `make test`.
 | `src/printf.rs` | Formatting for the `printf` built-in, including `%b` and the `\xHH` / octal escapes (the same rules as `/system/bin/printf`). |
 | `src/traps.rs` | The trap table rules: signal names, the `trap` listing, the subshell reset, the `$(trap)` exception. |
 | `src/test_expression.rs` | Expression evaluator for `test` / `[`. |
+| `src/line_layout.rs` | Where the edited line sits on screen across wraps: the prompt's width, the moves between two cell offsets, the deferred wrap. Pure: host tests. |
 | `build.rs` | Links with `userspace/bsl.ld` so `PT_LOAD` segments are 4 KiB aligned, as the kernel ELF loader requires. |
 
 ## Limitations

@@ -16,3 +16,7 @@ path = "tests/scrollback.rs"
 [[test]]
 name = "pixel_format"
 path = "tests/pixel_format.rs"
+
+[[test]]
+name = "cell_image_cache"
+path = "tests/cell_image_cache.rs"
