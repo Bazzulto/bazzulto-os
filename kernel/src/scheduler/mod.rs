@@ -464,7 +464,7 @@ impl Scheduler {
         // Having a single designated waker avoids a race where multiple cores
         // simultaneously scan the pool and each enqueue the same PID.
         if cpu_id == 0 {
-            let now_tick = crate::platform::qemu_virt::timer::current_tick();
+            let now_tick = crate::hal::timer::current_tick();
             let mut wakeup_pids: alloc::vec::Vec<Pid> = alloc::vec::Vec::new();
             for slot in &self.pool.slots {
                 if let ProcessSlot::Occupied(process) = slot {
@@ -997,7 +997,7 @@ impl Scheduler {
                     && process.address_space_owner.unwrap_or(process.pid) == pid
                     && process.in_uninterruptible_wait))
         {
-            let wake_at_tick = crate::platform::qemu_virt::timer::current_tick() + 1;
+            let wake_at_tick = crate::hal::timer::current_tick() + 1;
             if let Some(process) = self.pool.get_mut(me) {
                 process.state = ProcessState::Sleeping { wake_at_tick };
             }

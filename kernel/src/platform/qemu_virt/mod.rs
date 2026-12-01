@@ -17,9 +17,7 @@ pub mod rtc;
 pub mod virtio_blk;
 pub mod virtio_mmio;
 
-// Transitional: callers outside platform/ still name `qemu_virt::timer`
-// until they are routed through `hal::timer`.
-pub use crate::arch::arm64::timer;
+use crate::arch::arm64::timer;
 
 use crate::arch::arm64::gic::{self, InterruptPriority};
 use crate::arch::arm64::psci;
@@ -191,7 +189,3 @@ pub fn platform_mmio_regions() -> &'static [MmioRegion] {
     ];
     REGIONS
 }
-
-// Transitional: `smp::ap_entry` until it calls `hal::platform::secondary_cpu_init`.
-pub unsafe fn ap_gic_cpu_interface_init() { gic::secondary_cpu_interface_init(); }
-pub unsafe fn ap_timer_arm_this_core() { timer::arm_this_core(); }

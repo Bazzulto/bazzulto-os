@@ -503,7 +503,7 @@ pub extern "C" fn kernel_main() -> ! {
         // panics; it did, on a host slow enough to let 10 ms pass. The boot
         // CPU is always cpu_id 0 (Phase 3.5).
         smp::per_cpu_init(0);
-        platform::qemu_virt::platform_init(hhdm_offset, dtb_phys_addr);
+        hal::platform::init(hhdm_offset, dtb_phys_addr);
     }
 
     {

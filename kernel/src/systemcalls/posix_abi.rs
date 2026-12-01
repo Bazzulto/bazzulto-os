@@ -989,7 +989,7 @@ pub unsafe fn sys_times(buf_ptr: *mut u64) -> i64 {
         return error;
     }
     // Return value: elapsed real time in ticks since an arbitrary epoch.
-    crate::platform::qemu_virt::timer::current_tick() as i64
+    crate::hal::timer::current_tick() as i64
 }
 
 // ---------------------------------------------------------------------------
@@ -1065,7 +1065,7 @@ pub unsafe fn sys_setitimer(which: i32, new_ptr: u64, old_ptr: u64) -> i64 {
     if which != ITIMER_REAL {
         return ENOSYS;
     }
-    let now_tick = crate::platform::qemu_virt::timer::current_tick();
+    let now_tick = crate::hal::timer::current_tick();
 
     // Read the new itimerval from userspace (it_interval then it_value, 32 bytes).
     let (new_sec, new_usec) = if new_ptr != 0 {
@@ -1089,8 +1089,8 @@ pub unsafe fn sys_setitimer(which: i32, new_ptr: u64, old_ptr: u64) -> i64 {
         } else {
             let total_ms = new_sec.saturating_mul(1_000)
                 .saturating_add(new_usec / 1_000);
-            let ticks = (total_ms + crate::platform::qemu_virt::timer::TICK_INTERVAL_MS - 1)
-                / crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
+            let ticks = (total_ms + crate::hal::timer::TICK_INTERVAL_MS - 1)
+                / crate::hal::timer::TICK_INTERVAL_MS;
             process.alarm_deadline_tick = now_tick + ticks;
         }
         Some(remaining_ticks)
@@ -1101,7 +1101,7 @@ pub unsafe fn sys_setitimer(which: i32, new_ptr: u64, old_ptr: u64) -> i64 {
     };
 
     if old_ptr != 0 {
-        let rem_ms = remaining_ticks * crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
+        let rem_ms = remaining_ticks * crate::hal::timer::TICK_INTERVAL_MS;
         // it_interval = {0, 0} (no auto-repeat yet); it_value = remaining.
         let old = [0, 0, (rem_ms / 1_000) as i64, ((rem_ms % 1_000) * 1_000) as i64];
         if let Err(error) = put_user(old_ptr as *mut [i64; 4], old) {
@@ -1118,7 +1118,7 @@ pub unsafe fn sys_getitimer(which: i32, cur_ptr: u64) -> i64 {
     if cur_ptr == 0 || !validate_user_pointer(cur_ptr, 32) {
         return EFAULT;
     }
-    let now_tick = crate::platform::qemu_virt::timer::current_tick();
+    let now_tick = crate::hal::timer::current_tick();
     let remaining_ticks = crate::scheduler::with_scheduler(|scheduler| {
         scheduler.current_process()
             .map(|p| {
@@ -1130,7 +1130,7 @@ pub unsafe fn sys_getitimer(which: i32, cur_ptr: u64) -> i64 {
             })
             .unwrap_or(0)
     });
-    let rem_ms   = remaining_ticks * crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
+    let rem_ms   = remaining_ticks * crate::hal::timer::TICK_INTERVAL_MS;
     let rem_sec  = (rem_ms / 1_000) as i64;
     let rem_usec = ((rem_ms % 1_000) * 1_000) as i64;
     // it_interval = {0, 0}, it_value = remaining.

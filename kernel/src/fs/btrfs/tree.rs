@@ -214,7 +214,7 @@ impl BtrfsVolume {
     /// The first uncommitted change must reach the disk `commit=` seconds
     /// from now (`commit_due_volumes`).
     fn arm_commit_timer(&self) {
-        let now = crate::platform::qemu_virt::timer::current_tick();
+        let now = crate::hal::timer::current_tick();
         self.commit_due_tick.store(now + self.commit_interval_ticks, Ordering::Relaxed);
     }
 

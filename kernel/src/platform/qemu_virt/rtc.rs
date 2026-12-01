@@ -71,6 +71,3 @@ impl Pl031Rtc {
         }
     }
 }
-
-// Transitional: callers outside platform/ until they use `hal::clock`.
-pub use crate::hal::clock::wall_clock_now;

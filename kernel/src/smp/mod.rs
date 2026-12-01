@@ -249,17 +249,12 @@ pub unsafe extern "C" fn ap_entry(info: *const crate::limine::SmpCpuInfo) -> ! {
     // SAFETY: called from EL1 with a valid stack.
     unsafe { crate::arch::arm64::exceptions::exceptions_init() };
 
-    // Initialise this core's GIC CPU interface.
-    // SAFETY: BSP has already run platform_init(); the GIC distributor is
-    // globally configured.  This call only configures the per-CPU GICC.
-    unsafe { crate::platform::qemu_virt::ap_gic_cpu_interface_init() };
-
-    // Arm the EL1 physical timer on this core.
-    // The Generic Timer is per-CPU; each core must arm it independently.
-    // Reference: ARM ARM DDI 0487 §D11.2 (CNTP_CTL_EL0 / CNTP_CVAL_EL0 are
-    // banked per PE).
-    // SAFETY: called from EL1; CNTFRQ_EL0 is valid after firmware init.
-    unsafe { crate::platform::qemu_virt::ap_timer_arm_this_core() };
+    // Initialise this core's GIC CPU interface and arm its timer. Both are
+    // per-CPU: the distributor was configured once by the BSP, but the CPU
+    // interface and the Generic Timer registers are banked per PE
+    // (IHI 0048B §4.4; ARM ARM DDI 0487 §D11.2).
+    // SAFETY: the BSP has already run hal::platform::init.
+    unsafe { crate::hal::platform::secondary_cpu_init() };
 
     // Signal that this AP has completed initialisation.
     AP_ONLINE_COUNT.fetch_add(1, Ordering::Release);

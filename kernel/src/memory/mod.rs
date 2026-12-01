@@ -323,10 +323,9 @@ pub unsafe fn memory_init(
     //   - MMIO regions that Limine listed (framebuffer, ACPI tables, etc.) are
     //     still reachable via their HHDM virtual addresses.
     //
-    // Additionally, the PL011 UART and GIC are at physical addresses below RAM
-    // (0x09000000 and 0x08000000) and do NOT appear in the Limine memory map.
-    // We explicitly map a page for each so that uart::puts() keeps working
-    // after the page table switch.
+    // Additionally, device registers such as the UART and the GIC are not
+    // in the Limine memory map; the loop after this one maps them so that
+    // uart::puts() keeps working after the page table switch.
     //
     // Attribute selection:
     //   MEMMAP_USABLE / MEMMAP_BOOTLOADER_RECLAIMABLE → Normal WB (data)
@@ -375,33 +374,14 @@ pub unsafe fn memory_init(
         }
     }
 
-    // Map known QEMU virt MMIO regions not listed in the Limine memory map.
-    // Physical addresses from the QEMU virt DTB (verified in CLAUDE.md).
-    // We map one page per device — sufficient for the register banks.
-    // Reference: QEMU hw/arm/virt.c, virt_memmap[].
-    // Fixed MMIO regions: GIC, UART.
-    const QEMU_MMIO_REGIONS: &[(u64, &str)] = &[
-        (0x08000000, "GICv2 distributor"),   // GICD — 64 KiB at 0x08000000
-        (0x08010000, "GICv2 CPU interface"), // GICC — 64 KiB at 0x08010000
-        (0x09000000, "PL011 UART"),          // 4 KiB at 0x09000000
-    ];
-    for &(phys_base, _name) in QEMU_MMIO_REGIONS {
-        let phys_addr = PhysicalAddress::new(phys_base);
-        let virt_addr = phys_addr.to_virtual(hhdm_offset);
-        page_table
-            .map(virt_addr, phys_addr, PAGE_FLAGS_KERNEL_DEVICE, &mut phys)
-            .ok();
-    }
-
-    // VirtIO MMIO window: 32 slots × 0x200 bytes each, starting at 0x0A000000.
-    // QEMU virt places all virtio-mmio devices here (virtio-blk, virtio-keyboard, …).
-    // Each slot is one page (0x1000); the entire window is 8 pages (0x4000 bytes).
-    // Reference: QEMU hw/arm/virt.c, virt_memmap[], base 0x0A000000, size 0x200 × 32.
-    {
-        let virtio_base: u64 = 0x0A000000;
-        let virtio_size: u64 = 0x200 * 32; // 0x4000
-        let mut pa = virtio_base;
-        while pa < virtio_base + virtio_size {
+    // Map the device registers the Limine memory map does not list (the
+    // interrupt controller, the UART, the virtio-mmio window). Which ranges
+    // those are is a fact of the machine, so the platform layer says
+    // (`hal::platform::mmio_regions`); each is mapped page by page as
+    // Device-nGnRnE.
+    for region in crate::hal::platform::mmio_regions() {
+        let mut pa = region.base;
+        while pa < region.base + region.size {
             let phys_addr = PhysicalAddress::new(pa);
             let virt_addr = phys_addr.to_virtual(hhdm_offset);
             page_table

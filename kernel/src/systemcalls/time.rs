@@ -31,7 +31,7 @@ pub(super) unsafe fn sys_clock_gettime(clock_id: i32, timespec_ptr: *mut u64) ->
             core::arch::asm!("mrs {}, cntfrq_el0", out(reg) cntfrq, options(nostack, nomem));
             (cntpct / cntfrq, (cntpct % cntfrq) * 1_000_000_000 / cntfrq)
         }
-        CLOCK_REALTIME => crate::platform::qemu_virt::rtc::wall_clock_now(),
+        CLOCK_REALTIME => crate::hal::clock::wall_clock_now(),
         _ => return EINVAL,
     };
 
@@ -61,7 +61,7 @@ pub(super) unsafe fn sys_nanosleep(timespec_ptr: *const u64, rmtp: *mut u64) -> 
     // We add one extra tick to guarantee at least the requested duration elapses
     // (the current tick may be nearly expired when we read it).
     let tick_interval_ns: u64 =
-        crate::platform::qemu_virt::timer::TICK_INTERVAL_MS * 1_000_000;
+        crate::hal::timer::TICK_INTERVAL_MS * 1_000_000;
     let total_ns = seconds
         .saturating_mul(1_000_000_000)
         .saturating_add(nanoseconds);
@@ -75,7 +75,7 @@ pub(super) unsafe fn sys_nanosleep(timespec_ptr: *const u64, rmtp: *mut u64) -> 
         return 0;
     }
 
-    let now_tick = crate::platform::qemu_virt::timer::current_tick();
+    let now_tick = crate::hal::timer::current_tick();
     let wake_at_tick = now_tick.saturating_add(ticks_to_sleep);
 
     // Sleep until wake_at_tick or a signal that has to be acted on. A signal
@@ -92,13 +92,13 @@ pub(super) unsafe fn sys_nanosleep(timespec_ptr: *const u64, rmtp: *mut u64) -> 
             scheduler.schedule();
             scheduler.current_process().map_or(false, |process| process.has_actionable_signal())
         });
-        if interrupted || crate::platform::qemu_virt::timer::current_tick() >= wake_at_tick {
+        if interrupted || crate::hal::timer::current_tick() >= wake_at_tick {
             break interrupted;
         }
     };
 
     if has_pending_signal {
-        let woke_at = crate::platform::qemu_virt::timer::current_tick();
+        let woke_at = crate::hal::timer::current_tick();
         // Write remaining time into *rmtp if the pointer is valid.
         if !rmtp.is_null() {
             let remaining_ticks = wake_at_tick.saturating_sub(woke_at);
@@ -123,7 +123,7 @@ pub(super) unsafe fn sys_nanosleep(timespec_ptr: *const u64, rmtp: *mut u64) -> 
 
 pub(super) unsafe fn sys_gettimeofday(tv_ptr: *mut u64, tz_ptr: u64) -> i64 {
     if !tv_ptr.is_null() {
-        let (seconds, nanoseconds) = crate::platform::qemu_virt::rtc::wall_clock_now();
+        let (seconds, nanoseconds) = crate::hal::clock::wall_clock_now();
         let useconds = nanoseconds / 1_000;
 
         if let Err(e) = put_user(tv_ptr, seconds) { return e; }

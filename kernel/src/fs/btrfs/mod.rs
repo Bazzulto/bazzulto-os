@@ -336,7 +336,7 @@ static VOLUMES: SpinLock<Vec<VolumeEntry>> = SpinLock::new(Vec::new());
 /// disk I/O sleeps at the EL0 tick (that is process context) and is polled
 /// in the idle loop (`virtio_blk` picks the wait mode).
 pub fn commit_due_volumes() {
-    let now = crate::platform::qemu_virt::timer::current_tick();
+    let now = crate::hal::timer::current_tick();
     // Collected without allocating when nothing is due (the common case).
     let due: Vec<Arc<Mutex<BtrfsVolume>>> = VOLUMES.lock().iter()
         .filter(|(due_tick, _)| now >= due_tick.load(Ordering::Relaxed))
@@ -360,7 +360,7 @@ pub fn proc_status() -> String {
         let volume = volume.lock();
         let end = volume.superblock.label.iter().position(|&b| b == 0).unwrap_or(BTRFS_LABEL_SIZE);
         let label = core::str::from_utf8(&volume.superblock.label[..end]).unwrap_or("?");
-        let seconds = volume.commit_interval_ticks * crate::platform::qemu_virt::timer::TICK_INTERVAL_MS / 1000;
+        let seconds = volume.commit_interval_ticks * crate::hal::timer::TICK_INTERVAL_MS / 1000;
         text.push_str(&alloc::format!(
             "{} commit={} commits={} dirty={}\n",
             label, seconds, volume.commits, !volume.uncommitted.is_empty() as u8,
@@ -443,7 +443,7 @@ pub fn btrfs_mount(
         freed_by_commit: Vec::new(),
         dirty_nodes: BTreeMap::new(),
         commit_interval_ticks: mount_options::commit_interval_seconds(options) * 1000
-            / crate::platform::qemu_virt::timer::TICK_INTERVAL_MS,
+            / crate::hal::timer::TICK_INTERVAL_MS,
         commit_due_tick: Arc::new(AtomicU64::new(u64::MAX)),
         commits: 0,
         handles: BTreeMap::new(),

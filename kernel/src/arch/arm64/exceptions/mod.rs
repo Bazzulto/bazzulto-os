@@ -343,7 +343,7 @@ pub extern "C" fn exception_handler_sync_el1(frame: *mut ExceptionFrame) {
 /// Charge a timer tick that fired during this IRQ to the interrupted
 /// process, as user or system time (getrusage, times).
 fn account_timer_tick(tick_before: u64, user_mode: bool) {
-    if crate::platform::qemu_virt::timer::current_tick() == tick_before {
+    if crate::hal::timer::current_tick() == tick_before {
         return;
     }
     // Kernel code on this core may hold the scheduler lock; lose the tick
@@ -366,9 +366,9 @@ fn account_timer_tick(tick_before: u64, user_mode: bool) {
 
 #[no_mangle]
 pub extern "C" fn exception_handler_irq_el1(_frame: *mut ExceptionFrame) {
-    let tick_before = crate::platform::qemu_virt::timer::current_tick();
+    let tick_before = crate::hal::timer::current_tick();
     // Dispatch the IRQ via the platform IRQ controller.
-    crate::platform::irq_dispatch();
+    crate::hal::irq::dispatch();
     account_timer_tick(tick_before, false);
 }
 
@@ -471,14 +471,14 @@ pub extern "C" fn exception_handler_sync_el0(frame: *mut ExceptionFrame) {
 
 #[no_mangle]
 pub extern "C" fn exception_handler_irq_el0(frame: *mut ExceptionFrame) {
-    let tick_before = crate::platform::qemu_virt::timer::current_tick();
+    let tick_before = crate::hal::timer::current_tick();
     // Dispatch the IRQ via the platform IRQ controller.
-    crate::platform::irq_dispatch();
+    crate::hal::irq::dispatch();
     account_timer_tick(tick_before, true);
     // Preempt on every tick taken at EL0: a process that never blocks must not
     // keep the CPU, and the scheduler's tick work (sleep wake-ups, SIGALRM)
     // runs in schedule(). EL0 holds no kernel lock, so switching here is safe.
-    let ticked = crate::platform::qemu_virt::timer::current_tick() != tick_before;
+    let ticked = crate::hal::timer::current_tick() != tick_before;
     if ticked {
         // A busy CPU never reaches the idle loop, so a due Btrfs commit also
         // runs here, in the interrupted process's context. EL0 holds no lock
