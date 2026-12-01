@@ -168,13 +168,7 @@ impl FileDescriptor {
                     crate::fs::pipe::PipeWriteResult::Interrupted => -4, // EINTR
                 }
             }
-            FileDescriptor::Tty => {
-                for &byte in source {
-                    crate::drivers::uart::putc(byte);
-                    crate::drivers::console::print_char(byte as char);
-                }
-                source.len() as i64
-            }
+            FileDescriptor::Tty => crate::drivers::tty::tty_write(source),
             FileDescriptor::ProcFile(_) => {
                 -9 // EBADF — read-only
             }

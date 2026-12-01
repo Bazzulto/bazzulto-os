@@ -74,7 +74,7 @@ Filesystems that exist only in memory: `devfs` at `/dev` (devices), `procfs` at 
 Mounted by `vfs_init` in [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs).
 
 **Display pipe.**
-One of the two pipes `bzinit` creates at boot: `bzdisplayd` reads the stdout one on fd 0 and the stderr one on fd 3, and services with `display_output = "true"` write to them on fd 1 and fd 2. bzdisplayd draws text from the stderr one in red unless its program chose a color.
+One of the two pipes `bzinit` creates at boot: `bzdisplayd` reads the stdout one on fd 0 and the stderr one on fd 3, and services with `display_output = "true"` write to them on fd 1 and fd 2. bzdisplayd draws text from the stderr one in red unless its program chose a color. The kernel also writes into the stdout one what programs write to the terminal (`/dev/tty`) and the echo of typed keys, once bzdisplayd has registered it (`BZ_TIOCSDISPLAYPIPE`).
 See `DisplayPipe` in [`userspace/system/bzinit/src/supervisor.rs`](../userspace/system/bzinit/src/supervisor.rs).
 
 **Display keys.**

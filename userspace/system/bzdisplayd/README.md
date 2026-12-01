@@ -3,21 +3,21 @@
 `bzdisplayd` is the display server: the only process that draws on the screen.
 It maps the boot framebuffer, loads a TrueType font, and renders as terminal text every byte that the programs on screen write to their stdout and stderr.
 Those arrive on two display pipes that `bzinit` creates: the stdout pipe on fd 0 and the stderr pipe on fd 3.
-It understands a small subset of ANSI escape sequences: cursor movement, erase, the alternate screen, and 16 colors with bold.
+It understands a small subset of ANSI escape sequences: cursor movement, erase (in the current background color), the alternate screen, and colors (16, xterm's 256 and true color) with bold.
 Text on the stderr pipe is red unless its program chose a color.
 It keeps a scrollback of the lines that left the top of the screen, shown with Shift-PgUp and Shift-PgDn.
 It is not a window system: there is no compositing and no client protocol.
-It does not read the keyboard: keys go to the kernel TTY, which echoes them into the stdout pipe through the shell's output, and passes bzdisplayd only the scrollback keys.
+It does not read the keyboard: keys go to the kernel TTY, which echoes them into the stdout pipe, and passes bzdisplayd only the scrollback keys. What programs write to the terminal itself (`/dev/tty`: the password prompts of `su` and `passwd`) comes into the stdout pipe the same way, because bzdisplayd registers that pipe with the kernel at start.
 
 See [ARCHITECTURE.md](../../../ARCHITECTURE.md), [the boot walkthrough](../../../docs/explanation/walkthroughs/boot-to-shell.md), [the escape-sequence spec](../../../docs/specs/bzdisplayd-escapes.md) and [the glossary](../../../docs/glossary.md) (framebuffer, TTY, CSI, SGR, display pipe).
 
 ## Start reading here
 
-1. `src/main.rs` `main`: map the framebuffer, load the font, read the configuration, publish the window size, enter the render loop.
-2. `src/main.rs` `render_loop`: each 50 ms round takes the display keys, then reads both pipes oldest write first and draws, then blinks the cursor while idle.
+1. `src/main.rs` `main`: map the framebuffer, load the font, read the configuration, publish the window size, register the stdout pipe as the terminal's output (`register_terminal_output`), enter the render loop.
+2. `src/main.rs` `render_loop`: each 50 ms round takes the display keys, then reads both pipes oldest write first into the cells, then brings the pixels up to date once (`TextRenderer::flush`), and blinks the cursor while idle.
 3. `src/main.rs` `Stream::feed` and `Stream::dispatch_csi`: the per-pipe escape-sequence state machine (`AnsiState`), UTF-8 assembly and the table of supported sequences.
 4. `src/sgr.rs` `Attributes::apply`: colors and bold (SGR, Select Graphic Rendition).
-5. `src/text_renderer.rs` `TextRenderer`: the cell grid, the cursor, wrapping, scrolling, the alternate screen and the scrollback view.
+5. `src/text_renderer.rs` `TextRenderer`: the cell grid, the cursor, wrapping, scrolling, the alternate screen, the scrollback view, and `flush`, which paints only the cells that changed.
 6. `src/framebuffer.rs` `FramebufferSurface` and `src/pixel_format.rs` `PixelFormat`: pixels in whatever layout the framebuffer has.
 
 ## How text reaches the screen
@@ -25,6 +25,7 @@ See [ARCHITECTURE.md](../../../ARCHITECTURE.md), [the boot walkthrough](../../..
 ```mermaid
 sequenceDiagram
     participant Prog as program (fd 1, fd 2)
+    participant Tty as kernel TTY (/dev/tty, key echo)
     participant Out as stdout display pipe
     participant Err as stderr display pipe
     participant K as kernel pipe (WriteRecord numbers)
@@ -34,17 +35,19 @@ sequenceDiagram
     participant FB as FramebufferSurface
     Prog->>Out: write(1, "ok\n")
     Prog->>Err: write(2, "error\n")
+    Tty->>Out: "Password: " written to /dev/tty, typed keys
     D->>K: ioctl BZ_PIPE_OLDEST_WRITE on fd 0 and fd 3
     K-->>D: stdout write is older
     D->>Out: read(0) that write
     D->>S: stdout Stream (white by default)
     D->>Err: read(3) the next write
     D->>S: stderr Stream (red by default)
-    S->>R: set_pen, draw_str, move_to, ...
-    R->>FB: fill_rect, draw_bitmap, scroll_up
+    S->>R: set_pen, draw_str, move_to, ... (cells only)
+    D->>R: flush, once the pipes are drained
+    R->>FB: scroll_up, blit (only the cells that changed)
 ```
 
-Each glyph comes from `bazzulto_display::font_manager::FontManager` (BSL, `userspace/libraries/bsl/Bazzulto.Display`), which rasterizes `JetBrainsMono` from `/system/fonts/JetBrainsMono/` into a coverage bitmap. `FramebufferSurface::draw_bitmap` blends it onto the pixels. Bold text uses `JetBrainsMono-Bold.ttf`, loaded the first time bold text is drawn (`TextRenderer::bold_font`); without that file, bold looks like regular text.
+Each glyph comes from `bazzulto_display::font_manager::FontManager` (BSL, `userspace/libraries/bsl/Bazzulto.Display`), which rasterizes `JetBrainsMono` from `/system/fonts/JetBrainsMono/` into a coverage bitmap. `TextRenderer::render_cell` blends it between the cell's two colors into a cell image ("Drawing" below). Bold text uses `JetBrainsMono-Bold.ttf`, loaded the first time bold text is drawn (`TextRenderer::bold_font`); without that file, bold looks like regular text.
 
 ### Two pipes, one order
 
@@ -52,16 +55,45 @@ stdout and stderr are separate pipes so bzdisplayd knows which bytes are error o
 
 Each pipe has its own `Stream`: its own escape-sequence parser state, partial UTF-8 character and SGR attributes. A color set on stdout does not leak into stderr, and an escape sequence split across two writes is still understood if the other pipe's text is drawn in between.
 
+### Drawing: cells first, pixels once per round
+
+`Stream::feed` never touches a pixel. Every operation (`draw_str`, `newline`, `clear_screen`, `erase_to_end_of_line`, the alternate screen, `page_up`) changes only `TextRenderer`'s cells. When `render_loop` has drained the pipes (or read 64 KiB, `FLUSH_EVERY`), `TextRenderer::flush` brings the framebuffer up to date:
+
+```mermaid
+flowchart TD
+    A["pending_scroll lines?"] -->|yes| B["FramebufferSurface::scroll_up the rows still on screen, shift shown[] with them"]
+    A -->|no| C
+    B --> C["for each cell on view: the cell (scrollback or live), colors swapped under the cursor"]
+    C --> D{"shown[i] == cell?"}
+    D -->|yes| E["skip"]
+    D -->|no| F["cell image from cell_images (render_cell on a miss), FramebufferSurface::blit"]
+    F --> G["shown[i] = cell"]
+```
+
+- `shown` is what each cell position shows on the framebuffer now. Only cells that differ are painted, so the blinking cursor costs two cells, and leaving the alternate screen or paging the scrollback costs the cells that differ.
+- `pending_scroll` counts the lines the live screen scrolled since the last flush. A burst of output that scrolls a hundred lines moves the pixels once, by the whole amount, instead of a hundred times.
+- A cell image is the cell's pixels, rendered once per (character, bold, foreground, background) and packed in the framebuffer's format: the background, and the glyph's coverage blended between the two colors (`blend`, with a sharpening curve) and cut to the cell. Painting a cell is `line_height` row copies (`FramebufferSurface::blit`); no color is blended or packed per pixel after that. Up to 4096 images are kept (`CELL_IMAGE_CAPACITY`; a full cache is emptied).
+- Because a glyph is cut to its cell, a cell never draws on its neighbours, and painting cells in any order gives the same pixels: the screen-kept and scrollback tests compare pixels drawn at different times.
+
+Measured in QEMU (TCG on an Apple M-series host, 800 x 600, 99 x 37 cells), by the guest's monotonic clock:
+
+| Work | Before (every operation drew at once, each glyph blended pixel by pixel) | After |
+|---|---|---|
+| `cat` of 420 KB of `od -c` output (6000 lines, all scrolling) | 2.89 s | 0.25-0.30 s |
+| Shift-PgUp / Shift-PgDn (a full repaint of `od` text) | 3.2-3.8 ms (10 ms once) | 1.1-1.3 ms |
+
+The QEMU case `display: a big cat is drawn fast` fails above 2 s for the `cat`, which catches a return to the old way.
+
 ## Supported escape sequences
 
 A CSI (Control Sequence Introducer) sequence is `ESC [`, parameter bytes, then one final byte in `0x40..0x7E`. The exact contract is [docs/specs/bzdisplayd-escapes.md](../../../docs/specs/bzdisplayd-escapes.md).
 
 | Sequence | Effect | Handled by |
 |---|---|---|
-| `ESC[2J` | Clear the screen | `TextRenderer::clear_screen` |
+| `ESC[2J` | Clear the screen, in the current background color | `TextRenderer::clear_screen` |
 | `ESC[H` | Cursor to row 1, column 1 | `TextRenderer::move_to` |
 | `ESC[<row>;<col>H` (also `f`) | Cursor to a 1-based position, clamped to the grid | `TextRenderer::move_to` |
-| `ESC[K` | Erase from the cursor to the end of the line | `TextRenderer::erase_to_end_of_line` |
+| `ESC[K` | Erase from the cursor to the end of the line, in the current background color | `TextRenderer::erase_to_end_of_line` |
 | `ESC[<n>C` / `ESC[<n>D` | Cursor right / left by n (default 1) | `cursor_forward` / `cursor_backward` |
 | `ESC[<n>;...m` | Colors and attributes (see "Colors") | `sgr::Attributes::apply` |
 | `ESC[?25l` / `ESC[?25h` | Hide / show the cursor | `Terminal::cursor_enabled` |
@@ -82,6 +114,8 @@ Every other CSI sequence is read to its final byte and dropped. An `ESC` not fol
 | `39` | foreground: the terminal's default, white |
 | `40`-`47`, `100`-`107` | background: palette color 0-7, 8-15 |
 | `49` | background: the terminal's default, black |
+| `38;5;n`, `48;5;n` | foreground, background: color `n` of xterm's 256 |
+| `38;2;r;g;b`, `48;2;r;g;b` | foreground, background: that RGB color (true color) |
 
 The palette is xterm's 16 default colors (`src/sgr.rs` `PALETTE`):
 
@@ -96,7 +130,11 @@ The palette is xterm's 16 default colors (`src/sgr.rs` `PALETTE`):
 | 6 | cyan | 0, 205, 205 | 14 | bright cyan | 0, 255, 255 |
 | 7 | white | 229, 229, 229 | 15 | bright white | 255, 255, 255 |
 
-**stderr is red.** Text on the stderr pipe whose program chose no foreground is palette red (205, 0, 0). Precisely: each stream starts, and returns after `ESC[0m`, with the foreground `Ink::StreamDefault`, which is white on stdout and red on stderr. Any explicit foreground (`30`-`37`, `90`-`97`, or `39`) replaces it until the next `0`. A background, bold or inverse alone keeps the red. `sh` relies on this: its prompt and the line being edited go to stderr (POSIX), so it writes `ESC[39m` before the prompt to keep them white, and `ESC[m` once the line is read so the commands' error output is red again (`userspace/programs/sh/src/main.rs`).
+The 256 colors (`sgr::indexed_color`, xterm's `256colres.h`): 0-15 are the palette above; 16-231 a 6 x 6 x 6 color cube, `16 + 36 r + 6 g + b` with each of `r`, `g`, `b` from 0 to 5 standing for the level 0, 95, 135, 175, 215 or 255; 232-255 a gray ramp from 8 to 238 in steps of 10. `38` and `48` take the fields after them as their arguments (`5;n`, or `2;r;g;b`); bad or missing arguments drop the whole color, and its arguments are never read as instructions of their own. The colon form of ITU T.416 (`38:2::r:g:b`) is not understood. `tput setaf`/`setab` take 0-255 and write `38;5;n`/`48;5;n` past 15.
+
+**Erase uses the background color (BCE).** `ESC[2J`, `ESC[K`, the row a scroll brings in at the bottom, the blank alternate screen, and the cell a backspace erases all take the background the stream's SGR has chosen (`Attributes::erase_background`), as xterm's background color erase does: `ESC[44m ESC[2J` gives a blue screen, and a status line drawn with `ESC[7m` ... `ESC[K` keeps its color to the right edge. Inverse video does not swap that color. The margins around the grid stay black.
+
+**stderr is red.** Text on the stderr pipe whose program chose no foreground is palette red (205, 0, 0). Precisely: each stream starts, and returns after `ESC[0m`, with the foreground `Ink::StreamDefault`, which is white on stdout and red on stderr. Any explicit foreground (`30`-`37`, `90`-`97`, `38;...`, or `39`) replaces it until the next `0`. A background, bold or inverse alone keeps the red. `sh` relies on this: its prompt, the line being edited and its job notices go to stderr (POSIX), so every interactive `sh`, nested ones included, writes `ESC[39m` before them to keep them white, and `ESC[m` after so the commands' error output is red again (`userspace/programs/sh/src/main.rs` `read_command_line`, `builtins.rs` `write_notice`). Other programs do not write their prompts to stderr: `su` and `passwd` write theirs to `/dev/tty`, which reaches this server on the stdout pipe.
 
 Why the display server and not the shell: the shell sees only its own children's descriptors, and a program's stderr may reach the screen without the shell (a service, a background job). Every byte on the stderr pipe passes through bzdisplayd.
 
@@ -104,7 +142,7 @@ Why the display server and not the shell: the shell sees only its own children's
 
 A full-screen program such as `edit` or `less` repaints the whole screen. Without help, when it exits the shell's earlier commands and their output are gone. xterm solved this with two screens: `ESC[?1049h` saves the cursor, puts the main screen away and shows a blank alternate screen; `ESC[?1049l` throws the alternate screen away and brings back the main one and the cursor. The program sends the first at start and the second on every way out.
 
-`TextRenderer` keeps the main screen as a copy of its cells (`SavedScreen`: each cell's character, colors and weight, and the cursor), taken by `enter_alternate_screen`. `leave_alternate_screen` copies the cells back and repaints every cell, left to right, through the same `paint_cell` that drew it the first time, so the pixels are the same. A second `h` while on the alternate screen, or an `l` while on the main one, does nothing, as in xterm. The SGR state belongs to the streams, not to the screen, so it is not saved. The hide/show state of the cursor (`ESC[?25l`/`h`) is not part of the save either; programs that hide it show it again before they leave.
+`TextRenderer` keeps the main screen as a copy of its cells (`SavedScreen`: each cell's character, colors and weight, and the cursor), taken by `enter_alternate_screen`, which then clears the screen in the current background color. `leave_alternate_screen` copies the cells back; the next `flush` paints the cells that differ from the alternate screen from the same cell images that drew them the first time, so the pixels are the same. A second `h` while on the alternate screen, or an `l` while on the main one, does nothing, as in xterm. The SGR state belongs to the streams, not to the screen, so it is not saved. The hide/show state of the cursor (`ESC[?25l`/`h`) is not part of the save either; programs that hide it show it again before they leave.
 
 ## Scrollback
 
@@ -122,7 +160,7 @@ flowchart LR
 ```
 
 - **Keys.** bzdisplayd does not read the keyboard, so the kernel picks the scrollback keys out: the virtio keyboard driver hands Shift-PgUp and Shift-PgDn to `tty_receive_display_key` instead of the line discipline, so they never reach the foreground program, and `tty_receive_char` notes every other key (keyboard or serial) as `DISPLAY_KEY_OTHER`. `render_loop` collects them every 50 ms with the ioctl `BZ_TIOCGDISPLAYKEYS` on `/dev/tty`, which only a process with `CAP_DISPLAY` may make.
-- **View.** `TextRenderer::view_offset` is how many lines the view is moved back. Shift-PgUp adds one screen (the number of rows), up to the oldest stored line; Shift-PgDn takes one away. `repaint` draws the top `view_offset` rows from the scrollback and the live screen below them. Any other key, and any new output, sets it back to 0 (`return_to_live`) before anything else is drawn. The cursor is not drawn while the view is moved back.
+- **View.** `TextRenderer::view_offset` is how many lines the view is moved back. Shift-PgUp adds one screen (the number of rows), up to the oldest stored line; Shift-PgDn takes one away. `flush` shows the top `view_offset` rows from the scrollback and the live screen below them. Any other key, and any new output, sets it back to 0 (`return_to_live`) before anything else is drawn. The cursor is not drawn while the view is moved back.
 - **Alternate screen.** It has no scrollback, as in xterm: lines scrolled off it are not stored, and the scrollback keys do nothing while it is shown. Leaving it brings back the main screen with its history.
 - **Size.** The ring holds `scrollback_screens` screens of history, each as many lines as the screen has rows (`Scrollback::for_screens`). So the history is that many pages of Shift-PgUp whatever the resolution and font. `ESC[2J` does not push the cleared screen into it (as in xterm).
 
@@ -141,6 +179,7 @@ Why a file of its own and not a key in `bzdisplayd.service`: the service file is
 - Started by [bzinit](../bzinit/README.md) from `userspace/config/services/bzdisplayd.service`, with `is_display_server = "true"` (fd 0 is the read end of the stdout display pipe, fd 3 that of the stderr one), `capabilities = ["display"]` and `restart = "always"`. Its own messages (errors at start) go to `/data/logs/bzdisplayd.log`.
 - `FramebufferSurface::open` calls `raw_framebuffer_map` (kernel `sys_framebuffer_map` in `kernel/src/systemcalls/threads.rs`). The kernel refuses unless the caller holds `CAP_DISPLAY`. The call returns the mapped address, width, height, stride, bits per pixel, and the size and position of each color channel.
 - `publish_window_size` opens `/dev/tty` and calls `ioctl(TIOCSWINSZ)` with the text grid from `TextRenderer::grid_size`. The kernel (`kernel/src/systemcalls/terminal.rs` `sys_ioctl`) stores it with `tty_set_winsize`, so later `TIOCGWINSZ` calls from the shell, `edit` or `tput` return the size that is really on screen, not the kernel console's own grid.
+- `register_terminal_output` opens `/dev/tty` and calls the Bazzulto ioctl `BZ_TIOCSDISPLAYPIPE` with fd 0: from then on the kernel puts what programs write to the terminal and the echo of typed keys into the stdout pipe, besides the serial line (`kernel/src/drivers/README.md`, "Output"). Only a `CAP_DISPLAY` process may, since the echo is what is typed.
 - `render_loop` calls the Bazzulto ioctls `BZ_PIPE_OLDEST_WRITE` on both pipes and `BZ_TIOCGDISPLAYKEYS` on `/dev/tty` ([syscall ABI spec](../../../docs/specs/syscall-abi.md), "Bazzulto ioctl requests").
 
 ## Contracts
@@ -148,7 +187,7 @@ Why a file of its own and not a key in `bzdisplayd.service`: the service file is
 - **One writer.** Only a process with `CAP_DISPLAY` can map the framebuffer, and only `bzinit` can grant it. Other programs draw by writing text and escape sequences to stdout or stderr.
 - **Wrap is deferred, like a VT100.** A character written in the last column leaves the cursor past it; the next character wraps first (`TextRenderer::draw_char`). A full last row therefore does not scroll until something more is printed. `sh` line editing depends on this.
 - **Pixel format.** Nothing about the pixel is assumed. `PixelFormat::new` accepts 16, 24 and 32 bits per pixel with each channel 1 to 16 bits wide, inside the pixel and not overlapping; `pack` scales each 8-bit channel to the channel's size. Any other layout makes bzdisplayd exit with `unsupported framebuffer pixel format: <reason>` in its log, rather than draw garbage. Rows are `stride` bytes apart, which may be more than `width × bytes per pixel`.
-- **Every cell remembers how it was drawn** (`Cell`: character, colors, bold), so the cursor, the alternate screen and the scrollback view can repaint any cell exactly.
+- **Every cell remembers how it is drawn** (`Cell`: character, colors, bold), and `shown` what the framebuffer shows, so `flush` can repaint any cell exactly and skip the ones that did not change. Nothing else writes the framebuffer: the kernel draws on it only for its panic screen.
 - **The grid size is reported once,** at start. A program that wants the size asks the TTY with `TIOCGWINSZ`.
 - **Reads are non-blocking.** `render_loop` sets `O_NONBLOCK` on fd 0 and fd 3 and sleeps 50 ms when there is no data and no key, so the cursor can blink every 500 ms.
 - If no font loads, `render_loop_no_font` keeps draining both pipes so writers never block on a full pipe.
@@ -158,22 +197,21 @@ Why a file of its own and not a key in `bzdisplayd.service`: the service file is
 | File | Role |
 |---|---|
 | `src/main.rs` | Entry point, `read_scrollback_screens`, `publish_window_size`, `render_loop`, `Stream` (`feed`, `dispatch_csi`), `parse_csi_number`. |
-| `src/sgr.rs` | `Color`, the 16-color `PALETTE`, `Ink`, `Attributes` (SGR parsing and the stream default). Pure: host tests. |
+| `src/sgr.rs` | `Color`, the 16-color `PALETTE`, `indexed_color` (the 256), `Ink`, `Attributes` (SGR parsing, the stream default, the erase background). Pure: host tests. |
 | `src/scrollback.rs` | `Scrollback` ring buffer and `screens_from_config`. Pure: host tests. |
 | `src/pixel_format.rs` | `PixelFormat`, `Channel`: checking a framebuffer layout and packing colors. Pure: host tests. |
-| `src/text_renderer.rs` | `TextRenderer`: cell grid (up to 128 x 256), cursor, pen, wrap, scroll, cursor drawing, the saved main screen (`SavedScreen`), the scrollback view. |
-| `src/framebuffer.rs` | `FramebufferSurface`: the mapped framebuffer and its pixel primitives (`fill_rect`, `draw_bitmap`, `scroll_up`). |
+| `src/text_renderer.rs` | `TextRenderer`: cell grid (up to 128 x 256), cursor, pen, wrap, scroll, the saved main screen (`SavedScreen`), the scrollback view, `flush` with `shown` and the cell images. |
+| `src/framebuffer.rs` | `FramebufferSurface`: the mapped framebuffer and its primitives on packed pixels (`fill_rect`, `blit`, `scroll_up`). |
 | `../bzdisplayd-tests/` | Host unit tests of the three pure files, included with `#[path]` (`make test`). |
 
 ## Tests
 
-- Host (`cargo test --manifest-path userspace/Cargo.toml -p bzdisplayd-tests`): SGR parsing and colors (`tests/sgr.rs`), scrollback ring and sizing and the configuration value (`tests/scrollback.rs`), pixel packing for XRGB8888, XBGR8888, RGB565, RGB555, 24 bpp and 10-bit channels and the refusals (`tests/pixel_format.rs`).
-- QEMU (`tests/run_qemu.py`, cases `display: *` and `tput: *`): palette pixels on a screendump, stderr red, an explicit color on stderr wins, stdout and stderr in write order, Shift-PgUp shows earlier lines and a key brings the live screen back (screendumps compared), no scrollback on the alternate screen, Shift-PgUp never reaches the program. QEMU's ramfb is 32 bpp, so 16 and 24 bpp are covered by the host tests only.
+- Host (`cargo test --manifest-path userspace/Cargo.toml -p bzdisplayd-tests`): SGR parsing and colors, the 256 colors, `38`/`48` and their bad forms, the erase background (`tests/sgr.rs`), scrollback ring and sizing and the configuration value (`tests/scrollback.rs`), pixel packing and storing for XRGB8888, XBGR8888, RGB565, RGB555, 24 bpp and 10-bit channels and the refusals (`tests/pixel_format.rs`).
+- QEMU (`tests/run_qemu.py`, cases `display: *` and `tput: *`): palette pixels on a screendump, stderr red, an explicit color on stderr wins, stdout and stderr in write order, Shift-PgUp shows earlier lines and a key brings the live screen back (screendumps compared), no scrollback on the alternate screen, the prompts of `su`, `passwd` and the shell `su` starts are not red, `ESC[2J`/`ESC[K`/scrolled-in lines and the alternate screen take the background color, 256-color and true-color backgrounds, a 420 KB `cat` takes under 2 s, Shift-PgUp never reaches the program. QEMU's ramfb is 32 bpp, so 16 and 24 bpp are covered by the host tests only.
 
 ## Limitations
 
 - Limitation: the window size is never updated after start, and there is no `SIGWINCH`.
-- Limitation: only the 16-color SGR forms; `38;5;n` and `38;2;r;g;b` (256 colors, true color) are read as separate numbers. Erase (`ESC[K`, `ESC[2J`) uses black, not the current background color.
-- Limitation: other programs that write prompts to stderr (`su`, `passwd`, a nested `sh`) show them in red; only the interactive `sh` picks its own color.
-- Limitation: a full repaint (scrollback page, leaving the alternate screen) draws every cell, which takes a visible moment on a large grid.
+- Limitation: a program that writes a prompt to stderr without choosing a color shows it in red; `sh`, `su` and `passwd` do not.
+- Limitation: the SGR colon form (`38:2::r:g:b`) is skipped; only the `;` form sets a 256 or true color.
 - Limitation: Shift-PgUp and Shift-PgDn come only from the virtio keyboard; the serial console has no Shift key events (its host terminal keeps its own scrollback).

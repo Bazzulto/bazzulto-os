@@ -146,11 +146,16 @@ impl ParseError {
 struct Parser<'a> {
     tokens: &'a [Token],
     index:  usize,
+    /// Set when the tokens ran out where a list inside an open compound
+    /// command (or a `case` clause) expects its next command: the parser
+    /// stays in that state whatever simple commands are added
+    /// (`read_complete_list`, `only_simple_commands`).
+    needs_more_commands: bool,
 }
 
 impl<'a> Parser<'a> {
     fn new(tokens: &'a [Token]) -> Self {
-        Parser { tokens, index: 0 }
+        Parser { tokens, index: 0, needs_more_commands: false }
     }
 
     fn peek(&self) -> Option<&'a Token> {
@@ -195,10 +200,11 @@ impl<'a> Parser<'a> {
 /// §2.10.1: the shell reads a whole command before it runs any of it, and a
 /// command may span lines: an open quote, `${`, `$(` or `((`, a
 /// backslash-newline, an unfinished `if`/`while`/... or a trailing `&&`.
-/// Here-document bodies are lines too. The text read so far is tokenized
-/// again after each line, so one rule covers every case: if the lexer says
-/// "unterminated" (`lexer::is_unterminated`) or the parser says `NeedMore`,
-/// read one more line.
+/// Here-document bodies are lines too. One rule covers every case: if the
+/// lexer says "unterminated" (`lexer::is_unterminated`) or the parser says
+/// `NeedMore`, read one more line. Neither looks at a line twice when it
+/// can be helped, so a long command costs time in proportion to its length
+/// (comments below).
 ///
 /// `read_line(continuation)` returns the next line without its newline, or
 /// `None` at the end of the input; `continuation` is true for every line
@@ -208,46 +214,93 @@ impl<'a> Parser<'a> {
 /// `Err(message)` for a syntax error, including the end of the input in
 /// the middle of a command.
 pub fn read_complete_list(read_line: &mut dyn FnMut(bool) -> Option<String>) -> Result<Option<CompoundList>, &'static str> {
-    let mut text = String::new();
+    // The lines are lexed in pieces. When the text lexes without error, it
+    // ends in a newline outside any quote, `${`, `$(` or `((`, with every
+    // here-document body read: the lexer is back in its initial state, so
+    // lexing more text on its own gives the same tokens as lexing it after
+    // that text (the token before it is a newline in both cases). Those
+    // tokens are kept in `tokens` and their text is never lexed again; only
+    // `pending`, the lines since that point, is. So a long compound command
+    // costs one lexing pass per line, not one pass over everything read so
+    // far. Only text inside one open quote is lexed again for each new line.
+    //
+    // The parser starts from the first token every time, so it is skipped
+    // when its answer is known: if it last stopped for want of the next
+    // command of an open compound command (`{`, `do`, `then`, a `case`
+    // clause...) and the new tokens are only complete simple commands, it
+    // would stop in the same place again (`only_simple_commands`). A
+    // thousand-line function body is parsed once, at its closing word.
+    let mut tokens: Vec<Token> = Vec::new();
+    let mut pending = String::new();
+    let mut read_any = false;
+    let mut needs_more_commands = false;
     // Why the text read so far is not complete yet.
     let mut incomplete = "";
     loop {
-        let line = match read_line(!text.is_empty()) {
+        let line = match read_line(read_any) {
             Some(line) => line,
-            None if text.is_empty() => return Ok(None),
+            None if !read_any => return Ok(None),
             None => return Err(incomplete),
         };
-        text.push_str(&line);
-        text.push('\n');
+        read_any = true;
+        pending.push_str(&line);
+        pending.push('\n');
 
         // Here-document bodies the lexer reads become part of the text, so
         // that the next pass finds them in place instead of asking again.
         let mut bodies = String::new();
-        let tokens = {
+        let lexed = {
             let mut next_line = || {
                 let line = read_line(true)?;
                 bodies.push_str(&line);
                 bodies.push('\n');
                 Some(line)
             };
-            crate::lexer::tokenize_with_reader(&text, &mut next_line)
+            crate::lexer::tokenize_with_reader(&pending, &mut next_line)
         };
-        text.push_str(&bodies);
+        pending.push_str(&bodies);
 
-        let tokens = match tokens {
-            Ok(tokens) => tokens,
+        match lexed {
+            Ok(new_tokens) => {
+                let answer_known = needs_more_commands && only_simple_commands(&new_tokens);
+                tokens.extend(new_tokens);
+                pending.clear();
+                if answer_known { continue; }
+            }
             Err(message) if crate::lexer::is_unterminated(message) => {
                 incomplete = message;
                 continue;
             }
             Err(message) => return Err(message),
-        };
-        match parse_compound_list(&tokens) {
+        }
+        let mut parser = Parser::new(&tokens);
+        match parse_list(&mut parser, ListContext::TopLevel) {
             Ok(list) => return Ok(Some(list)),
-            Err(ParseError::NeedMore) => incomplete = ParseError::NeedMore.message(),
+            Err(ParseError::NeedMore) => {
+                incomplete = ParseError::NeedMore.message();
+                needs_more_commands = parser.needs_more_commands;
+            }
             Err(error) => return Err(error.message()),
         }
     }
+}
+
+/// True if `tokens` (the tokens of whole lines) are only simple commands
+/// that the parser takes without an error and without leaving anything
+/// open: no reserved word (which may start or end a compound command), no
+/// `(`, `)` or `;;`, every `|`, `&&`, `||` and redirection followed by a
+/// word, and a newline at the end. Added where a list expects its next
+/// command (`Parser::needs_more_commands`), they leave the parser there.
+fn only_simple_commands(tokens: &[Token]) -> bool {
+    let word_follows = |index: usize| matches!(tokens.get(index + 1), Some(Token::Word(_)));
+    tokens.last() == Some(&Token::Newline)
+        && tokens.iter().enumerate().all(|(index, token)| match token {
+            Token::Word(word) => !is_reserved_word(word),
+            Token::Newline | Token::Semi | Token::Amp => true,
+            Token::LParen | Token::RParen | Token::SemiSemi => false,
+            Token::Pipe | Token::PipeOr | Token::AmpAmp => word_follows(index),
+            _ => word_follows(index), // a redirection operator
+        })
 }
 
 /// Parse a flat token list into a `CompoundList` (a sequence of `AndOrItem`s).
@@ -327,6 +380,7 @@ fn parse_list(parser: &mut Parser, ctx: ListContext) -> Result<CompoundList, Par
         if parser.is_at_end() {
             // End of tokens inside a compound command → need more input.
             if ctx != ListContext::TopLevel {
+                parser.needs_more_commands = true;
                 return Err(ParseError::NeedMore);
             }
             break;
@@ -820,7 +874,10 @@ fn parse_case_body(parser: &mut Parser) -> Result<CompoundList, ParseError> {
         match parser.peek() {
             Some(Token::SemiSemi) => break,
             Some(Token::Word(w)) if matches!(w.as_str(), ";&" | ";;&" | "esac") => break,
-            None => return Err(ParseError::NeedMore),
+            None => {
+                parser.needs_more_commands = true;
+                return Err(ParseError::NeedMore);
+            }
             _ => {}
         }
         let (pipeline, separator) = parse_and_or(parser, ListContext::TopLevel)?;

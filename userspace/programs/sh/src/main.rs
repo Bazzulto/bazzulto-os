@@ -666,7 +666,9 @@ fn read_key(state: &mut ShellState, prompt: &str, line: &[u8], cursor: usize, sa
         if n == EINTR {
             if PENDING_TRAPS.load(Ordering::Relaxed) != 0 {
                 tty_restore_mode(saved_termios);
-                term_write(b"\n");
+                // SGR 0 first: the action's error output is red again, as
+                // any command's (`read_command_line`, ESC[39m).
+                term_write(b"\x1b[m\n");
                 run_pending_traps(state);
                 tty_enter_raw_mode();
                 term_write(b"\x1b[39m");
@@ -1152,18 +1154,19 @@ fn read_command_line(state: &mut ShellState, history: &mut Vec<String>, continua
     } else {
         state.vars.get("PS1").unwrap_or("$ ")
     });
+    if !continuation {
+        builtins::report_finished_jobs(state);
+    }
     // The prompt and the line being edited go to stderr, which
     // bzdisplayd draws in red unless the writer picks a color. They are
     // the shell's own interface, not error output: SGR 39 (the
     // terminal's default foreground) keeps them white, and SGR 0 once
-    // the line is read gives the commands' stderr its red back. A
-    // separate write, so the prompt still starts a `[stderr]` line on
-    // the serial console.
+    // the line is read gives the commands' stderr its red back. Every
+    // interactive shell does this, a nested one (`sh`, the shell `su`
+    // starts) as well as the first. A separate write, so the prompt still
+    // starts a `[stderr]` line on the serial console.
     if state.is_interactive {
         write_err("\x1b[39m");
-    }
-    if !continuation {
-        builtins::report_finished_jobs(state);
     }
     write_err(&prompt);
 

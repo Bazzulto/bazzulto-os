@@ -12,6 +12,12 @@
 //! its line editing (ICANON) but its ECHO flag is cleared, so the kernel's
 //! line discipline does not print the keys (kernel/src/drivers/tty.rs).
 //!
+//! The prompt is written to /dev/tty as well, never to stderr: it is a
+//! question to the person, not an error, and bzdisplayd draws stderr in
+//! red. The kernel shows what is written to the terminal through
+//! bzdisplayd's stdout pipe, in the terminal's default colors (tty.rs,
+//! "Terminal output").
+//!
 //! Turning echo off is a change to a shared device: if the program died with
 //! echo off, the shell would be left typing blind. So the saved mode is
 //! written back on every way out: the normal end, and a handler for the

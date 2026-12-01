@@ -163,7 +163,7 @@ pub fn execute_pipeline_async(pipeline: &Pipeline, state: &mut ShellState) -> i3
     state.last_background_pid = Some(pid);
     let id = add_job(state, pid, pipeline_text(pipeline), false);
     if state.is_interactive {
-        write_err(&alloc::format!("[{}] {}\n", id, pid));
+        crate::builtins::write_notice(&alloc::format!("[{}] {}\n", id, pid));
     }
     0
 }

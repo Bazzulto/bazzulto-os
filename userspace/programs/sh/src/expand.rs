@@ -601,22 +601,23 @@ fn get_param_value(param: &str, state: &mut ShellState) -> String {
 
 /// Like `get_param_value` but returns None if unset (for :- := :? etc.).
 fn get_param_value_opt(param: &str, state: &ShellState) -> Option<String> {
-    // Single-character special parameters.
-    if param.len() == 1 {
-        let ch = param.chars().next().unwrap();
-        if is_special_param_char(ch as u8) {
-            return Some(expand_special(ch, state));
-        }
-    }
-
-    // Multi-digit positional parameter: ${10} ${11} ...
-    if param.chars().all(|c| c.is_ascii_digit()) {
+    // Positional parameters first, one digit or more: ${1%x}, ${10:-y}.
+    // `expand_special` knows only `0` of the digits.
+    if !param.is_empty() && param.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(n) = param.parse::<usize>() {
             if n == 0 {
                 // ${0} — unspecified per spec; we return shell name.
                 return Some(state.shell_name.clone());
             }
             return state.positional_params.get(n - 1).cloned();
+        }
+    }
+
+    // Single-character special parameters.
+    if param.len() == 1 {
+        let ch = param.chars().next().unwrap();
+        if is_special_param_char(ch as u8) {
+            return Some(expand_special(ch, state));
         }
     }
 

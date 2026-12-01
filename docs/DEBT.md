@@ -143,7 +143,6 @@ pasar sus buffers al heap.
 
 - Tras hacer scroll, la primera fila de texto queda recortada (600 px no es
   múltiplo de la celda de 16 px).
-- El eco del kernel en modo cooked (`^C`, teclas sin lector) va solo a la UART.
 - stdout y stderr interactivos son pipes hacia `bzdisplayd`: un programa no
   puede distinguir "terminal" de "pipe" (`more` decide por el teclado).
   `tcgetattr` da `ENOTTY` en ellos, pero `ioctl(TIOCGWINSZ)` tiene éxito
@@ -200,8 +199,7 @@ Sin pendientes.
 
 ## 8. Editor (`edit`, M10)
 
-- Sin resaltado de sintaxis: `bzdisplayd` solo entiende vídeo inverso,
-  faltan los colores SGR 30–37.
+- Sin resaltado de sintaxis (`bzdisplayd` ya entiende colores SGR).
 - Edita byte a byte: con caracteres UTF-8 de varios bytes el cursor y las
   columnas se desalinean.
 - Un Esc suelto se reconoce al llegar la tecla siguiente (la TTY no tiene

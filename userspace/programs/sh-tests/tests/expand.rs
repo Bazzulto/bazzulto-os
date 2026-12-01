@@ -233,6 +233,17 @@ fn dollar_star_joins_positional_params() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn braced_positional_params_with_operators() {
+    let mut state = ShellState::new();
+    state.positional_params = vec!["a".into(), "0.25s".into()];
+    assert_eq!(expand_word_nosplit("${2}", &mut state), "0.25s");
+    assert_eq!(expand_word_nosplit("${2%%.*}", &mut state), "0");
+    assert_eq!(expand_word_nosplit("${1:-x}", &mut state), "a");
+    assert_eq!(expand_word_nosplit("${3:-unset}", &mut state), "unset");
+    assert_eq!(expand_word_nosplit("${#2}", &mut state), "5");
+}
+
+#[test]
 fn positional_param_one() {
     let mut state = ShellState::new();
     state.positional_params = vec!["first".into(), "second".into()];

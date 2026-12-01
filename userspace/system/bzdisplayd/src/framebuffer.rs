@@ -86,8 +86,19 @@ impl FramebufferSurface {
         })
     }
 
+    /// The layout of one pixel (`pixel_format.rs`): what `fill_rect` and
+    /// `blit` expect their pixels in.
+    pub fn format(&self) -> &PixelFormat {
+        &self.format
+    }
+
     // -----------------------------------------------------------------------
     // Pixel primitives
+    //
+    // They take pixels already packed into the framebuffer's layout
+    // (`PixelFormat::pack`, `PixelFormat::store`): packing scales each
+    // channel with a division, so the callers pack a color once and reuse
+    // it, and nothing here converts a color per pixel.
     // -----------------------------------------------------------------------
 
     /// Byte offset of pixel `(x, y)`.
@@ -96,78 +107,53 @@ impl FramebufferSurface {
         y as usize * self.stride_bytes + x as usize * self.format.bytes_per_pixel
     }
 
-    /// Store a packed pixel at a byte offset, little-endian, with one
-    /// access of the pixel's own width where it has one.
-    #[inline(always)]
-    fn store(&mut self, offset: usize, pixel: u32) {
-        // SAFETY: callers only pass offsets of pixels inside width x height,
-        // which lie inside the mapping. The framebuffer is page aligned and
-        // the stride is a multiple of the pixel size, so 16- and 32-bit
-        // pixels are naturally aligned.
-        unsafe {
-            let address = self.base.add(offset);
-            match self.format.bytes_per_pixel {
-                4 => core::ptr::write_volatile(address as *mut u32, pixel),
-                2 => core::ptr::write_volatile(address as *mut u16, pixel as u16),
-                _ => {
-                    for index in 0..self.format.bytes_per_pixel {
-                        core::ptr::write_volatile(address.add(index), (pixel >> (8 * index)) as u8);
+    /// Fill a rectangle with one packed pixel, clamped to the surface.
+    pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, pixel: u32) {
+        let x_end = (x + w).min(self.width);
+        let y_end = (y + h).min(self.height);
+        if x >= x_end {
+            return;
+        }
+        let count = (x_end - x) as usize;
+        for row in y..y_end {
+            let start = self.offset(x, row);
+            // SAFETY: the row segment lies inside width x height, inside
+            // the mapping. The framebuffer is page aligned and the stride a
+            // multiple of the pixel size, so a 32-bit pixel is aligned.
+            unsafe {
+                let address = self.base.add(start);
+                if self.format.bytes_per_pixel == 4 {
+                    core::slice::from_raw_parts_mut(address as *mut u32, count).fill(pixel);
+                } else {
+                    let row_bytes = core::slice::from_raw_parts_mut(address, count * self.format.bytes_per_pixel);
+                    for pixel_bytes in row_bytes.chunks_exact_mut(self.format.bytes_per_pixel) {
+                        self.format.store(pixel_bytes, pixel);
                     }
                 }
             }
         }
     }
 
-    /// Fill a rectangle with a solid colour.
-    ///
-    /// Coordinates are clamped to the surface bounds.
-    pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, r: u8, g: u8, b: u8) {
-        let x_end = (x + w).min(self.width);
-        let y_end = (y + h).min(self.height);
-        let pixel = self.format.pack(r, g, b);
-
-        for row in y..y_end {
-            for col in x..x_end {
-                self.store(self.offset(col, row), pixel);
-            }
-        }
-    }
-
-    /// Draw a glyph coverage bitmap at `(x, y)` with the given foreground colour
-    /// blended over the given background colour using the coverage byte as alpha.
-    ///
-    /// `bitmap` is a row-major array of coverage bytes (0 = transparent, 255 = opaque).
-    pub fn draw_bitmap(
-        &mut self,
-        x:       u32,
-        y:       u32,
-        bitmap:  &[u8],
-        bm_width:  u32,
-        bm_height: u32,
-        fg_r: u8, fg_g: u8, fg_b: u8,
-        bg_r: u8, bg_g: u8, bg_b: u8,
-    ) {
-        for row in 0..bm_height {
-            let dst_y = y + row;
-            if dst_y >= self.height {
-                break;
-            }
-            for col in 0..bm_width {
-                let dst_x = x + col;
-                if dst_x >= self.width {
-                    break;
-                }
-                let coverage = bitmap[(row * bm_width + col) as usize];
-                let (r, g, b) = blend(coverage, fg_r, fg_g, fg_b, bg_r, bg_g, bg_b);
-                let pixel = self.format.pack(r, g, b);
-                self.store(self.offset(dst_x, dst_y), pixel);
+    /// Copy an image of `w x h` packed pixels (`h` rows of
+    /// `w x bytes per pixel` bytes, as `PixelFormat::store` lays them out)
+    /// to `(x, y)`, one row at a time. The caller keeps the image inside the
+    /// surface.
+    pub fn blit(&mut self, x: u32, y: u32, w: u32, h: u32, image: &[u8]) {
+        let row_bytes = w as usize * self.format.bytes_per_pixel;
+        debug_assert!(x + w <= self.width && y + h <= self.height && image.len() >= row_bytes * h as usize);
+        for row in 0..h {
+            let source = &image[row as usize * row_bytes..][..row_bytes];
+            // SAFETY: the destination row lies inside the mapping (asserted
+            // above) and cannot overlap the heap image.
+            unsafe {
+                core::ptr::copy_nonoverlapping(source.as_ptr(), self.base.add(self.offset(x, y + row)), row_bytes);
             }
         }
     }
 
     /// Scroll the band of `band_height` pixel rows starting at `top` up by
-    /// `pixels` rows, filling the vacated rows at its bottom with black.
-    /// Pixels outside the band are left alone.
+    /// `pixels` rows. The vacated rows at its bottom keep their old pixels:
+    /// the caller paints them. Pixels outside the band are left alone.
     ///
     /// Uses a row-by-row copy rather than a flat memmove to respect the stride
     /// (which may differ from width × bytes per pixel due to hardware alignment).
@@ -184,46 +170,10 @@ impl FramebufferSurface {
                 core::ptr::copy_nonoverlapping(self.base.add(src_offset), self.base.add(dst_offset), row_bytes);
             }
         }
-        self.fill_rect(0, top + kept, self.width, band_height - kept, 0, 0, 0);
     }
 
-    /// Clear the entire framebuffer to black.
-    pub fn clear(&mut self) {
-        self.fill_rect(0, 0, self.width, self.height, 0, 0, 0);
+    /// Fill the entire framebuffer with one packed pixel.
+    pub fn clear(&mut self, pixel: u32) {
+        self.fill_rect(0, 0, self.width, self.height, pixel);
     }
-}
-
-// ---------------------------------------------------------------------------
-// Alpha blending helper (coverage × foreground + (1−coverage) × background)
-// ---------------------------------------------------------------------------
-
-/// Blend: `sharpened_coverage/255 × fg + (1 − sharpened_coverage/255) × bg`.
-///
-/// fontdue outputs linear greyscale coverage (0=transparent, 255=opaque).
-/// On a low-DPI framebuffer the mid-grey anti-alias pixels look blurry, so we
-/// apply a "screen"-mode sharpening curve before blending:
-///
-///   sharpened = 2c − c²/255     (equivalent to 1 − (1−c)²)
-///
-/// This maps:  0→0, 64→112, 128→192, 192→240, 255→255
-/// Mid-grey values are pushed toward white, tightening the glyph edge and
-/// reducing the blurry halo without eliminating anti-aliasing entirely.
-///
-/// Uses integer arithmetic only — no floating-point.
-#[inline(always)]
-fn blend(
-    coverage: u8,
-    fg_r: u8, fg_g: u8, fg_b: u8,
-    bg_r: u8, bg_g: u8, bg_b: u8,
-) -> (u8, u8, u8) {
-    // Apply sharpening curve: sharpened = 2c − c²/255.
-    let c = coverage as u32;
-    let alpha = ((2 * c * 255 - c * c) / 255).min(255);
-    let inv_alpha = 255 - alpha;
-
-    let r = ((fg_r as u32 * alpha + bg_r as u32 * inv_alpha) / 255) as u8;
-    let g = ((fg_g as u32 * alpha + bg_g as u32 * inv_alpha) / 255) as u8;
-    let b = ((fg_b as u32 * alpha + bg_b as u32 * inv_alpha) / 255) as u8;
-
-    (r, g, b)
 }

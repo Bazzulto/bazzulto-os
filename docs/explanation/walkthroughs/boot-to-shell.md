@@ -91,7 +91,7 @@ Where: [`kernel/src/main.rs`](../../../kernel/src/main.rs) `kernel_main` ("Step 
 What happens:
 `kernel_main` reads the HHDM offset first, because every device access goes through it.
 `uart::early_init` makes the PL011 serial port usable, and the first line, `Bazzulto OS (Rust) booting...`, goes out on serial.
-`console::init` starts the framebuffer text console, so later fatal errors show on screen too.
+`console::init` records the framebuffer for the panic screen, so later fatal errors show on screen too; nothing else in the kernel draws there.
 `display::store` saves the framebuffer geometry for `sys_framebuffer_map`, which `bzdisplayd` calls in step 17.
 The kernel prints the bootloader name, the HHDM offset, the usable memory and its own load address.
 
@@ -320,8 +320,8 @@ Where: [`userspace/system/bzdisplayd/src/main.rs`](../../../userspace/system/bzd
 
 What happens:
 `FramebufferSurface::open` calls `sys_framebuffer_map`, which maps the boot framebuffer saved in step 4 into `bzdisplayd`'s address space.
-`bzdisplayd` loads the JetBrainsMono font, clears the screen and reports its text grid size to the terminal with `TIOCSWINSZ` on `/dev/tty`.
-`render_loop` makes fd 0 and fd 3 non-blocking and loops: it reads bytes from the two display pipes in the order they were written, decodes UTF-8 and a small set of ANSI escape sequences (colors included; stderr text is red by default), and draws glyphs.
+`bzdisplayd` loads the JetBrainsMono font, clears the screen, reports its text grid size to the terminal with `TIOCSWINSZ` on `/dev/tty`, and registers its stdout pipe as the terminal's display output (`BZ_TIOCSDISPLAYPIPE`): from then on the kernel puts what programs write to `/dev/tty` and the echo of typed keys into that pipe.
+`render_loop` makes fd 0 and fd 3 non-blocking and loops: it reads bytes from the two display pipes in the order they were written, decodes UTF-8 and a small set of ANSI escape sequences (colors included; stderr text is red by default) into its grid of cells, and then paints the cells that changed.
 It also collects the Shift-PgUp / Shift-PgDn keys from the terminal and moves the view through the scrollback.
 When no data arrives, it blinks the cursor.
 
@@ -366,7 +366,7 @@ Then it enters its loop and writes the prompt `$ ` to stderr (fd 2), after `ESC[
 
 fd 1 and fd 2 are the stdout and stderr display pipes (step 16), so `bzdisplayd` draws the banner and the prompt.
 fd 0 is still the kernel terminal, so keystrokes come from the virtio keyboard.
-When the shell reads the terminal, `sys_read` points the terminal echo at the shell's stdout pipe, so typed characters also appear through `bzdisplayd`.
+The terminal echoes typed characters into the stdout display pipe that `bzdisplayd` registered (step above), so they appear through `bzdisplayd`.
 
 `sys_write` also mirrors every write to fd 1 or fd 2 onto the serial port as `[stdout]` and `[stderr]` lines.
 `tests/run_qemu.py` waits for that `[stderr] $ ` line to know the system has booted.

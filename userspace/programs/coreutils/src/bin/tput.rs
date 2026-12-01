@@ -3,6 +3,9 @@
 // tput clear | cup ROW COL | cols | lines | bold | sgr0 | setaf N | setab N
 //      | el | civis | cnorm | smcup | rmcup
 //
+// setaf and setab take a color 0-255: the 16 colors as 30-37/90-97
+// (40-47/100-107), and the rest of the 256 as 38;5;N (48;5;N).
+//
 // Elsewhere tput looks the capability up in the terminfo database entry of
 // $TERM. Bazzulto has one terminal, bzdisplayd, so the strings are written
 // here directly: each is one of the escape sequences bzdisplayd understands
@@ -45,8 +48,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
         ("lines", 0) => format!("{}\n", window_size()[0]),
         ("bold", 0) => String::from("\x1b[1m"),
         ("sgr0", 0) => String::from("\x1b[m"),
-        ("setaf", 1) => format!("\x1b[{}m", color(&operands[0], 30, 90)),
-        ("setab", 1) => format!("\x1b[{}m", color(&operands[0], 40, 100)),
+        ("setaf", 1) => format!("\x1b[{}m", color(&operands[0], 30, 90, 38)),
+        ("setab", 1) => format!("\x1b[{}m", color(&operands[0], 40, 100, 48)),
         ("el", 0) => String::from("\x1b[K"),
         ("civis", 0) => String::from("\x1b[?25l"),
         ("cnorm", 0) => String::from("\x1b[?25h"),
@@ -63,14 +66,16 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
     raw::raw_exit(0)
 }
 
-/// The SGR number of palette color `operand` (0-15): `normal + n` for
-/// 0-7, `bright + n - 8` for 8-15, as xterm's 16-color terminfo entry.
-fn color(operand: &str, normal: u32, bright: u32) -> u32 {
+/// The SGR parameters of color `operand` (0-255), as xterm-256color's
+/// terminfo `setaf`/`setab`: `normal + n` for 0-7, `bright + n - 8` for
+/// 8-15, and `extended;5;n` (`38;5;n`, `48;5;n`) for 16-255.
+fn color(operand: &str, normal: u32, bright: u32, extended: u32) -> String {
     match number(operand) {
-        value @ 0..=7 => normal + value,
-        value @ 8..=15 => bright + value - 8,
+        value @ 0..=7 => format!("{}", normal + value),
+        value @ 8..=15 => format!("{}", bright + value - 8),
+        value @ 16..=255 => format!("{};5;{}", extended, value),
         _ => {
-            write_stderr(&format!("tput: color '{}' is not 0 to 15\n", operand));
+            write_stderr(&format!("tput: color '{}' is not 0 to 255\n", operand));
             raw::raw_exit(2)
         }
     }

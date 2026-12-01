@@ -87,7 +87,8 @@ fn main() {
     };
 
     // --- Step 3: render initial frame ---
-    surface.clear();
+    let black = surface.format().pack(0, 0, 0);
+    surface.clear(black);
 
     let renderer = TextRenderer::new(
         13.0,
@@ -103,8 +104,10 @@ fn main() {
     //
     // bzinit wired the two display pipes to the stdout and stderr of every
     // service that has `display_output = true`, so their output arrives
-    // here, on fd 0 and fd 3.
+    // here, on fd 0 and fd 3. What programs write to the terminal itself
+    // (/dev/tty) comes on fd 0 too, once the kernel is told so.
     publish_window_size(renderer.grid_size());
+    register_terminal_output();
     let mut terminal = Terminal { renderer, font_manager, surface, cursor_enabled: true };
     render_loop(&mut terminal);
 }
@@ -138,6 +141,26 @@ fn publish_window_size((rows, cols): (u32, u32)) {
     }
     let window_size: [u16; 4] = [rows as u16, cols as u16, 0, 0];
     raw::raw_ioctl(terminal as i32, TIOCSWINSZ, window_size.as_ptr() as u64);
+    raw::raw_close(terminal as i32);
+}
+
+/// Bazzulto ioctl: make the pipe whose read end is `arg` the terminal's
+/// display output (kernel `systemcalls/terminal.rs`, `drivers/tty.rs`
+/// "Terminal output"). `_IOW('B', 3, int)`.
+const BZ_TIOCSDISPLAYPIPE: u64 = 0x4004_4203;
+
+/// Ask the kernel to put what programs write to /dev/tty (the password
+/// prompts of `su` and `passwd`), and the echo of typed keys, into the
+/// stdout display pipe. Without this they would reach only the serial
+/// console. Drawn there in the terminal's default colors, like any stdout.
+fn register_terminal_output() {
+    let terminal = raw::raw_open(b"/dev/tty\0".as_ptr(), 0, 0);
+    if terminal < 0 {
+        return;
+    }
+    if raw::raw_ioctl(terminal as i32, BZ_TIOCSDISPLAYPIPE, OUTPUT_FD as u64) < 0 {
+        write_stderr("bzdisplayd: the terminal's own output will not be shown\n");
+    }
     raw::raw_close(terminal as i32);
 }
 
@@ -184,7 +207,9 @@ struct Stream {
     default_foreground: Color,
     attributes: Attributes,
     ansi_state: AnsiState,
-    csi_buffer: [u8; 16],
+    /// Room for the longest sequence bzdisplayd understands with some to
+    /// spare: `1;38;2;255;255;255;48;2;255;255;255` is 34 bytes.
+    csi_buffer: [u8; 64],
     csi_length: usize,
     /// UTF-8 accumulator — holds a partial multibyte sequence between reads.
     utf8_buffer: [u8; 4],
@@ -198,7 +223,7 @@ impl Stream {
             default_foreground,
             attributes: Attributes::RESET,
             ansi_state: AnsiState::Normal,
-            csi_buffer: [0; 16],
+            csi_buffer: [0; 64],
             csi_length: 0,
             utf8_buffer: [0; 4],
             utf8_length: 0,
@@ -208,7 +233,7 @@ impl Stream {
     /// Give the renderer this stream's colors.
     fn apply_pen(&self, terminal: &mut Terminal) {
         let (foreground, background) = self.attributes.colors(self.default_foreground);
-        terminal.renderer.set_pen(foreground, background, self.attributes.bold);
+        terminal.renderer.set_pen(foreground, background, self.attributes.bold, self.attributes.erase_background());
     }
 
     /// Draw bytes read from this stream.
@@ -277,7 +302,7 @@ impl Stream {
 
             match core::str::from_utf8(&self.utf8_buffer[..self.utf8_length]) {
                 Ok(text) => {
-                    terminal.renderer.draw_str(text, &mut terminal.font_manager, &mut terminal.surface);
+                    terminal.renderer.draw_str(text);
                     self.utf8_length = 0;
                 }
                 // Four bytes never formed a valid codepoint — discard.
@@ -302,9 +327,9 @@ impl Stream {
     ///   ESC [ ? 25 l / h   — hide / show the cursor
     ///   ESC [ ? 1049 h / l — switch to the alternate screen / back to the main one
     fn dispatch_csi(&mut self, params: &[u8], final_byte: u8, terminal: &mut Terminal) {
-        let Terminal { renderer, font_manager, surface, cursor_enabled } = terminal;
+        let Terminal { renderer, cursor_enabled, .. } = terminal;
         match final_byte {
-            b'J' if params == b"2" => renderer.clear_screen(surface),
+            b'J' if params == b"2" => renderer.clear_screen(),
             b'H' | b'f' => {
                 let mut fields = params.split(|&byte| byte == b';');
                 let row = parse_csi_number(fields.next().unwrap_or(b""));
@@ -319,9 +344,9 @@ impl Stream {
             b'h' if params == b"?25" => *cursor_enabled = true,
             // xterm's alternate screen: a full-screen program enters it at
             // start and leaves it at exit, and the screen it covered comes back.
-            b'h' if params == b"?1049" => renderer.enter_alternate_screen(surface),
-            b'l' if params == b"?1049" => renderer.leave_alternate_screen(font_manager, surface),
-            b'K' => renderer.erase_to_end_of_line(surface),
+            b'h' if params == b"?1049" => renderer.enter_alternate_screen(),
+            b'l' if params == b"?1049" => renderer.leave_alternate_screen(),
+            b'K' => renderer.erase_to_end_of_line(),
             b'C' => renderer.cursor_forward(parse_csi_number(params)),
             b'D' => renderer.cursor_backward(parse_csi_number(params)),
             // Unrecognised — silently discard.
@@ -384,12 +409,17 @@ fn oldest_write(fd: i32) -> Option<(u64, usize)> {
 /// kernel tells which pipe holds the oldest write (`oldest_write`), and
 /// that write is read and drawn before any newer one, so stdout and stderr
 /// interleave on screen exactly as the programs wrote them.
+///
+/// Drawing changes only the cells; the pixels follow in one `flush` at the
+/// end of the round (`text_renderer.rs`, "Drawing is deferred"). A round
+/// stops reading after `FLUSH_EVERY` bytes, so a long burst of output is
+/// still shown as it comes.
 fn render_loop(terminal: &mut Terminal) -> ! {
     let mut streams = [Stream::new(OUTPUT_FD, DEFAULT_FOREGROUND), Stream::new(ERROR_OUTPUT_FD, STDERR_FOREGROUND)];
-    let mut read_buffer = [0u8; 256];
+    let mut read_buffer = [0u8; 4096];
+    const FLUSH_EVERY: usize = 64 * 1024;
 
-    // `cursor_visible` is the blink phase; the cell is only restored when
-    // it was drawn.
+    // The blink phase: the cursor is drawn when it is enabled and on.
     let mut cursor_visible = true;
     let mut idle_ticks: u32 = 0;
     const BLINK_INTERVAL: u32 = 10; // 10 × 50ms = 500ms
@@ -401,11 +431,8 @@ fn render_loop(terminal: &mut Terminal) -> ! {
     // none, and scrollback is never shown.
     let keyboard = raw::raw_open(b"/dev/tty\0".as_ptr(), 0, 0) as i32;
 
-    terminal.renderer.draw_cursor(&mut terminal.font_manager, &mut terminal.surface);
-
+    let mut drew = true;
     loop {
-        let mut drew = false;
-
         // --- Display keys: Shift-PgUp / Shift-PgDn, any other key ---
         let mut keys = [0u8; 16];
         let key_count = if keyboard >= 0 {
@@ -414,21 +441,18 @@ fn render_loop(terminal: &mut Terminal) -> ! {
             0
         };
         for &key in &keys[..key_count] {
-            let Terminal { renderer, font_manager, surface, .. } = terminal;
-            if renderer.is_live() && cursor_visible {
-                renderer.erase_cursor(font_manager, surface);
-            }
             match key {
-                DISPLAY_KEY_PAGE_UP => renderer.page_up(font_manager, surface),
-                DISPLAY_KEY_PAGE_DOWN => renderer.page_down(font_manager, surface),
-                _ => renderer.return_to_live(font_manager, surface),
+                DISPLAY_KEY_PAGE_UP => terminal.renderer.page_up(),
+                DISPLAY_KEY_PAGE_DOWN => terminal.renderer.page_down(),
+                _ => terminal.renderer.return_to_live(),
             }
             drew = true;
         }
 
         // --- Output, oldest write first ---
         let mut exhausted = [false; 2];
-        loop {
+        let mut bytes_drawn = 0;
+        while bytes_drawn < FLUSH_EVERY {
             let mut next: Option<(usize, u64, usize)> = None;
             for (index, stream) in streams.iter().enumerate() {
                 if exhausted[index] {
@@ -449,39 +473,30 @@ fn render_loop(terminal: &mut Terminal) -> ! {
                 exhausted[index] = true;
                 continue;
             }
-            // New output brings the view back to the live screen (a full
-            // repaint, which also removes the cursor), or else the cursor
-            // is taken off its cell before the text changes.
-            let Terminal { renderer, font_manager, surface, cursor_enabled } = terminal;
-            if !renderer.is_live() {
-                renderer.return_to_live(font_manager, surface);
-            } else if !drew && *cursor_enabled && cursor_visible {
-                renderer.erase_cursor(font_manager, surface);
-            }
+            // New output brings the view back to the live screen.
+            terminal.renderer.return_to_live();
             drew = true;
+            bytes_drawn += bytes_read as usize;
             streams[index].feed(&read_buffer[..bytes_read as usize], terminal);
         }
 
         let Terminal { renderer, font_manager, surface, cursor_enabled } = terminal;
         if drew {
-            // Redraw the cursor at the updated position.
+            // The cursor shows at once where the output left it.
+            drew = false;
             idle_ticks = 0;
             cursor_visible = true;
-            if *cursor_enabled {
-                renderer.draw_cursor(font_manager, surface);
+            renderer.flush(*cursor_enabled, font_manager, surface);
+            if bytes_drawn > 0 {
+                continue;
             }
-            continue;
-        }
-
-        // Nothing arrived — blink the cursor while idle.
-        idle_ticks += 1;
-        if idle_ticks >= BLINK_INTERVAL && *cursor_enabled {
-            idle_ticks = 0;
-            cursor_visible = !cursor_visible;
-            if cursor_visible {
-                renderer.draw_cursor(font_manager, surface);
-            } else {
-                renderer.erase_cursor(font_manager, surface);
+        } else {
+            // Nothing arrived — blink the cursor while idle.
+            idle_ticks += 1;
+            if idle_ticks >= BLINK_INTERVAL && *cursor_enabled {
+                idle_ticks = 0;
+                cursor_visible = !cursor_visible;
+                renderer.flush(cursor_visible, font_manager, surface);
             }
         }
         let sleep_ts: [u64; 2] = [0, 50_000_000]; // 50ms

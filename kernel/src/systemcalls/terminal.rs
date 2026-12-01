@@ -29,6 +29,11 @@ use super::*;
 ///   BZ_TIOCGDISPLAYKEYS (0x80104202) — on the terminal, `CAP_DISPLAY`
 ///     only: move up to 16 waiting display keys into a `u8[16]` and return
 ///     how many (`drivers::tty::tty_take_display_keys`).
+///   BZ_TIOCSDISPLAYPIPE (0x40044203) — on the terminal, `CAP_DISPLAY`
+///     only: `arg` is a descriptor of the caller's, the read end of a pipe;
+///     the terminal's own output (writes to /dev/tty, the echo of typed
+///     keys) goes into that pipe from now on
+///     (`drivers::tty::tty_set_display_output`).
 ///
 /// Reference: Linux include/uapi/asm-generic/ioctls.h.
 const TIOCGWINSZ: u64 = 0x5413;
@@ -54,6 +59,8 @@ const TIOCSPGRP: u64 = 0x5410;
 const BZ_PIPE_OLDEST_WRITE: u64 = 0x8010_4201;
 /// `_IOR('B', 2, u8[16])`: (2 << 30) | (16 << 16) | ('B' << 8) | 2.
 const BZ_TIOCGDISPLAYKEYS: u64 = 0x8010_4202;
+/// `_IOW('B', 3, int)`: (1 << 30) | (4 << 16) | ('B' << 8) | 3.
+const BZ_TIOCSDISPLAYPIPE: u64 = 0x4004_4203;
 
 pub(super) unsafe fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
     match request {
@@ -123,17 +130,32 @@ pub(super) unsafe fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
                 Err(error) => error,
             }
         }
-        BZ_TIOCGDISPLAYKEYS => {
+        BZ_TIOCGDISPLAYKEYS | BZ_TIOCSDISPLAYPIPE => {
             let check = terminal_check(fd);
             if check != 0 {
                 return check;
             }
+            // Only the display server: the keys and the terminal's output
+            // are the screen's, and a process that took them could read
+            // what is typed.
             let authorized = crate::scheduler::with_scheduler(|scheduler| {
                 scheduler.current_process()
                     .is_some_and(|process| process.capabilities & crate::process::CAP_DISPLAY != 0)
             });
             if !authorized {
                 return EPERM;
+            }
+            if request == BZ_TIOCSDISPLAYPIPE {
+                return match current_file(arg as i32) {
+                    Some(description) if matches!(&*description, crate::fs::vfs::FileDescriptor::Pipe(handle)
+                        if handle.end() == crate::fs::pipe::PipeEnd::ReadEnd) =>
+                    {
+                        crate::drivers::tty::tty_set_display_output(description);
+                        0
+                    }
+                    Some(_) => EINVAL,
+                    None => EBADF,
+                };
             }
             let mut keys = [0u8; 16];
             let count = crate::drivers::tty::tty_take_display_keys(&mut keys);

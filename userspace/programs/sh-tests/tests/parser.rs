@@ -705,3 +705,94 @@ fn end_of_input_inside_a_command_is_an_error() {
     assert_eq!(read_lines(&["if true; then"]).0.unwrap_err(), "unexpected end of input");
     assert!(read_lines(&["fi"]).0.is_err());
 }
+
+/// The reader before it became incremental: lex and parse everything read
+/// so far after each line. `read_complete_list` must behave exactly so.
+fn read_lines_by_relexing(lines: &[&str]) -> (Result<Option<CompoundList>, &'static str>, Vec<bool>) {
+    let mut remaining = lines.iter();
+    let mut asked = Vec::new();
+    let mut read_line = |continuation: bool| {
+        asked.push(continuation);
+        remaining.next().map(|line| line.to_string())
+    };
+    let mut text = String::new();
+    let mut incomplete = "";
+    let result = loop {
+        let line = match read_line(!text.is_empty()) {
+            Some(line) => line,
+            None if text.is_empty() => break Ok(None),
+            None => break Err(incomplete),
+        };
+        text.push_str(&line);
+        text.push('\n');
+        let mut bodies = String::new();
+        let tokens = {
+            let mut next_line = || {
+                let line = read_line(true)?;
+                bodies.push_str(&line);
+                bodies.push('\n');
+                Some(line)
+            };
+            lexer::tokenize_with_reader(&text, &mut next_line)
+        };
+        text.push_str(&bodies);
+        let tokens = match tokens {
+            Ok(tokens) => tokens,
+            Err(message) if lexer::is_unterminated(message) => { incomplete = message; continue; }
+            Err(message) => break Err(message),
+        };
+        match parse_compound_list(&tokens) {
+            Ok(list) => break Ok(Some(list)),
+            Err(ParseError::NeedMore) => incomplete = ParseError::NeedMore.message(),
+            Err(error) => break Err(error.message()),
+        }
+    };
+    (result, asked)
+}
+
+#[test]
+fn incremental_reader_matches_relexing_everything() {
+    let inputs: &[&[&str]] = &[
+        &["{", "echo a", "echo b | wc -c > /dev/null", "}"],
+        &["{", "echo a", "then", "}"],
+        &["case x in", "echo hi", "echo there", "esac"],
+        &["case x in", "a) echo 1", "echo 2", ";;", "esac"],
+        &["for x", "a b", "do echo $x; done"],
+        &["while true", "echo a", "do break", "done"],
+        &["if true; then", "echo 'a", "b'", "echo \\", "c", "fi"],
+        &["f() {", "echo a &&", "echo b", "cat <<E", "if body", "E", "}"],
+        &["{", "echo a", "(echo b)", "}"],
+        &["{", "echo >", "}"],
+        &["{", "echo a |", "wc", "}"],
+        &["{", "((i++))", "echo $((1 + 2))", "}"],
+        &["{", "echo a", ")"],
+        &["{", "echo a; ; echo b", "}"],
+        &["{", "echo a"],
+        &["echo a &&"],
+        &["echo \"a", "b\""],
+    ];
+    for lines in inputs {
+        let (result, asked) = read_lines(lines);
+        let (expected, expected_asked) = read_lines_by_relexing(lines);
+        assert_eq!(format!("{:?}", result), format!("{:?}", expected), "{:?}", lines);
+        assert_eq!(asked, expected_asked, "{:?}", lines);
+    }
+}
+
+/// Each line is lexed once and the parser skipped while only simple
+/// commands come: 20 000 lines take milliseconds. Lexing or parsing
+/// everything again after each line takes minutes; the bound is generous.
+#[test]
+fn long_compound_command_is_read_in_linear_time() {
+    let mut lines: Vec<String> = vec!["f() {".into()];
+    for index in 0..20_000 {
+        lines.push(format!("echo line {} \"$x\" | wc -c > /dev/null", index));
+    }
+    lines.push("}".into());
+    let lines: Vec<&str> = lines.iter().map(|line| line.as_str()).collect();
+    let start = std::time::Instant::now();
+    let (result, asked) = read_lines(&lines);
+    assert!(result.unwrap().is_some());
+    assert_eq!(asked.len(), lines.len());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+}

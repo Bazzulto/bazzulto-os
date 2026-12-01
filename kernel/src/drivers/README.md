@@ -25,7 +25,7 @@ sequenceDiagram
     SH->>SH: no whole line: wait_for_change on TTY_READINESS
     KB->>TTY: byte from the virtio keyboard or the PL011 FIFO
     TTY->>LD: cooked mode
-    LD->>LD: append to line_buffer, echo to UART and echo pipe
+    LD->>LD: append to line_buffer, echo to UART and display pipe
     TTY->>SH: TTY_READINESS.changed(POLLIN) wakes it
     SH->>SH: Enter set line_ready: copy line to the user buffer, return
 ```
@@ -43,14 +43,13 @@ A reader with nothing to read sleeps in `fs::poll::wait_for_change` on that key,
 | | Cooked (`TtyMode::Cooked`, the default) | Raw (`TtyMode::Raw`) |
 |---|---|---|
 | A read returns | one whole line, `\n` included, after Enter or Ctrl-D | one byte, as soon as there is one |
-| Echo | yes, to the UART and to the echo pipe | no |
+| Echo | yes (while `ECHO` is set), to the UART and to the display pipe | yes while `ECHO` is set, the byte as is |
 | Ctrl-C / Ctrl-Z / Ctrl-\ | `SIGINT` / `SIGTSTP` / `SIGQUIT` to the foreground group | delivered as plain bytes |
 | Switched by | `tty_tcsetattr` with `ICANON` set, or `tty_set_cooked_mode` | `tty_tcsetattr` with `ICANON` clear, or `tty_set_raw_mode` |
 
 Ctrl-D in cooked mode hands over what was typed without a newline; on an empty line the read returns 0, which the program sees as end of file.
 
-The **echo pipe** exists because the terminal on screen is drawn by `bzdisplayd`, not by the kernel.
-`sys_read` (`kernel/src/systemcalls/io.rs`) checks whether the reader's fd 1 is the write end of a pipe; if so it registers that pipe with `tty_set_echo_sink` for the duration of the read, so echoed characters reach the display.
+The **display pipe** exists because the terminal on screen is drawn by `bzdisplayd`, not by the kernel. See "Output" below.
 
 ## Display keys
 
@@ -70,11 +69,27 @@ The terminal belongs to one process group, set with `tcsetpgrp` (`TIOCSPGRP` in 
 
 ## Output
 
-A write to the terminal (`FileDescriptor::Tty` in `kernel/src/fs/vfs.rs`, or `DevTty` in `kernel/src/fs/devfs.rs`) sends every byte to `uart::putc` and to `console::print_char`.
+Programs on screen write their stdout and stderr into `bzdisplayd`'s two display pipes, which `bzinit` gives them; the kernel is not involved. What a program writes to the terminal itself goes through `tty.rs` ("Terminal output"):
+
+```mermaid
+flowchart LR
+    W["write to /dev/tty or a Tty descriptor"] --> TW["tty_write"]
+    K["typed key, ECHO set"] --> E["tty_echo_bytes"]
+    TW --> U["uart::putc (serial console)"]
+    E --> U
+    TW --> P["display pipe registered by bzdisplayd"]
+    E --> P
+    P --> D["bzdisplayd: drawn like stdout"]
+```
+
+- A write to the terminal (`FileDescriptor::Tty` in `kernel/src/fs/vfs.rs`, or `DevTty` in `kernel/src/fs/devfs.rs`) calls `tty_write`. It sends every byte to `uart::putc`, then into the display pipe, waiting while that pipe is full like any pipe writer (`EINTR` if a signal comes first).
+- The echo of a typed key goes the same two ways (`tty_echo_bytes`), from the keyboard interrupt, which cannot wait: with the pipe full, the echo of that key is lost on screen.
+- The display pipe is the read end of bzdisplayd's stdout pipe, which it registers at start with the Bazzulto ioctl `BZ_TIOCSDISPLAYPIPE` ([syscall ABI spec](../../../docs/specs/syscall-abi.md)), allowed only with `CAP_DISPLAY`: whoever holds it sees what is typed. `TtyState::display_output` keeps the description, so the buffer lives as long as the registration. Until then (and on a machine without a display) terminal output goes to the UART only.
+- Why the stdout pipe: `su` and `passwd` ask for a password on `/dev/tty` (`userspace/programs/coreutils/src/password_prompt.rs`), and a prompt is not an error. bzdisplayd draws the stderr pipe in red.
+
 `sys_write` also mirrors every write to fd 1 and fd 2 onto the serial log as `[stdout]` / `[stderr]` lines; the QEMU regression suite reads those lines.
 
-`console.rs` draws 8x8 glyphs straight into the Limine framebuffer and understands a small ANSI CSI subset (`J`, `H`, `A`-`D`, `K`, `m`).
-It is the boot console and the panic screen (`console_panic_screen`).
+`console.rs` keeps the framebuffer address and geometry Limine gave and draws 8x8 glyphs for the panic screen (`console_panic_screen`), the only time the kernel draws on the screen.
 It reports its grid to the terminal with `tty_set_winsize`; once `bzdisplayd` starts, `TIOCSWINSZ` overwrites that size with the grid that is really on screen.
 
 ## Pseudo-terminals
@@ -91,7 +106,7 @@ Each pair is two ring buffers: master writes go to `master_to_slave`, slave writ
 ## Contracts
 
 - **IRQs masked.** `TTY` and `PTY_TABLE` are single global `UnsafeCell`s; every caller must hold IRQs masked on the single core. `tty_receive_char` runs in IRQ context and touches the same line buffer as the reader.
-- **The echo sink pointer** set by `tty_set_echo_sink` must be cleared with `tty_clear_echo_sink` before the caller releases its fd table lock, or the pipe could be freed under it.
+- **The display pipe** is set only by `tty_set_display_output` (ioctl `BZ_TIOCSDISPLAYPIPE`, `CAP_DISPLAY`). `tty_write` clones the description before it may wait, so it never holds a borrow of `TTY` while asleep.
 - **PL011 address.** `uart::early_init` computes `hhdm_offset + 0x09000000`, the PL011 base from the QEMU `virt` device tree (see CLAUDE.md "Verified machine facts"; PL011 TRM DDI 0183). `uart::receive_interrupt` reads `UARTFR` (offset `0x018`, bit 4 `RXFE`) and `UARTDR` (offset `0x000`); `enable_receive_interrupt` writes `UARTIMSC` (offset `0x038`, bits 4 `RXIM` and 6 `RTIM`) and `UARTICR` (offset `0x044`). The interrupt is GIC INTID 33 (`qemu_virt::INTID_UART`): the DTB node `pl011@9000000` has `interrupts = <0 1 4>`, SPI 1, level high.
 - **A new blocking read must check `has_actionable_signal()`**, as `tty_read_bytes` does, or the process cannot be stopped there.
 
@@ -99,9 +114,9 @@ Each pair is two ring buffers: master writes go to `master_to_slave`, slave writ
 
 | File | Role |
 |---|---|
-| `tty.rs` | Line discipline, cooked/raw mode, termios, window size, echo sink, display keys, foreground signals. |
+| `tty.rs` | Line discipline, cooked/raw mode, termios, window size, terminal output (`tty_write`, the display pipe), display keys, foreground signals. |
 | `pty.rs` | PTY pair table, `PtyMasterInode`, `PtySlaveInode`. |
-| `console.rs` | Framebuffer text console with an 8x8 font and ANSI subset; panic screen. |
+| `console.rs` | Framebuffer geometry and 8x8 glyphs for the panic screen; `print_str` (kernel log to the UART). |
 | `uart.rs` | PL011 transmit (`putc`, `puts`, `put_hex`), base address, and the receive interrupt (`enable_receive_interrupt`, `receive_interrupt`). |
 | `input.rs` | Empty file, not declared in `mod.rs`: not compiled. |
 | `mod.rs` | Module list. |
@@ -110,4 +125,3 @@ Each pair is two ring buffers: master writes go to `master_to_slave`, slave writ
 
 - Limitation: there is one terminal. `TTY` is a single global, so `/dev/tty` is the same device for every process.
 - Limitation: the PTY slave has no line discipline. Its `termios` is stored but reads return raw bytes, and Ctrl-C written to the master is not turned into a signal. Reads do not block when the buffer is empty.
-- Limitation: `console.rs` has no off switch. A write to a `Tty` descriptor or to `/dev/tty` still draws on the framebuffer after `bzdisplayd` has mapped it, so both can draw on the same pixels.

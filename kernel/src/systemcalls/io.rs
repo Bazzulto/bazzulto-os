@@ -140,33 +140,18 @@ pub(super) unsafe fn sys_read(fd: i32, buffer_ptr: *mut u8, length: usize) -> i6
 
 /// One read() into kernel memory; the caller copies the bytes out.
 unsafe fn read_into_kernel_buffer(fd: i32, destination_slice: &mut [u8]) -> i64 {
-    // Take the description (and, for a TTY read, the one on fd 1) out of
-    // the table, then read with no lock held: the read may sleep.
+    // Take the description out of the table, then read with no lock held:
+    // the read may sleep.
     let Some(table) = current_descriptor_table() else { return EBADF };
-    let (description, standard_output, is_nonblock) = {
+    let (description, is_nonblock) = {
         let guard = table.lock();
         let Some(description) = guard.get_shared(fd as usize) else { return EBADF };
         let is_nonblock = crate::fs::vfs::FileDescriptorTable::mask_test(&guard.nonblock_mask, fd as usize);
-        (description, guard.get_shared(1), is_nonblock)
+        (description, is_nonblock)
     };
 
-    // A TTY read echoes what is typed. When fd 1 is the write end of a pipe
-    // (bzdisplayd's display pipe), the echo goes there too, so it shows on
-    // the screen. `standard_output` holds that pipe's description until the
-    // read ends, so the buffer the TTY driver points to cannot be freed by a
-    // sibling thread closing fd 1 meanwhile.
-    let is_tty_read = matches!(*description, crate::fs::vfs::FileDescriptor::Tty);
-    if is_tty_read {
-        let echo_buf: *mut crate::fs::pipe::PipeBuffer = match standard_output.as_deref() {
-            Some(crate::fs::vfs::FileDescriptor::Pipe(stdout_handle))
-                if stdout_handle.end() == crate::fs::pipe::PipeEnd::WriteEnd => stdout_handle.buffer_mut(),
-            _ => core::ptr::null_mut(),
-        };
-        crate::drivers::tty::tty_set_echo_sink(echo_buf);
-    }
-
     // O_NONBLOCK on a pipe: EAGAIN instead of blocking on an empty buffer.
-    let result = match &*description {
+    match &*description {
         crate::fs::vfs::FileDescriptor::Pipe(handle) if is_nonblock => {
             if handle.end() != crate::fs::pipe::PipeEnd::ReadEnd {
                 EBADF
@@ -184,13 +169,7 @@ unsafe fn read_into_kernel_buffer(fd: i32, destination_slice: &mut [u8]) -> i64 
             }
         }
         _ => description.read(destination_slice),
-    };
-
-    if is_tty_read {
-        crate::drivers::tty::tty_clear_echo_sink();
     }
-    drop(standard_output);
-    result
 }
 
 // ---------------------------------------------------------------------------

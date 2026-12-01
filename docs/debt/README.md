@@ -50,7 +50,7 @@ When a debt item is fixed, delete it from these files. Do not mark it "done": th
 | Kernel scheduler, signals, threads and IPC waits | 18 | [kernel-scheduler-signals.md](kernel-scheduler-signals.md) |
 | Kernel platform, portability and SMP assumptions | 4 | [kernel-platform.md](kernel-platform.md) |
 | Filesystems (VFS, Btrfs, other filesystems) | 15 | [filesystems.md](filesystems.md) |
-| Drivers, TTY and display | 4 | [drivers-tty-display.md](drivers-tty-display.md) |
+| Drivers, TTY and display | 5 | [drivers-tty-display.md](drivers-tty-display.md) |
 | Security and the Binary Permission Model | 4 | [security-permissions.md](security-permissions.md) |
 | Shell (`sh`) | 0 | [shell.md](shell.md) |
 | Coreutils and the editor (`edit`) | 11 | [coreutils.md](coreutils.md) |
@@ -58,4 +58,4 @@ When a debt item is fixed, delete it from these files. Do not mark it "done": th
 | Init and services (`bzinit`) | 0 | [init-services.md](init-services.md) |
 | Build, release image and tests | 2 | [build-tests.md](build-tests.md) |
 
-Total: 74 items.
+Total: 75 items.

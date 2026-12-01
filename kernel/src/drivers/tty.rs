@@ -123,16 +123,12 @@ struct TtyState {
     line_buffer_length: usize,
     /// True when a complete line (terminated by '\n') is available in the buffer.
     line_ready: bool,
-    /// Optional pipe buffer to receive echo output in addition to UART.
-    ///
-    /// When non-null, `cooked_mode_process_byte` writes echoed characters here
-    /// so they appear on the graphical display (bzdisplayd) as well as serial.
-    /// Set by `tty_set_echo_sink` before a TTY read; cleared after.
-    ///
-    /// SAFETY: the pointer is valid for the duration of the TTY read syscall
-    /// (IRQs disabled, same execution context). Cleared before the caller's fd
-    /// table lock is released, so the pipe buffer cannot be freed beneath us.
-    echo_pipe_buffer: *mut crate::fs::pipe::PipeBuffer,
+    /// Where the terminal's output is shown: the read end of the display
+    /// server's stdout pipe, registered by bzdisplayd with the ioctl
+    /// `BZ_TIOCSDISPLAYPIPE` (see "Terminal output" below). `None` until
+    /// then, and on a machine without a display: the output goes to the
+    /// UART only. Holding the description keeps the pipe buffer alive.
+    display_output: Option<alloc::sync::Arc<crate::fs::vfs::FileDescriptor>>,
     /// Keys meant for the display server, not for programs, oldest first
     /// (see "Display keys" below).
     display_keys: [u8; DISPLAY_KEY_CAPACITY],
@@ -147,7 +143,7 @@ impl TtyState {
             line_buffer: [0u8; TTY_LINE_BUFFER_CAPACITY],
             line_buffer_length: 0,
             line_ready: false,
-            echo_pipe_buffer: core::ptr::null_mut(),
+            display_output: None,
             display_keys: [0; DISPLAY_KEY_CAPACITY],
             display_key_count: 0,
         }
@@ -284,17 +280,18 @@ fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
         0x03 => {
             // Ctrl+C: deliver SIGINT to the foreground process.
             unsafe { deliver_signal_to_foreground(SIGINT) };
-            crate::drivers::uart::puts("^C\r\n");
+            // Shown like any echo, as Linux does with ECHOCTL.
+            tty_echo_bytes(state, b"^C\r\n");
         }
         0x1A => {
             // Ctrl+Z: deliver SIGTSTP to the foreground process.
             unsafe { deliver_signal_to_foreground(SIGTSTP) };
-            crate::drivers::uart::puts("^Z\r\n");
+            tty_echo_bytes(state, b"^Z\r\n");
         }
         0x1C => {
             // Ctrl+\: deliver SIGQUIT to the foreground process.
             unsafe { deliver_signal_to_foreground(SIGQUIT) };
-            crate::drivers::uart::puts("^\\\r\n");
+            tty_echo_bytes(state, b"^\\\r\n");
         }
         // Ctrl+D: hand over what was typed without a newline; an empty line
         // makes the read return 0, which is end of file.
@@ -326,32 +323,30 @@ fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
     }
 }
 
-/// Write echo bytes to UART and, if set, to the display pipe buffer.
+/// Write echo bytes to UART and, if one is registered, to the display pipe.
 ///
 /// Called for every character typed, in both modes. Nothing is echoed while
 /// ECHO is clear: a password prompt (su) clears it so the password never
 /// reaches the screen, and full-screen programs clear it because they draw
 /// what they want themselves.
 /// Writing directly to the pipe buffer avoids the scheduler and is safe
-/// here because IRQs are disabled (single-core invariant).
+/// here because IRQs are disabled (single-core invariant). This runs in
+/// the keyboard interrupt, which cannot wait for room: if bzdisplayd has
+/// fallen 64 KiB behind, the echo of the key is lost on screen.
 ///
 /// Reference: POSIX.1-2017 §11.2.5 "Local Modes" (ECHO).
 fn tty_echo_bytes(state: &TtyState, bytes: &[u8]) {
     if state.termios.c_lflag & TERMIOS_ECHO == 0 {
         return;
     }
-    // Always echo to UART / serial.
     for &b in bytes {
         crate::drivers::uart::putc(b);
     }
-    // Also write to the display pipe if one is registered.
-    if !state.echo_pipe_buffer.is_null() {
-        unsafe {
-            let buf = &mut *state.echo_pipe_buffer;
-            buf.write_bytes(bytes);
-            // Wake a blocked reader (bzdisplayd) if there is one.
-            buf.wake_blocked_reader();
-        }
+    if let Some(crate::fs::vfs::FileDescriptor::Pipe(handle)) = state.display_output.as_deref() {
+        let buf = handle.buffer_mut();
+        buf.write_bytes(bytes);
+        // Wake a blocked reader (bzdisplayd) if there is one.
+        buf.wake_blocked_reader();
     }
 }
 
@@ -374,28 +369,57 @@ unsafe fn deliver_signal_to_foreground(signal: u8) {
 }
 
 // ---------------------------------------------------------------------------
-// Echo sink — lets sys_read route cooked-mode echo to the display pipe
+// Terminal output — what a program writes to the terminal itself
 // ---------------------------------------------------------------------------
+//
+// A program's stdout and stderr reach the screen through bzdisplayd's two
+// display pipes, which bzinit gives it. But a program may also write to
+// the terminal directly, by opening /dev/tty: su and passwd ask for a
+// password there (getpass(3) does the same), because the prompt belongs to
+// the person at the keyboard even when stdout is a pipe. Such writes, and
+// the echo of the keys typed, go to the UART (the serial console) and into
+// the display pipe bzdisplayd registered, the stdout one, so they are drawn
+// like normal output in the terminal's default colors, never in the red of
+// stderr, and in order with everything else (every pipe write is numbered,
+// `fs/pipe.rs`).
+//
+//   program --write(/dev/tty)--> tty_write --+--> UART
+//                                            +--> display pipe --> bzdisplayd
+//   keyboard IRQ --> line discipline --echo--+
 
-/// Register a pipe buffer as the echo sink for the duration of a TTY read.
-///
-/// Called by `sys_read` immediately before blocking in cooked mode.  The
-/// pointer must remain valid until `tty_clear_echo_sink` is called.
-///
-/// # Safety
-/// Must be called with IRQs disabled.  `buf` must outlive the TTY read.
-pub unsafe fn tty_set_echo_sink(buf: *mut crate::fs::pipe::PipeBuffer) {
-    let state = &mut *TTY.0.get();
-    state.echo_pipe_buffer = buf;
-}
-
-/// Clear the echo sink registered by `tty_set_echo_sink`.
+/// Make `description` (the read end of a pipe) the terminal's display
+/// output. bzdisplayd calls this through `BZ_TIOCSDISPLAYPIPE` at start,
+/// and again after a restart, which replaces the old pipe.
 ///
 /// # Safety
 /// Must be called with IRQs disabled.
-pub unsafe fn tty_clear_echo_sink() {
-    let state = &mut *TTY.0.get();
-    state.echo_pipe_buffer = core::ptr::null_mut();
+pub unsafe fn tty_set_display_output(description: alloc::sync::Arc<crate::fs::vfs::FileDescriptor>) {
+    (*TTY.0.get()).display_output = Some(description);
+}
+
+/// Write `bytes` to the terminal: the UART, then the display pipe (see
+/// "Terminal output"). Waits while the pipe is full, like any pipe writer.
+/// Returns the byte count, or -4 (EINTR) when a signal came before any
+/// byte reached the display.
+///
+/// # Safety
+/// Must be called from system call context with IRQs disabled. The TTY
+/// state is not borrowed while the write waits.
+pub unsafe fn tty_write(bytes: &[u8]) -> i64 {
+    for &byte in bytes {
+        crate::drivers::uart::putc(byte);
+    }
+    let display = (*TTY.0.get()).display_output.clone();
+    let Some(crate::fs::vfs::FileDescriptor::Pipe(handle)) = display.as_deref() else {
+        return bytes.len() as i64;
+    };
+    match crate::fs::pipe::pipe_write_blocking(handle, bytes) {
+        crate::fs::pipe::PipeWriteResult::Written(count) => count as i64,
+        // bzdisplayd holds the read end, so this needs it gone and
+        // replaced; the UART had the bytes.
+        crate::fs::pipe::PipeWriteResult::BrokenPipe(_) => bytes.len() as i64,
+        crate::fs::pipe::PipeWriteResult::Interrupted => -4,
+    }
 }
 
 // ---------------------------------------------------------------------------

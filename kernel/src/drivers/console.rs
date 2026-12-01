@@ -1,93 +1,18 @@
-// Framebuffer console — 8×8 bitmap font, UTF-8 aware
+// Framebuffer console — 8×8 bitmap font, for the kernel panic screen.
 //
-// Mirrors the C console.c design: direct writes to the Limine framebuffer,
-// pixel-scroll on overflow, cursor tracked in character columns/rows.
-//
-// Color scheme matches the C kernel (Monokai-inspired):
-//   FG = 0x00F8F8F2 (off-white)
-//   BG = 0x00272822 (dark grey)
-//
-// ANSI escape sequences (CSI subset):
-//   ESC [ <params> J  — erase display (param 2: full clear)
-//   ESC [ <params> H  — cursor position
-//   ESC [ <params> A  — cursor up
-//   ESC [ <params> B  — cursor down
-//   ESC [ <params> C  — cursor right
-//   ESC [ <params> D  — cursor left
-//   ESC [ <params> K  — erase to end of line (param 0 or absent)
-//   ESC [ <params> m  — SGR: color / attribute
+// During normal operation the kernel never draws on the framebuffer: its
+// log goes to the UART (`print_str`), the screen belongs to bzdisplayd from
+// the first frame, and writes to the terminal reach bzdisplayd through its
+// display pipe (`drivers/tty.rs`, "Terminal output"). What is left here is
+// what the panic screen needs when nothing in userspace can draw any more:
+// the framebuffer address and geometry (`init`) and glyph drawing.
 
-use core::ptr::{read_volatile, write_volatile};
+use core::ptr::write_volatile;
 
 const CHAR_WIDTH: usize = 8;
 const CHAR_HEIGHT: usize = 8;
 const COLOR_FG: u32 = 0x00F8F8F2;
 const COLOR_BG: u32 = 0x00272822;
-
-// ---------------------------------------------------------------------------
-// Monokai palette — standard 8 foreground colors (indices 0–7)
-// ---------------------------------------------------------------------------
-
-/// ANSI foreground color table (codes 30–37 → indices 0–7).
-/// Monokai-inspired values matching the C kernel color scheme.
-const ANSI_FOREGROUND_COLORS: [u32; 8] = [
-    0x00555555, // 30 — dark gray
-    0x00F92672, // 31 — red
-    0x00A6E22E, // 32 — green
-    0x00E6DB74, // 33 — yellow
-    0x0066D9EF, // 34 — blue (cyan-blue, Monokai)
-    0x00AE81FF, // 35 — magenta
-    0x00A1EFE4, // 36 — cyan
-    0x00F8F8F2, // 37 — white (default FG)
-];
-
-/// ANSI background color table (codes 40–47 → indices 0–7).
-const ANSI_BACKGROUND_COLORS: [u32; 8] = [
-    0x00272822, // 40 — dark (default BG)
-    0x00F92672, // 41 — red
-    0x00A6E22E, // 42 — green
-    0x00E6DB74, // 43 — yellow
-    0x0066D9EF, // 44 — blue
-    0x00AE81FF, // 45 — magenta
-    0x00A1EFE4, // 46 — cyan
-    0x00F8F8F2, // 47 — white
-];
-
-/// Bright foreground colors (codes 90–97 → indices 0–7).
-const ANSI_BRIGHT_FOREGROUND_COLORS: [u32; 8] = [
-    0x00888888, // 90 — bright dark gray
-    0x00FF6188, // 91 — bright red
-    0x00CCF742, // 92 — bright green
-    0x00FFE566, // 93 — bright yellow
-    0x0099DDFF, // 94 — bright blue
-    0x00CC99FF, // 95 — bright magenta
-    0x00C8FAFF, // 96 — bright cyan
-    0x00FFFFFF, // 97 — bright white
-];
-
-// ---------------------------------------------------------------------------
-// ANSI parser state
-// ---------------------------------------------------------------------------
-
-/// State machine for parsing ANSI/VT100 escape sequences.
-#[derive(Clone, Copy)]
-enum AnsiState {
-    /// No active escape sequence.
-    Normal,
-    /// Received ESC (0x1B); waiting for the next byte.
-    Escape,
-    /// Inside CSI sequence (ESC [); accumulating parameters.
-    Csi,
-}
-
-impl AnsiState {
-    const fn new() -> Self {
-        AnsiState::Normal
-    }
-}
-
-/// Maximum number of CSI parameters we track.
-const ANSI_MAX_PARAMS: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Console state (single global; kernel is single-core at this stage)
@@ -99,16 +24,9 @@ struct ConsoleState {
     pitch_pixels: usize, // pitch in 32-bit pixel units
     columns: usize,
     rows: usize,
-    cursor_x: usize,
-    cursor_y: usize,
-    // Active foreground / background colors (may change via SGR).
+    // Colors `draw_glyph` uses.
     current_fg: u32,
     current_bg: u32,
-    // ANSI escape parser.
-    ansi_state: AnsiState,
-    ansi_params: [u8; ANSI_MAX_PARAMS],
-    ansi_param_count: usize,
-    ansi_current_param: u8,
 }
 
 static mut CONSOLE: ConsoleState = ConsoleState {
@@ -117,14 +35,8 @@ static mut CONSOLE: ConsoleState = ConsoleState {
     pitch_pixels: 0,
     columns: 0,
     rows: 0,
-    cursor_x: 0,
-    cursor_y: 0,
     current_fg: COLOR_FG,
     current_bg: COLOR_BG,
-    ansi_state: AnsiState::Normal,
-    ansi_params: [0u8; ANSI_MAX_PARAMS],
-    ansi_param_count: 0,
-    ansi_current_param: 0,
 };
 
 // ---------------------------------------------------------------------------
@@ -146,14 +58,8 @@ pub unsafe fn init(address: *mut u32, width: u64, height: u64, pitch_bytes: u64)
         pitch_pixels,
         columns,
         rows,
-        cursor_x: 0,
-        cursor_y: 0,
         current_fg: COLOR_FG,
         current_bg: COLOR_BG,
-        ansi_state: AnsiState::new(),
-        ansi_params: [0u8; ANSI_MAX_PARAMS],
-        ansi_param_count: 0,
-        ansi_current_param: 0,
     };
 
     // Fill framebuffer with black — userspace (bzdisplayd) owns the display
@@ -198,242 +104,17 @@ unsafe fn fill_pixels(pixel_x: usize, pixel_y: usize, pixel_w: usize, pixel_h: u
     }
 }
 
-unsafe fn scroll_up() {
-    let c = &*(&raw const CONSOLE);
-    // Copy every row up by one character height.
-    for y in 0..(c.rows - 1) * CHAR_HEIGHT {
-        for x in 0..c.width {
-            let src = read_volatile(c.address.add((y + CHAR_HEIGHT) * c.pitch_pixels + x));
-            write_volatile(c.address.add(y * c.pitch_pixels + x), src);
-        }
-    }
-    // Clear the last row.
-    let bg = c.current_bg;
-    for y in (c.rows - 1) * CHAR_HEIGHT..c.rows * CHAR_HEIGHT {
-        for x in 0..c.width {
-            write_volatile(c.address.add(y * c.pitch_pixels + x), bg);
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
-// ANSI SGR (Select Graphic Rendition) handler
+// Kernel log output
 // ---------------------------------------------------------------------------
-
-/// Apply a single SGR parameter value.
-unsafe fn apply_sgr_param(con: &mut ConsoleState, param: u8) {
-    match param {
-        0 => {
-            // Reset to defaults.
-            con.current_fg = COLOR_FG;
-            con.current_bg = COLOR_BG;
-        }
-        1 => {
-            // Bold — ignored (no bold glyph variants available).
-        }
-        30..=37 => {
-            con.current_fg = ANSI_FOREGROUND_COLORS[(param - 30) as usize];
-        }
-        40..=47 => {
-            con.current_bg = ANSI_BACKGROUND_COLORS[(param - 40) as usize];
-        }
-        90..=97 => {
-            con.current_fg = ANSI_BRIGHT_FOREGROUND_COLORS[(param - 90) as usize];
-        }
-        _ => {} // unrecognised code — ignore
-    }
-}
-
-// ---------------------------------------------------------------------------
-// ANSI CSI command executor
-// ---------------------------------------------------------------------------
-
-/// Execute a complete CSI sequence whose final byte is `command`.
-///
-/// `params` holds the numeric parameters already parsed (may be fewer than
-/// `param_count` if the accumulation overflowed, but we cap at ANSI_MAX_PARAMS).
-unsafe fn execute_csi_command(con: &mut ConsoleState, command: u8) {
-    // Helper: fetch parameter at index with a default value.
-    let param = |index: usize, default: usize| -> usize {
-        if index < con.ansi_param_count {
-            con.ansi_params[index] as usize
-        } else {
-            default
-        }
-    };
-
-    match command {
-        b'J' => {
-            // Erase display.
-            if param(0, 0) == 2 {
-                // Clear entire screen.
-                let bg = con.current_bg;
-                let total = con.rows * CHAR_HEIGHT * con.pitch_pixels;
-                for i in 0..total {
-                    write_volatile(con.address.add(i), bg);
-                }
-                con.cursor_x = 0;
-                con.cursor_y = 0;
-            }
-        }
-        b'H' => {
-            // Cursor position: row (1-based), col (1-based).
-            let row = param(0, 1).saturating_sub(1);
-            let col = param(1, 1).saturating_sub(1);
-            con.cursor_y = row.min(con.rows.saturating_sub(1));
-            con.cursor_x = col.min(con.columns.saturating_sub(1));
-        }
-        b'A' => {
-            // Cursor up.
-            let distance = param(0, 1);
-            con.cursor_y = con.cursor_y.saturating_sub(distance);
-        }
-        b'B' => {
-            // Cursor down.
-            let distance = param(0, 1);
-            con.cursor_y = (con.cursor_y + distance).min(con.rows.saturating_sub(1));
-        }
-        b'C' => {
-            // Cursor right.
-            let distance = param(0, 1);
-            con.cursor_x = (con.cursor_x + distance).min(con.columns.saturating_sub(1));
-        }
-        b'D' => {
-            // Cursor left.
-            let distance = param(0, 1);
-            con.cursor_x = con.cursor_x.saturating_sub(distance);
-        }
-        b'K' => {
-            // Erase to end of line (param 0 or absent).
-            if param(0, 0) == 0 {
-                let start_pixel_x = con.cursor_x * CHAR_WIDTH;
-                let end_pixel_x = con.columns * CHAR_WIDTH;
-                let pixel_y = con.cursor_y * CHAR_HEIGHT;
-                let bg = con.current_bg;
-                fill_pixels(start_pixel_x, pixel_y, end_pixel_x - start_pixel_x, CHAR_HEIGHT, bg);
-            }
-        }
-        b'm' => {
-            // SGR — apply all accumulated parameters.
-            if con.ansi_param_count == 0 {
-                // ESC [ m with no params = reset.
-                apply_sgr_param(con, 0);
-            } else {
-                for index in 0..con.ansi_param_count {
-                    let value = con.ansi_params[index];
-                    apply_sgr_param(con, value);
-                }
-            }
-        }
-        _ => {} // unrecognised final byte — ignore
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Character output
-// ---------------------------------------------------------------------------
-
-unsafe fn put_char_at(codepoint: u32, col: usize, row: usize) {
-    draw_glyph(codepoint, col, row);
-}
 
 /// Print a string.
 ///
-/// During normal boot all kernel output is sent to UART only — the framebuffer
-/// is left blank so that userspace (bzinit / bzdisplayd) can take full control
-/// of the display from the first frame.
-///
-/// The framebuffer console machinery (`print_char`, `scroll_up`, etc.) is
-/// retained for the kernel panic screen, which must remain visible even when
-/// the display server is not running.
+/// All kernel output is sent to UART only — the framebuffer is left blank
+/// so that userspace (bzinit / bzdisplayd) can take full control of the
+/// display from the first frame. Only the panic screen draws on it.
 pub fn print_str(s: &str) {
     crate::drivers::uart::puts(s);
-}
-
-pub unsafe fn print_char(c: char) {
-    let con = &mut *(&raw mut CONSOLE);
-
-    // ------------------------------------------------------------------
-    // ANSI escape state machine
-    // ------------------------------------------------------------------
-    match con.ansi_state {
-        AnsiState::Escape => {
-            if c == '[' {
-                // Begin CSI sequence.
-                con.ansi_state = AnsiState::Csi;
-                con.ansi_param_count = 0;
-                con.ansi_current_param = 0;
-                for slot in con.ansi_params.iter_mut() {
-                    *slot = 0;
-                }
-            } else {
-                // Not a CSI introducer — discard and return to Normal.
-                con.ansi_state = AnsiState::Normal;
-            }
-            return;
-        }
-        AnsiState::Csi => {
-            let byte = c as u8;
-            if byte >= b'0' && byte <= b'9' {
-                // Accumulate decimal digit (saturate at 255 to fit u8 param).
-                let digit = byte - b'0';
-                con.ansi_current_param =
-                    con.ansi_current_param.saturating_mul(10).saturating_add(digit);
-            } else if byte == b';' {
-                // Parameter separator — push current and reset.
-                if con.ansi_param_count < ANSI_MAX_PARAMS {
-                    con.ansi_params[con.ansi_param_count] = con.ansi_current_param;
-                    con.ansi_param_count += 1;
-                }
-                con.ansi_current_param = 0;
-            } else if (byte >= b'A' && byte <= b'Z') || (byte >= b'a' && byte <= b'z') {
-                // Final byte — push last param and execute.
-                if con.ansi_param_count < ANSI_MAX_PARAMS {
-                    con.ansi_params[con.ansi_param_count] = con.ansi_current_param;
-                    con.ansi_param_count += 1;
-                }
-                execute_csi_command(con, byte);
-                con.ansi_state = AnsiState::Normal;
-            } else {
-                // Invalid byte inside CSI — abandon sequence.
-                con.ansi_state = AnsiState::Normal;
-            }
-            return;
-        }
-        AnsiState::Normal => {
-            // Check for ESC to start a new sequence.
-            if c == '\x1b' {
-                con.ansi_state = AnsiState::Escape;
-                return;
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Normal character output
-    // ------------------------------------------------------------------
-    match c {
-        '\n' => {
-            con.cursor_x = 0;
-            con.cursor_y += 1;
-        }
-        '\r' => {
-            con.cursor_x = 0;
-        }
-        _ => {
-            put_char_at(c as u32, con.cursor_x, con.cursor_y);
-            con.cursor_x += 1;
-            if con.cursor_x >= con.columns {
-                con.cursor_x = 0;
-                con.cursor_y += 1;
-            }
-        }
-    }
-
-    if con.cursor_y >= con.rows {
-        scroll_up();
-        con.cursor_y = con.rows - 1;
-    }
 }
 
 pub fn println(s: &str) {

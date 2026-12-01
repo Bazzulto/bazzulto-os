@@ -88,3 +88,46 @@ fn palette_values_are_xterms() {
     assert_eq!(PALETTE[12], Color { r: 92, g: 92, b: 255 });
     assert_eq!(PALETTE[15], Color::WHITE);
 }
+
+#[test]
+fn indexed_colors_are_xterms_256() {
+    assert_eq!(indexed_color(1), PALETTE[1]);
+    assert_eq!(indexed_color(15), PALETTE[15]);
+    assert_eq!(indexed_color(16), Color { r: 0, g: 0, b: 0 });
+    assert_eq!(indexed_color(208), Color { r: 255, g: 135, b: 0 });
+    assert_eq!(indexed_color(231), Color { r: 255, g: 255, b: 255 });
+    assert_eq!(indexed_color(232), Color { r: 8, g: 8, b: 8 });
+    assert_eq!(indexed_color(255), Color { r: 238, g: 238, b: 238 });
+}
+
+#[test]
+fn extended_colors_take_their_arguments() {
+    assert_eq!(after("38;5;208").foreground, Ink::Palette(208));
+    assert_eq!(after("48;5;21").background, Ink::Palette(21));
+    assert_eq!(after("38;2;1;2;3").foreground, Ink::Rgb(Color { r: 1, g: 2, b: 3 }));
+    // The fields after the color are instructions again.
+    let attributes = after("1;48;2;10;20;30;4;31");
+    assert!(attributes.bold);
+    assert_eq!(attributes.background, Ink::Rgb(Color { r: 10, g: 20, b: 30 }));
+    assert_eq!(attributes.foreground, Ink::Palette(1));
+    assert_eq!(after("38;5;208").colors(STDERR_FOREGROUND).0, Color { r: 255, g: 135, b: 0 });
+}
+
+#[test]
+fn bad_extended_colors_change_nothing_and_eat_their_arguments() {
+    // 300 is out of range: the whole color is dropped, and its other
+    // arguments (0;0) are not read as resets.
+    assert_eq!(after("1;38;2;300;0;0").foreground, Ink::StreamDefault);
+    assert!(after("1;38;2;300;0;0").bold);
+    assert_eq!(after("38;5").foreground, Ink::StreamDefault);
+    assert_eq!(after("38;9;31"), Attributes { foreground: Ink::Palette(1), ..Attributes::RESET });
+    assert_eq!(after("38:2::1:2:3"), Attributes::RESET); // the ':' form is skipped
+}
+
+#[test]
+fn erase_background_ignores_inverse() {
+    assert_eq!(after("44").erase_background(), PALETTE[4]);
+    assert_eq!(after("7;44").erase_background(), PALETTE[4]);
+    assert_eq!(after("7").erase_background(), DEFAULT_BACKGROUND);
+    assert_eq!(after("48;2;9;9;9").erase_background(), Color { r: 9, g: 9, b: 9 });
+}

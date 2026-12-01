@@ -292,15 +292,16 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 
 ## Bazzulto ioctl requests
 
-`ioctl` (slot 60) takes Linux request numbers for the terminal (`TIOCGWINSZ`, `TIOCSPGRP`, ...). Bazzulto adds two of its own in the ioctl group `'B'` (0x42), encoded like Linux `_IOR('B', n, type)`: `(2 << 30) | (sizeof(type) << 16) | ('B' << 8) | n`. Both are in `kernel/src/systemcalls/terminal.rs` `sys_ioctl`; `bzdisplayd` is their only user.
+`ioctl` (slot 60) takes Linux request numbers for the terminal (`TIOCGWINSZ`, `TIOCSPGRP`, ...). Bazzulto adds three of its own in the ioctl group `'B'` (0x42), encoded like Linux `_IOR('B', n, type)` (`(2 << 30) | (sizeof(type) << 16) | ('B' << 8) | n`) or `_IOW` (`1 << 30` instead of `2 << 30`). All are in `kernel/src/systemcalls/terminal.rs` `sys_ioctl`; `bzdisplayd` is their only user.
 
 | Request | Value | On | Argument | Returns |
 |---|---|---|---|---|
 | `BZ_PIPE_OLDEST_WRITE` | `0x80104201` | a pipe read end | `u64[2]` written: number and unread byte count of the oldest write still in the pipe, `[u64::MAX, 0]` when empty | 0; `ENOTTY` on another kind of descriptor; `EBADF` |
 | `BZ_TIOCGDISPLAYKEYS` | `0x80104202` | the terminal (`/dev/tty`) | `u8[16]` written: waiting display keys, oldest first (1 Shift-PgUp, 2 Shift-PgDn, 3 any other key) | how many keys; `EPERM` without `CAP_DISPLAY`; `ENOTTY` |
+| `BZ_TIOCSDISPLAYPIPE` | `0x40044203` | the terminal (`/dev/tty`) | `int`, by value: a descriptor of the caller's that is the read end of a pipe | 0, and from then on writes to the terminal and the echo of typed keys go into that pipe as well as the UART; `EPERM` without `CAP_DISPLAY`; `EINVAL` if the descriptor is not a pipe read end; `EBADF`; `ENOTTY` |
 
 - Write numbers come from one counter shared by every pipe (`kernel/src/fs/pipe.rs` `WRITE_SEQUENCE`), so the numbers of two pipes compare: the lower one was written first. A pipe numbers its last 32 unread writes separately; beyond that, new writes join the newest record.
-- Display keys are explained in `kernel/src/drivers/README.md` and the bzdisplayd README ("Scrollback").
+- Display keys are explained in `kernel/src/drivers/README.md` and the bzdisplayd README ("Scrollback"); the terminal's display output in `kernel/src/drivers/README.md` ("Output") and `kernel/src/drivers/tty.rs` ("Terminal output"). A second `BZ_TIOCSDISPLAYPIPE` (a restarted bzdisplayd) replaces the first.
 
 ## Limitations
 
