@@ -1,29 +1,14 @@
-// hal/timer.rs — Timer HAL. Delegates to platform/qemu_virt/timer.rs.
+// hal/timer.rs - The kernel tick: a counter of timer interrupts since boot.
+//
+// Everything that measures time in ticks (sleeps, poll timeouts, the
+// scheduler, uptime, Btrfs commits) reads it here. The tick comes from the
+// Arm Generic Timer (`arch/arm64/timer.rs`), which every Arm BSA system
+// has (DEN0094, "Generic Timer"); its frequency is read from CNTFRQ_EL0.
 
-/// Timer tick interval in milliseconds.
-pub const TICK_MS: u32 = 10;
+/// Length of one tick in milliseconds (100 Hz).
+pub use crate::arch::arm64::timer::TICK_INTERVAL_MS;
 
-pub fn init() {
-    // Timer is initialised as part of platform_init in the qemu_virt module.
-    // This function exists for completeness of the HAL interface.
-}
-
-pub fn handle_irq() {
-    unsafe { crate::platform::qemu_virt::timer_handle_irq() };
-}
-
-pub fn read_counter() -> u64 {
-    let count: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, cntpct_el0", out(reg) count, options(nostack, nomem));
-    }
-    count
-}
-
-pub fn read_frequency() -> u64 {
-    let freq: u64;
-    unsafe {
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq, options(nostack, nomem));
-    }
-    freq
+/// Ticks counted since the timer was started on the boot CPU.
+pub fn current_tick() -> u64 {
+    crate::arch::arm64::timer::current_tick()
 }

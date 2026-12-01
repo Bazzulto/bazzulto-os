@@ -14,6 +14,11 @@ pub const VIRTIO_MMIO_BASE: u64 = 0x0A000000;
 pub const VIRTIO_MMIO_STRIDE: u64 = 0x200;
 pub const VIRTIO_MMIO_COUNT: usize = 32;
 
+/// GIC INTID of slot 0; slot N interrupts on INTID 48 + N. QEMU
+/// hw/arm/virt.c `a15irqmap[VIRT_MMIO] = 16` gives SPI 16 for slot 0, and
+/// SPIs start at INTID 32 (GIC IHI 0048B §2.2.1), so 32 + 16 = 48.
+pub const VIRTIO_MMIO_INTID_BASE: u32 = 48;
+
 // VirtIO MMIO register offsets — virtio spec 1.1 §4.2.2
 const REG_MAGIC:     u32 = 0x000;
 const REG_VERSION:   u32 = 0x004;

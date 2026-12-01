@@ -12,9 +12,8 @@ pub use platform_trait::{
     DetectedPlatform, Platform, platform_get, platform_set,
 };
 
-/// Dispatch one pending IRQ from the platform interrupt controller.
-///
-/// Called by `exception_handler_irq_el0/el1` in `arch::arm64::exceptions`.
+/// Transitional: forwards to `hal::irq::dispatch` until the exception
+/// handlers call it directly.
 pub fn irq_dispatch() {
-    qemu_virt::irq_dispatch();
+    crate::hal::irq::dispatch();
 }

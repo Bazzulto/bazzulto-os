@@ -1,13 +1,10 @@
-// hal/uart.rs — UART HAL. Delegates to platform/qemu_virt/pl011.rs.
+// hal/uart.rs - The early serial console: where its registers are.
+//
+// The PL011 driver (`drivers/uart.rs`, PL011 TRM DDI 0183) knows no
+// address; this passes it the board's. P2 reads it from the firmware
+// description (SPCR or `stdout-path`).
 
+/// Point the PL011 driver at the board's UART and program it.
 pub fn init(hhdm_offset: u64) {
-    crate::drivers::uart::early_init(hhdm_offset);
-}
-
-pub fn putc(byte: u8) {
-    crate::drivers::uart::putc(byte);
-}
-
-pub fn puts(string: &str) {
-    crate::drivers::uart::puts(string);
+    crate::drivers::uart::early_init(hhdm_offset, crate::platform::qemu_virt::UART_PHYS_BASE);
 }

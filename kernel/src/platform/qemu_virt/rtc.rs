@@ -26,46 +26,6 @@
 const PL031_PHYS_BASE: u64 = 0x09010000;
 
 // ---------------------------------------------------------------------------
-// Boot-time RTC snapshot
-// ---------------------------------------------------------------------------
-
-/// Seconds since Unix epoch recorded at boot time by reading RTCDR once.
-///
-/// Set exactly once by `set_boot_rtc_seconds()` during platform initialisation,
-/// before any user processes run.
-///
-/// SAFETY: written once during single-threaded boot, then only read.
-static mut BOOT_RTC_SECONDS: u64 = 0;
-
-/// Record the boot-time wall-clock second from the PL031 RTCDR register.
-///
-/// Must be called exactly once during `platform_init`, before IRQs are unmasked.
-///
-/// # Safety
-/// Must be called from a single-threaded boot context.
-pub unsafe fn set_boot_rtc_seconds(seconds: u64) {
-    BOOT_RTC_SECONDS = seconds;
-}
-
-/// Return the current real-time clock value as `(seconds_since_epoch, subsecond_ns)`:
-/// the boot-time RTCDR snapshot plus CNTPCT_EL0, the same sum the vDSO
-/// clock_gettime computes, so kernel file times and user clocks agree.
-/// Timer ticks are not used because they are lost while IRQs are masked.
-pub fn wall_clock_now() -> (u64, u64) {
-    let counter: u64;
-    let frequency: u64;
-    // SAFETY: reading the generic timer's counter and frequency has no side
-    // effects (ARM ARM DDI 0487 D11.2.18 CNTFRQ_EL0, D11.2.20 CNTPCT_EL0).
-    unsafe {
-        core::arch::asm!("mrs {}, cntpct_el0", out(reg) counter, options(nostack, nomem));
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency, options(nostack, nomem));
-    }
-    // SAFETY: BOOT_RTC_SECONDS is written once during boot, before any caller.
-    let boot_seconds = unsafe { BOOT_RTC_SECONDS };
-    (boot_seconds + counter / frequency, (counter % frequency) * 1_000_000_000 / frequency)
-}
-
-// ---------------------------------------------------------------------------
 // PL031 driver struct
 // ---------------------------------------------------------------------------
 
@@ -111,3 +71,6 @@ impl Pl031Rtc {
         }
     }
 }
+
+// Transitional: callers outside platform/ until they use `hal::clock`.
+pub use crate::hal::clock::wall_clock_now;

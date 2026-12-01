@@ -319,7 +319,7 @@ pub extern "C" fn kernel_main() -> ! {
     };
 
     // --- Step 1: initialise early UART output ---
-    uart::early_init(hhdm_offset);
+    hal::uart::init(hhdm_offset);
     uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
 
     // --- Step 2: initialise framebuffer console ---
