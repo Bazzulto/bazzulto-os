@@ -220,6 +220,10 @@ pub mod numbers {
     pub const UTIMENSAT:        u64 = 170;
     pub const SETHOSTNAME:      u64 = 171;
     pub const SYNC:             u64 = 172;
+    // The *at calls that had no entry of their own (bz-65y)
+    pub const FACCESSAT:        u64 = 173;
+    pub const LINKAT:           u64 = 174;
+    pub const SYMLINKAT:        u64 = 175;
 }
 
 use numbers::*;
@@ -355,6 +359,24 @@ const AT_FDCWD: i32 = -100;
 /// AT_REMOVEDIR — flag for unlinkat: act like rmdir rather than unlink.
 /// Linux value: 0x200.
 const AT_REMOVEDIR: i32 = 0x200;
+
+/// AT_SYMLINK_NOFOLLOW — act on a symbolic link in the last component
+/// itself, not on its target (fstatat, fchownat, fchmodat, utimensat,
+/// faccessat). Linux value: 0x100.
+const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
+
+/// AT_EACCESS — faccessat checks with the effective ids instead of the real
+/// ones. Linux value: 0x200 (the same bit as AT_REMOVEDIR; each call knows
+/// which one it means).
+const AT_EACCESS: i32 = 0x200;
+
+/// AT_SYMLINK_FOLLOW — linkat follows a symbolic link in the source path.
+/// Linux value: 0x400.
+const AT_SYMLINK_FOLLOW: i32 = 0x400;
+
+/// AT_EMPTY_PATH — an empty path names the file open on `dirfd` itself
+/// (fstatat, statx; musl's fstat falls back to it). Linux value: 0x1000.
+const AT_EMPTY_PATH: i32 = 0x1000;
 
 // ---------------------------------------------------------------------------
 // FutexTable — global wait queue for futex(2)
@@ -562,7 +584,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             WRITE         => sys_write(arg0 as i32, arg1 as *const u8, arg2 as usize),
             READ          => sys_read(arg0 as i32, arg1 as *mut u8, arg2 as usize),
             YIELD         => sys_yield(),
-            OPEN          => sys_open(arg0 as *const u8, arg1 as usize, arg2 as i32, arg3 as u32),
+            OPEN          => sys_openat(AT_FDCWD, arg0 as *const u8, arg2 as i32, arg3 as u32),
             CLOSE         => sys_close(arg0 as i32),
             SEEK          => sys_seek(arg0 as i32, arg1 as i64, arg2 as i32),
             SPAWN         => sys_spawn(arg0 as *const u8, arg1),
@@ -583,7 +605,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             KILL          => sys_kill(arg0 as i32, arg1 as i32),
             SIGRETURN     => sys_sigreturn(frame),
             CREAT         => sys_creat(arg0 as *const u8, arg1 as u32),
-            UNLINK        => sys_unlink(arg0 as *const u8),
+            UNLINK        => sys_unlink(AT_FDCWD, arg0 as *const u8),
             FSTAT         => sys_fstat(arg0 as i32, arg1 as *mut u8),
             SETFGPID      => sys_setfgpid(arg0 as i32),
             DISK_INFO     => sys_disk_info(arg0 as *mut u64),
@@ -630,9 +652,9 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             // Phase 9 — VFS syscalls
             CHDIR         => sys_chdir(arg0 as *const u8),
             GETCWD        => sys_getcwd(arg0 as *mut u8, arg1 as usize),
-            MKDIR         => sys_mkdir(arg0 as *const u8, arg1 as u32),
-            RMDIR         => sys_rmdir(arg0 as *const u8),
-            RENAME        => sys_rename(arg0 as *const u8, arg1 as *const u8),
+            MKDIR         => sys_mkdir(AT_FDCWD, arg0 as *const u8, arg1 as u32),
+            RMDIR         => sys_rmdir(AT_FDCWD, arg0 as *const u8),
+            RENAME        => sys_rename(AT_FDCWD, arg0 as *const u8, AT_FDCWD, arg1 as *const u8),
             GETDENTS64    => sys_getdents64(arg0 as i32, arg1 as *mut u8, arg2 as usize),
             TRUNCATE      => sys_truncate(arg0 as *const u8, arg1),
             FSYNC         => sys_fsync(arg0 as i32),
@@ -680,11 +702,11 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             SETGID   => sys_setgid(arg0 as u32),
             SETEUID  => sys_seteuid(arg0 as u32),
             SETEGID  => sys_setegid(arg0 as u32),
-            CHMOD    => sys_chmod(arg0 as *const u8, arg1 as u32),
+            CHMOD    => sys_chmod(AT_FDCWD, arg0 as *const u8, arg1 as u32, 0),
             FCHMOD   => sys_fchmod(arg0 as i32, arg1 as u32),
-            CHOWN    => sys_chown(arg0 as *const u8, arg1 as u32, arg2 as u32),
+            CHOWN    => sys_chown(AT_FDCWD, arg0 as *const u8, arg1 as u32, arg2 as u32, 0),
             FCHOWN   => sys_fchown(arg0 as i32, arg1 as u32, arg2 as u32),
-            LCHOWN   => sys_chown(arg0 as *const u8, arg1 as u32, arg2 as u32), // no symlinks yet
+            LCHOWN   => sys_chown(AT_FDCWD, arg0 as *const u8, arg1 as u32, arg2 as u32, AT_SYMLINK_NOFOLLOW),
             MOUNT      => sys_mount(arg0, arg1, arg2, arg3, arg4),
             GETMOUNTS  => sys_getmounts(arg0 as *mut u8, arg1 as usize),
             // musl/Linux ABI compatibility (numbers 115-161)
@@ -693,18 +715,18 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             GET_ROBUST_LIST  => posix_abi::sys_get_robust_list(arg0 as i32, arg1, arg2),
             EXIT_GROUP       => posix_abi::sys_exit_group_raw(arg0 as i64),
             BRK              => posix_abi::sys_brk(arg0),
-            OPENAT           => posix_abi::sys_openat(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as u32),
+            OPENAT           => sys_openat(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as u32),
             FSTATAT          => posix_abi::sys_fstatat(arg0 as i32, arg1 as *const u8, arg2 as *mut u64, arg3 as i32),
             UNLINKAT         => posix_abi::sys_unlinkat(arg0 as i32, arg1 as *const u8, arg2 as i32),
-            MKDIRAT          => posix_abi::sys_mkdirat(arg0 as i32, arg1 as *const u8, arg2 as u32),
+            MKDIRAT          => sys_mkdir(arg0 as i32, arg1 as *const u8, arg2 as u32),
             FTRUNCATE        => posix_abi::sys_ftruncate(arg0 as i32, arg1),
             FDATASYNC        => posix_abi::sys_fdatasync(arg0 as i32),
             PIPE2            => posix_abi::sys_pipe2(arg0 as *mut i32, arg1 as i32),
             DUP3             => posix_abi::sys_dup3(arg0 as i32, arg1 as i32, arg2 as i32),
             FCNTL            => posix_abi::sys_fcntl(arg0 as i32, arg1 as i32, arg2),
             MPROTECT         => memory::sys_mprotect(arg0, arg1 as usize, arg2 as i32),
-            ACCESS           => posix_abi::sys_access(arg0 as *const u8, arg1 as i32),
-            READLINK         => posix_abi::sys_readlink(arg0 as *const u8, arg1 as *mut u8, arg2 as usize),
+            ACCESS           => posix_abi::sys_faccessat(AT_FDCWD, arg0 as *const u8, arg1 as i32, 0),
+            READLINK         => posix_abi::sys_readlinkat(AT_FDCWD, arg0 as *const u8, arg1 as *mut u8, arg2 as usize),
             CLOCK_NANOSLEEP  => posix_abi::sys_clock_nanosleep(arg0 as i32, arg1 as i32, arg2 as *const u64, arg3 as *mut u64),
             CLOCK_GETRES     => posix_abi::sys_clock_getres(arg0 as i32, arg1 as *mut u64),
             WAITID           => posix_abi::sys_waitid(arg0 as i32, arg1 as i32, arg2 as *mut u8, arg3 as i32, arg4),
@@ -713,8 +735,9 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             MREMAP           => posix_abi::sys_mremap(arg0, arg1, arg2, arg3 as i32, arg4),
             MADVISE          => posix_abi::sys_madvise(arg0, arg1 as usize, arg2 as i32),
             MSYNC            => posix_abi::sys_msync(arg0, arg1 as usize, arg2 as i32),
-            SYMLINK          => posix_abi::sys_symlink(arg0 as *const u8, arg1 as *const u8),
-            LINK             => posix_abi::sys_link(arg0 as *const u8, arg1 as *const u8),
+            SYMLINK          => posix_abi::sys_symlinkat(arg0 as *const u8, AT_FDCWD, arg1 as *const u8),
+            // link() follows a symbolic source, as it always did here (POSIX leaves it open).
+            LINK             => posix_abi::sys_linkat(AT_FDCWD, arg0 as *const u8, AT_FDCWD, arg1 as *const u8, AT_SYMLINK_FOLLOW),
             READLINKAT       => posix_abi::sys_readlinkat(arg0 as i32, arg1 as *const u8, arg2 as *mut u8, arg3 as usize),
             FCHOWNAT         => posix_abi::sys_fchownat(arg0 as i32, arg1 as *const u8, arg2 as u32, arg3 as u32, arg4 as i32),
             FCHMODAT         => posix_abi::sys_fchmodat(arg0 as i32, arg1 as *const u8, arg2 as u32, arg3 as i32),
@@ -724,7 +747,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             WRITEV           => posix_abi::sys_writev(arg0 as i32, arg1, arg2 as i32),
             PREAD64          => posix_abi::sys_pread64(arg0 as i32, arg1 as *mut u8, arg2 as usize, arg3),
             PWRITE64         => posix_abi::sys_pwrite64(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3),
-            RENAMEAT         => posix_abi::sys_renameat(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as *const u8),
+            RENAMEAT         => sys_rename(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as *const u8),
             TIMES            => posix_abi::sys_times(arg0 as *mut u64),
             GETGROUPS        => identity::sys_getgroups(arg0 as i32, arg1 as *mut u32),
             GETPGID          => posix_abi::sys_getpgid_syscall(arg0 as i32),
@@ -749,6 +772,9 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             UTIMENSAT        => identity::sys_utimensat(arg0 as i32, arg1 as *const u8, arg2 as *const u64, arg3 as i32),
             SETHOSTNAME      => sys_sethostname(arg0 as *const u8, arg1 as usize),
             SYNC             => sys_sync(),
+            FACCESSAT        => posix_abi::sys_faccessat(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as i32),
+            LINKAT           => posix_abi::sys_linkat(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as *const u8, arg4 as i32),
+            SYMLINKAT        => posix_abi::sys_symlinkat(arg0 as *const u8, arg1 as i32, arg2 as *const u8),
             _          => ENOSYS,
         }
     };

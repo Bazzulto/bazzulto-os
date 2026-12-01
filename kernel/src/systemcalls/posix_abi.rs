@@ -118,36 +118,27 @@ pub unsafe fn sys_brk(new_brk: u64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// sys_openat — open relative to a directory file descriptor
-// ---------------------------------------------------------------------------
-
-pub unsafe fn sys_openat(dirfd: i32, path_ptr: *const u8, flags: i32, mode: u32) -> i64 {
-    // AT_FDCWD (-100): use process cwd — delegate to sys_open with cwd resolution.
-    // Other dirfd values would require resolving relative to that fd's path.
-    // For now: only AT_FDCWD is supported; other dirfd values return EBADF.
-    if dirfd != AT_FDCWD && dirfd >= 0 {
-        // TODO: resolve relative to open directory fd.
-        return EBADF;
-    }
-    super::io::sys_open(path_ptr, 0, flags, mode)
-}
-
-// ---------------------------------------------------------------------------
 // sys_fstatat — stat relative to a directory file descriptor
 // ---------------------------------------------------------------------------
 
 pub unsafe fn sys_fstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut u64, flags: i32) -> i64 {
-    // AT_FDCWD or absolute path: resolve path and fill stat buffer directly.
-    // AT_EMPTY_PATH + dirfd: fstat-by-fd semantics (not yet implemented here).
-    // sys_fstat is now fd-based, so we resolve the path to VFS here.
-    let _ = dirfd;
+    // A relative path starts at `dirfd` (`resolve_to_absolute_at`).
+    // AT_EMPTY_PATH with an empty path is fstat of `dirfd` itself, or of
+    // the working directory for AT_FDCWD; musl's fstat falls back to it.
     let buf = match copy_path_from_user(path_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
     let path_text = crate::fs::decode_name_bytes(&buf);
     let path = path_text.as_str();
-    let abs_path = super::vfs::resolve_to_absolute(path);
+    if path.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd != AT_FDCWD {
+        return super::io::sys_fstat(dirfd, stat_ptr as *mut u8);
+    }
+    let path = if path.is_empty() && flags & AT_EMPTY_PATH != 0 { "." } else { path };
+    let abs_path = match super::vfs::resolve_to_absolute_at(dirfd, path) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
 
     // Minimum stat buffer size: 128 bytes for all fields through ctime_nsec.
     const STAT_SIZE: usize = 128;
@@ -163,7 +154,6 @@ pub unsafe fn sys_fstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut u64, f
     };
 
     // Try VFS first. lstat() asks for the link itself.
-    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
     let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
         crate::fs::vfs_resolve_no_follow(&abs_path)
     } else {
@@ -205,24 +195,14 @@ pub unsafe fn sys_fstatat(dirfd: i32, path_ptr: *const u8, stat_ptr: *mut u64, f
 // ---------------------------------------------------------------------------
 
 pub unsafe fn sys_unlinkat(dirfd: i32, path_ptr: *const u8, flags: i32) -> i64 {
-    let _ = dirfd;
-    if flags & AT_REMOVEDIR != 0 {
-        // rmdir semantics: sys_rmdir now takes only a NUL-terminated path pointer.
-        super::vfs::sys_rmdir(path_ptr)
-    } else {
-        // unlink semantics: sys_unlink now takes only a NUL-terminated path pointer.
-        super::io::sys_unlink(path_ptr)
+    if flags & !AT_REMOVEDIR != 0 {
+        return EINVAL;
     }
-}
-
-// ---------------------------------------------------------------------------
-// sys_mkdirat — mkdir relative to a directory file descriptor
-// ---------------------------------------------------------------------------
-
-pub unsafe fn sys_mkdirat(dirfd: i32, path_ptr: *const u8, mode: u32) -> i64 {
-    let _ = dirfd;
-    // sys_mkdir now takes only a NUL-terminated path pointer and mode.
-    super::vfs::sys_mkdir(path_ptr, mode)
+    if flags & AT_REMOVEDIR != 0 {
+        super::vfs::sys_rmdir(dirfd, path_ptr)
+    } else {
+        super::io::sys_unlink(dirfd, path_ptr)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -379,20 +359,58 @@ pub unsafe fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// sys_access — check file accessibility
+// sys_faccessat — may the caller read, write or execute a file? (access,
+// faccessat)
+//
+// `mode` is F_OK (0: does it exist) or a mask of R_OK (4), W_OK (2) and
+// X_OK (1), the same bits as `ACCESS_READ`/`WRITE`/`EXECUTE`. POSIX
+// access() answers with the REAL user and group ids, not the effective
+// ones: a set-user-ID program asks "may the user who ran me do this?".
+// AT_EACCESS asks with the effective ids instead. The supplementary groups
+// count in both. Root may read and write anything and execute a file with
+// any execute bit set, or search any directory (`vfs_check_access`).
+//
+// Read-only mounts are not modelled, so W_OK never fails with EROFS.
+//
+// Reference: POSIX.1-2017 access(3p)/faccessat(3p), Linux faccessat2(2).
 // ---------------------------------------------------------------------------
 
-pub unsafe fn sys_access(path_ptr: *const u8, _amode: i32) -> i64 {
-    let buf = match copy_path_from_user(path_ptr) {
+pub unsafe fn sys_faccessat(dirfd: i32, path_ptr: *const u8, mode: i32, flags: i32) -> i64 {
+    const ACCESS_ALL: i32 = 0o7; // R_OK | W_OK | X_OK
+    if mode & !ACCESS_ALL != 0 || flags & !(AT_EACCESS | AT_SYMLINK_NOFOLLOW) != 0 {
+        return EINVAL;
+    }
+    let path = match super::vfs::copy_user_path_at(dirfd, path_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let path_text = crate::fs::decode_name_bytes(&buf);
-    let path = path_text.as_str();
-    // Check if the file exists (permission bits not yet tracked).
-    let exists = crate::fs::vfs_resolve(&super::vfs::resolve_to_absolute(path)).is_ok()
-        || crate::fs::ramfs_find(path).is_some();
-    if exists { 0 } else { ENOENT }
+    let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        crate::fs::vfs_resolve_no_follow(&path)
+    } else {
+        crate::fs::vfs_resolve(&path)
+    };
+    let inode = match resolved {
+        Ok(inode) => inode,
+        Err(error) => return error.to_errno(),
+    };
+    if mode == 0 {
+        return 0; // F_OK: it exists.
+    }
+    let stat = inode.stat();
+    let allowed = crate::scheduler::with_scheduler(|scheduler| match scheduler.current_process() {
+        Some(process) => {
+            let (uid, gid) = if flags & AT_EACCESS != 0 {
+                (process.euid, process.egid)
+            } else {
+                (process.uid, process.gid)
+            };
+            crate::fs::vfs_check_access(
+                &stat, uid, gid, &process.supplemental_groups, process.ngroups, mode as u32,
+            ).is_ok()
+        }
+        None => false,
+    });
+    if allowed { 0 } else { EACCES }
 }
 
 // ---------------------------------------------------------------------------
@@ -519,10 +537,14 @@ pub unsafe fn sys_madvise(_addr: u64, _len: usize, _advice: i32) -> i64 { 0 }
 pub unsafe fn sys_msync(_addr: u64, _len: usize, _flags: i32) -> i64 { 0 }
 
 // ---------------------------------------------------------------------------
-// sys_symlink — create a symbolic link
+// sys_symlinkat — create a symbolic link (symlink, symlinkat)
+//
+// The target is stored as written; only the new link's own path is
+// resolved, from `dirfd`. A relative target is resolved later, from the
+// directory that holds the link (`MountTable::walk_components`).
 // ---------------------------------------------------------------------------
 
-pub unsafe fn sys_symlink(target_ptr: *const u8, linkpath_ptr: *const u8) -> i64 {
+pub unsafe fn sys_symlinkat(target_ptr: *const u8, dirfd: i32, linkpath_ptr: *const u8) -> i64 {
     if target_ptr.is_null() || linkpath_ptr.is_null() {
         return EINVAL;
     }
@@ -530,15 +552,12 @@ pub unsafe fn sys_symlink(target_ptr: *const u8, linkpath_ptr: *const u8) -> i64
         Ok(path) => path,
         Err(error) => return error,
     };
-    let link_buf = match copy_path_from_user(linkpath_ptr) {
+    let abs_link = match super::vfs::copy_user_path_at(dirfd, linkpath_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
     let target_text = crate::fs::decode_name_bytes(&target_buf);
     let target = target_text.as_str();
-    let linkpath_text = crate::fs::decode_name_bytes(&link_buf);
-    let linkpath = linkpath_text.as_str();
-    let abs_link = super::vfs::resolve_to_absolute(linkpath);
     let (parent, link_name) = match crate::fs::vfs_resolve_parent(&abs_link) {
         Ok(pair) => pair,
         Err(err) => return err.to_errno(),
@@ -560,27 +579,34 @@ pub unsafe fn sys_symlink(target_ptr: *const u8, linkpath_ptr: *const u8) -> i64
 }
 
 // ---------------------------------------------------------------------------
-// sys_link — create a hard link
+// sys_linkat — create a hard link (link, linkat)
+//
+// linkat links a symbolic link in the source path itself unless the flags
+// hold AT_SYMLINK_FOLLOW (POSIX.1-2017 linkat). link() comes here with
+// AT_SYMLINK_FOLLOW, which POSIX allows and is what it always did here.
 // ---------------------------------------------------------------------------
-
-/// Copy a NUL-terminated path from user space and make it absolute.
-unsafe fn user_path(path_ptr: *const u8) -> Result<alloc::string::String, i64> {
-    if path_ptr.is_null() { return Err(EFAULT); }
-    let path = copy_path_from_user(path_ptr)?;
-    Ok(super::vfs::resolve_to_absolute(&crate::fs::decode_name_bytes(&path)))
-}
 
 /// Creating or removing a name needs write and search permission on its directory.
 const PARENT_MODIFY_ACCESS: u32 = crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EXECUTE;
 
-pub unsafe fn sys_link(oldpath: *const u8, newpath: *const u8) -> i64 {
-    const EPERM: i64 = -1;
+pub unsafe fn sys_linkat(old_dirfd: i32, oldpath: *const u8, new_dirfd: i32, newpath: *const u8, flags: i32) -> i64 {
     const EXDEV: i64 = -18;
-    let (old_path, new_path) = match (user_path(oldpath), user_path(newpath)) {
+    if flags & !AT_SYMLINK_FOLLOW != 0 {
+        return EINVAL;
+    }
+    let (old_path, new_path) = match (
+        super::vfs::copy_user_path_at(old_dirfd, oldpath),
+        super::vfs::copy_user_path_at(new_dirfd, newpath),
+    ) {
         (Ok(old_path), Ok(new_path)) => (old_path, new_path),
         (Err(error), _) | (_, Err(error)) => return error,
     };
-    let source = match crate::fs::vfs_resolve(&old_path) {
+    let resolved = if flags & AT_SYMLINK_FOLLOW != 0 {
+        crate::fs::vfs_resolve(&old_path)
+    } else {
+        crate::fs::vfs_resolve_no_follow(&old_path)
+    };
+    let source = match resolved {
         Ok(inode) => inode,
         Err(error) => return error.to_errno(),
     };
@@ -600,39 +626,23 @@ pub unsafe fn sys_link(oldpath: *const u8, newpath: *const u8) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// sys_readlinkat — read a symbolic link's target relative to a dirfd
+// sys_readlinkat — read a symbolic link's target (readlink, readlinkat)
 // ---------------------------------------------------------------------------
 
-pub unsafe fn sys_readlinkat(
-    _dirfd: i32,
-    path_ptr: *const u8,
-    buf: *mut u8,
-    bufsiz: usize,
-) -> i64 {
-    sys_readlink(path_ptr, buf, bufsiz)
-}
-
-// ---------------------------------------------------------------------------
-// sys_readlink — read a symbolic link target
-// ---------------------------------------------------------------------------
-
-pub unsafe fn sys_readlink(path_ptr: *const u8, buf_ptr: *mut u8, bufsiz: usize) -> i64 {
+pub unsafe fn sys_readlinkat(dirfd: i32, path_ptr: *const u8, buf_ptr: *mut u8, bufsiz: usize) -> i64 {
     if bufsiz == 0 {
         return EINVAL;
     }
     if !validate_user_pointer(buf_ptr as u64, bufsiz) {
         return EFAULT;
     }
-    let path_buf = match copy_path_from_user(path_ptr) {
+    let abs_path = match super::vfs::copy_user_path_at(dirfd, path_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let path_text = crate::fs::decode_name_bytes(&path_buf);
-    let path = path_text.as_str();
-    let abs_path = super::vfs::resolve_to_absolute(path);
     let inode = match crate::fs::vfs_resolve_no_follow(&abs_path) {
         Ok(i) => i,
-        Err(_) => return ENOENT,
+        Err(error) => return error.to_errno(),
     };
     if inode.inode_type() != crate::fs::InodeType::Symlink {
         return EINVAL; // EINVAL: not a symlink (POSIX requires EINVAL here)
@@ -652,17 +662,15 @@ pub unsafe fn sys_readlink(path_ptr: *const u8, buf_ptr: *mut u8, bufsiz: usize)
 // ---------------------------------------------------------------------------
 // sys_fchownat / sys_fchmodat — change ownership/mode relative to a dirfd
 //
-// Only AT_FDCWD and absolute paths are supported, like the other *at calls.
+// Both take AT_SYMLINK_NOFOLLOW; see `identity::sys_chown`/`sys_chmod`.
 // ---------------------------------------------------------------------------
 
-pub unsafe fn sys_fchownat(dirfd: i32, path: *const u8, uid: u32, gid: u32, _flags: i32) -> i64 {
-    if dirfd != AT_FDCWD && dirfd >= 0 { return EBADF; }
-    super::identity::sys_chown(path, uid, gid)
+pub unsafe fn sys_fchownat(dirfd: i32, path: *const u8, uid: u32, gid: u32, flags: i32) -> i64 {
+    super::identity::sys_chown(dirfd, path, uid, gid, flags)
 }
 
-pub unsafe fn sys_fchmodat(dirfd: i32, path: *const u8, mode: u32, _flags: i32) -> i64 {
-    if dirfd != AT_FDCWD && dirfd >= 0 { return EBADF; }
-    super::identity::sys_chmod(path, mode)
+pub unsafe fn sys_fchmodat(dirfd: i32, path: *const u8, mode: u32, flags: i32) -> i64 {
+    super::identity::sys_chmod(dirfd, path, mode, flags)
 }
 
 // ---------------------------------------------------------------------------
@@ -725,9 +733,9 @@ const STATX_MTIME: u32 = 0x0040;
 const STATX_CTIME: u32 = 0x0080;
 
 pub unsafe fn sys_statx(
-    _dirfd: i32,
+    dirfd: i32,
     path_ptr: *const u8,
-    _flags: i32,
+    flags: i32,
     _mask: u32,
     buf: *mut u8,
 ) -> i64 {
@@ -746,29 +754,30 @@ pub unsafe fn sys_statx(
         Err(error) => return error,
     };
     let path_text = crate::fs::decode_name_bytes(&path_buf);
-    let path = path_text.as_str();
-    let abs_path = super::vfs::resolve_to_absolute(path);
-    let inode = match crate::fs::vfs_resolve(&abs_path) {
+    // Same path rules as fstatat: from `dirfd`, AT_EMPTY_PATH names `dirfd`
+    // itself, AT_SYMLINK_NOFOLLOW stops at a final link.
+    let empty_path_means_dirfd = path_text.is_empty() && flags & AT_EMPTY_PATH != 0;
+    let resolved = if empty_path_means_dirfd && dirfd != AT_FDCWD {
+        match super::identity::get_inode_from_fd(dirfd) {
+            Some((_, inode)) => Ok(inode),
+            None => return EBADF,
+        }
+    } else {
+        let path = if empty_path_means_dirfd { "." } else { path_text.as_str() };
+        let abs_path = match super::vfs::resolve_to_absolute_at(dirfd, path) {
+            Ok(path) => path,
+            Err(error) => return error,
+        };
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            crate::fs::vfs_resolve_no_follow(&abs_path)
+        } else {
+            crate::fs::vfs_resolve(&abs_path)
+        }
+    };
+    let inode = match resolved {
         Ok(i) => i,
-        Err(_) => match crate::fs::ramfs_find(&abs_path) {
-            Some(data) => {
-                // Synthesise a minimal statx for ramfs files.
-                // stx_mask: SIZE | TYPE | MODE
-                let mask = STATX_SIZE | STATX_TYPE | STATX_MODE;
-                statx_out[0..4].copy_from_slice(&mask.to_le_bytes());
-                // stx_size at offset 40
-                let size = data.len() as u64;
-                statx_out[40..48].copy_from_slice(&size.to_le_bytes());
-                // stx_mode at offset 28 (regular file, 0644)
-                let mode: u16 = 0o100644;
-                statx_out[28..30].copy_from_slice(&mode.to_le_bytes());
-                return match copy_to_user(buf, &statx_buffer) {
-                    Ok(()) => 0,
-                    Err(error) => error,
-                };
-            }
-            None => return ENOENT,
-        },
+        // ramfs is never filled (fs/README.md), so there is no fallback to it.
+        Err(error) => return error.to_errno(),
     };
 
     let stat = inode.stat();
@@ -974,26 +983,6 @@ pub unsafe fn sys_pwrite64(fd: i32, buf_ptr: *const u8, count: usize, offset: u6
         Some(_) => ESPIPE,
         None => EBADF,
     }
-}
-
-// ---------------------------------------------------------------------------
-// sys_renameat — rename relative to directory fds
-//
-// AT_FDCWD: delegates to existing sys_rename.
-// Other dirfds: not yet supported (no path reconstruction from open dirfd).
-// ---------------------------------------------------------------------------
-
-pub unsafe fn sys_renameat(
-    olddirfd: i32,
-    oldpath_ptr: *const u8,
-    newdirfd: i32,
-    newpath_ptr: *const u8,
-) -> i64 {
-    // Both must be AT_FDCWD or absolute paths for now.
-    if (olddirfd != AT_FDCWD && olddirfd >= 0) || (newdirfd != AT_FDCWD && newdirfd >= 0) {
-        return EBADF;
-    }
-    super::vfs::sys_rename(oldpath_ptr, newpath_ptr)
 }
 
 // ---------------------------------------------------------------------------

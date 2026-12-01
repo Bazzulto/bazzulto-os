@@ -14,8 +14,9 @@
 //
 // Path resolution rules (`MountTable::walk_components`):
 //   - Only absolute paths are resolved here. A system call first prefixes a
-//     relative path with the process's `cwd_path`
-//     (`systemcalls::vfs::resolve_to_absolute`); that is plain text
+//     relative path with the process's `cwd_path`, or for an `*at` call
+//     with the path of the directory open on `dirfd`
+//     (`systemcalls::vfs::resolve_to_absolute[_at]`); that is plain text
 //     joining, nothing is folded there.
 //   - "." and empty components are skipped.
 //   - Every component before the last must exist and be a directory, also

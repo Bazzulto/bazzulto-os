@@ -54,12 +54,12 @@ pub const VDSO_DATA_VA: usize = 0x3000;
 /// Number of syscall slots in the vDSO.
 ///
 /// Must be ≥ (highest syscall number + 1). Increase when adding syscalls.
-/// Current highest: SETHOSTNAME = 171 → need at least 172 slots.
+/// Current highest: SYMLINKAT = 175 → need at least 176 slots.
 ///
 /// Each slot is 8 bytes (svc #N; ret).  With 448 slots (3584 bytes) the
 /// remaining 512 bytes of the 4 KiB page hold the fast clock_gettime
 /// implementation.  448 slots is enough for ~280 more syscalls beyond
-/// the current 172.
+/// the current 176.
 ///
 /// The last slot (447) must never be assigned: musl maps the Linux calls
 /// Bazzulto lacks to it (`bits/syscall.h.in`), and it answers ENOSYS.

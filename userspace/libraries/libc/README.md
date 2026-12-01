@@ -61,7 +61,7 @@ patches/musl/<path>   --make musl-patch (cp)-->   musl/<path>
 | `src/thread/aarch64/__unmapself.s` | Calls slots 14 (`munmap`) and 0 (`exit`) without touching the stack it is unmapping. |
 | `src/thread/aarch64/syscall_cp.s` | `__syscall_cp_asm` (cancellable syscalls) tail-calls slot `nr`. |
 | `src/signal/aarch64/restore.s` | `__restore`/`__restore_rt` jump to slot 23 (`sigreturn`). The kernel ignores `sa_restorer` and returns handlers there anyway; this is only a fallback. |
-| `src/unistd/faccessat.c`, `linkat.c`, `symlinkat.c` | The kernel has no directory-fd (`*at`) forms; these accept only `AT_FDCWD` for relative paths and call `access`, `link`, `symlink`. |
+| `src/unistd/faccessat.c`, `linkat.c`, `symlinkat.c` | Call the kernel's `FACCESSAT`, `LINKAT`, `SYMLINKAT` (173-175), which take a directory descriptor. `faccessat` passes its flags as Linux's `faccessat2` does, so musl's emulation of `AT_EACCESS` in a child process is not used. They replace older overlays, so a musl tree patched before them keeps no stale copy. |
 | `src/unistd/pause.c` | No `pause` syscall: it uses `poll` with no descriptors and a negative timeout. |
 | `src/process/system.c`, `src/stdio/popen.c` | The shell is `/system/bin/sh`; there is no `/bin`. |
 | `src/passwd/*.c` | User and group files are `/system/config/passwd`, `/system/config/group` and `/system/config/shadow`, not `/etc`. |

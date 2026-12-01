@@ -84,7 +84,7 @@ musl __syscall3(1, 1, buf, 2)
 
 - A number in `systemcalls::numbers` is never renumbered or reused. New calls take the next free number.
 - `kernel/src/vdso/abi_verify.rs` enforces this at compile time. Each `abi_frozen!(NAME == value)` is a `const` assertion that fails the build if `numbers::NAME` changes.
-- It also asserts that `svc #0` encodes as `0xD4000001` and that `VDSO_SLOT_COUNT > 171` (the highest number, `SETHOSTNAME`).
+- It also asserts that `svc #0` encodes as `0xD4000001` and that `VDSO_SLOT_COUNT > 175` (the highest number, `SYMLINKAT`).
 - The addresses `0x1000` and `0x3000`, the 8-byte slot size and "slot N is call N" are ABI too. No assertion checks them; changing them breaks every binary.
 
 ### musl patches
@@ -100,10 +100,11 @@ The overlay in `userspace/libraries/libc/patches/musl/` is copied onto the musl 
 | `src/process/aarch64/vfork.s` | 67 `CLONE` | flags `0x4111`: SIGCHLD, `CLONE_VM` and `CLONE_VFORK` |
 | `src/thread/aarch64/__unmapself.s` | 14 `MUNMAP`, 0 `EXIT` | |
 | `src/signal/aarch64/restore.s` | 23 `SIGRETURN` | fallback only: the kernel ignores `sa_restorer` |
+| `src/unistd/faccessat.c`, `linkat.c`, `symlinkat.c` | 173, 174, 175 | the kernel entries take `dirfd` and the flags (`faccessat` as Linux's `faccessat2`) |
 
 ## Slot table
 
-Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` match. "Frozen" means an `abi_frozen!` line exists for it in `abi_verify.rs`. Numbers 172 to 446 are unassigned and return `ENOSYS`; 447 is reserved (see above).
+Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` match. "Frozen" means an `abi_frozen!` line exists for it in `abi_verify.rs`. Numbers 176 to 446 are unassigned and return `ENOSYS`; 447 is reserved (see above).
 
 | N | Constant | Handler (`dispatch` arm) | Frozen |
 |---|---|---|---|
@@ -111,7 +112,7 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 1 | `WRITE` | `sys_write` | yes |
 | 2 | `READ` | `sys_read` | yes |
 | 3 | `YIELD` | `sys_yield` | yes |
-| 4 | `OPEN` | `sys_open` | yes |
+| 4 | `OPEN` | `sys_openat` (`AT_FDCWD`) | yes |
 | 5 | `CLOSE` | `sys_close` | yes |
 | 6 | `SEEK` | `sys_seek` | yes |
 | 7 | `SPAWN` | `sys_spawn` | yes |
@@ -132,7 +133,7 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 22 | `KILL` | `sys_kill` | yes |
 | 23 | `SIGRETURN` | `sys_sigreturn` | yes |
 | 24 | `CREAT` | `sys_creat` | yes |
-| 25 | `UNLINK` | `sys_unlink` | yes |
+| 25 | `UNLINK` | `sys_unlink` (`AT_FDCWD`) | yes |
 | 26 | `FSTAT` | `sys_fstat` | yes |
 | 27 | `SETFGPID` | `sys_setfgpid` | yes |
 | 28 | `DISK_INFO` | `sys_disk_info` | yes |
@@ -161,9 +162,9 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 51 | `GETGID` | `sys_getgid` | yes |
 | 52 | `CHDIR` | `sys_chdir` | yes |
 | 53 | `GETCWD` | `sys_getcwd` | yes |
-| 54 | `MKDIR` | `sys_mkdir` | yes |
-| 55 | `RMDIR` | `sys_rmdir` | yes |
-| 56 | `RENAME` | `sys_rename` | yes |
+| 54 | `MKDIR` | `sys_mkdir` (`AT_FDCWD`) | yes |
+| 55 | `RMDIR` | `sys_rmdir` (`AT_FDCWD`) | yes |
+| 56 | `RENAME` | `sys_rename` (`AT_FDCWD`) | yes |
 | 57 | `GETDENTS64` | `sys_getdents64` | yes |
 | 58 | `TRUNCATE` | `sys_truncate` | yes |
 | 59 | `FSYNC` | `sys_fsync` | yes |
@@ -215,11 +216,11 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 105 | `SETGID` | `sys_setgid` | yes |
 | 106 | `SETEUID` | `sys_seteuid` | yes |
 | 107 | `SETEGID` | `sys_setegid` | yes |
-| 108 | `CHMOD` | `sys_chmod` | yes |
+| 108 | `CHMOD` | `sys_chmod` (`AT_FDCWD`) | yes |
 | 109 | `FCHMOD` | `sys_fchmod` | yes |
-| 110 | `CHOWN` | `sys_chown` | yes |
+| 110 | `CHOWN` | `sys_chown` (`AT_FDCWD`) | yes |
 | 111 | `FCHOWN` | `sys_fchown` | yes |
-| 112 | `LCHOWN` | `sys_chown` | yes |
+| 112 | `LCHOWN` | `sys_chown` (`AT_FDCWD`, `AT_SYMLINK_NOFOLLOW`) | yes |
 | 113 | `MOUNT` | `sys_mount` | yes |
 | 114 | `GETMOUNTS` | `sys_getmounts` | yes |
 | 115 | `SET_TID_ADDRESS` | `posix_abi::sys_set_tid_address` | yes |
@@ -227,18 +228,18 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 117 | `GET_ROBUST_LIST` | `posix_abi::sys_get_robust_list` | yes |
 | 118 | `EXIT_GROUP` | `posix_abi::sys_exit_group_raw` | yes |
 | 119 | `BRK` | `posix_abi::sys_brk` | yes |
-| 120 | `OPENAT` | `posix_abi::sys_openat` | yes |
+| 120 | `OPENAT` | `sys_openat` | yes |
 | 121 | `FSTATAT` | `posix_abi::sys_fstatat` | yes |
 | 122 | `UNLINKAT` | `posix_abi::sys_unlinkat` | yes |
-| 123 | `MKDIRAT` | `posix_abi::sys_mkdirat` | yes |
+| 123 | `MKDIRAT` | `sys_mkdir` | yes |
 | 124 | `FTRUNCATE` | `posix_abi::sys_ftruncate` | yes |
 | 125 | `FDATASYNC` | `posix_abi::sys_fdatasync` | yes |
 | 126 | `PIPE2` | `posix_abi::sys_pipe2` | yes |
 | 127 | `DUP3` | `posix_abi::sys_dup3` | yes |
 | 128 | `FCNTL` | `posix_abi::sys_fcntl` | yes |
 | 129 | `MPROTECT` | `memory::sys_mprotect` | yes |
-| 130 | `ACCESS` | `posix_abi::sys_access` | yes |
-| 131 | `READLINK` | `posix_abi::sys_readlink` | yes |
+| 130 | `ACCESS` | `posix_abi::sys_faccessat` (`AT_FDCWD`) | yes |
+| 131 | `READLINK` | `posix_abi::sys_readlinkat` (`AT_FDCWD`) | yes |
 | 132 | `CLOCK_NANOSLEEP` | `posix_abi::sys_clock_nanosleep` | yes |
 | 133 | `CLOCK_GETRES` | `posix_abi::sys_clock_getres` | yes |
 | 134 | `WAITID` | `posix_abi::sys_waitid` | yes |
@@ -247,8 +248,8 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 137 | `MREMAP` | `posix_abi::sys_mremap` | yes |
 | 138 | `MADVISE` | `posix_abi::sys_madvise` | yes |
 | 139 | `MSYNC` | `posix_abi::sys_msync` | yes |
-| 140 | `SYMLINK` | `posix_abi::sys_symlink` | yes |
-| 141 | `LINK` | `posix_abi::sys_link` | yes |
+| 140 | `SYMLINK` | `posix_abi::sys_symlinkat` (`AT_FDCWD`) | yes |
+| 141 | `LINK` | `posix_abi::sys_linkat` (`AT_FDCWD`, `AT_SYMLINK_FOLLOW`) | yes |
 | 142 | `READLINKAT` | `posix_abi::sys_readlinkat` | yes |
 | 143 | `FCHOWNAT` | `posix_abi::sys_fchownat` | yes |
 | 144 | `FCHMODAT` | `posix_abi::sys_fchmodat` | yes |
@@ -258,7 +259,7 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 148 | `WRITEV` | `posix_abi::sys_writev` | yes |
 | 149 | `PREAD64` | `posix_abi::sys_pread64` | yes |
 | 150 | `PWRITE64` | `posix_abi::sys_pwrite64` | yes |
-| 151 | `RENAMEAT` | `posix_abi::sys_renameat` | yes |
+| 151 | `RENAMEAT` | `sys_rename` | yes |
 | 152 | `TIMES` | `posix_abi::sys_times` | yes |
 | 153 | `GETGROUPS` | `identity::sys_getgroups` | yes |
 | 154 | `GETPGID` | `posix_abi::sys_getpgid_syscall` | yes |
@@ -279,6 +280,10 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 169 | `BPM_RESPOND` | `bpm::sys_bpm_respond` | **no** |
 | 170 | `UTIMENSAT` | `identity::sys_utimensat` | yes |
 | 171 | `SETHOSTNAME` | `sys_sethostname` | yes |
+| 172 | `SYNC` | `sys_sync` | yes |
+| 173 | `FACCESSAT` | `posix_abi::sys_faccessat` | yes |
+| 174 | `LINKAT` | `posix_abi::sys_linkat` | yes |
+| 175 | `SYMLINKAT` | `posix_abi::sys_symlinkat` | yes |
 
 ## Limitations
 

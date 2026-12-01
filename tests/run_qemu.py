@@ -79,6 +79,7 @@ CASES = [
     ("libc: run-time code (JIT cache sync)", "/data/test/test_jitcache", 0, ["PASS test_jitcache"], ("yes",)),
     ("libc: FIFO and socket on Btrfs", "/data/test/test_special", 0, ["PASS test_special"], ("yes",)),
     ("btrfs: write cache, fsync, sync, commit= timer", "/data/test/test_sync", 0, ["PASS test_sync"], ("yes",)),
+    ("libc: *at calls with a directory fd, access modes", "/data/test/test_atcalls", 0, ["PASS test_atcalls"], ("yes",)),
     ("btrfs: commit= mount option", "cat /proc/btrfs", 0, ["BAZZULTO commit=5 ", "BZZUTHOME commit=5 "], ()),
     ("btrfs: sync command commits", "sync; echo cached > /home/user/sc; grep -c 'BZZUTHOME.*dirty=1' /proc/btrfs; sync; grep -c 'BZZUTHOME.*dirty=0' /proc/btrfs; cat /home/user/sc; rm /home/user/sc", 0, ["1", "1", "cached"], ()),
     ("libc: signals interrupt IPC waits", "/data/test/test_ipcintr", 0, ["PASS test_ipcintr"], ("yes",)),

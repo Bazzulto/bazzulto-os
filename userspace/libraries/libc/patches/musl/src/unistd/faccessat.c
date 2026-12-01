@@ -1,12 +1,11 @@
 #include <unistd.h>
 #include <fcntl.h>
-#include <errno.h>
 #include "syscall.h"
 
-/* The kernel has no dirfd forms: a relative path needs AT_FDCWD. */
+/* The kernel's faccessat takes the flags (AT_EACCESS, AT_SYMLINK_NOFOLLOW)
+ * itself, as Linux's faccessat2 does, so musl's emulation of AT_EACCESS
+ * with a child process is not needed. */
 int faccessat(int fd, const char *filename, int amode, int flag)
 {
-	if (flag & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW)) return __syscall_ret(-EINVAL);
-	if (fd != AT_FDCWD && filename[0] != '/') return __syscall_ret(-EBADF);
-	return syscall(SYS_access, filename, amode);
+	return syscall(SYS_faccessat, fd, filename, amode, flag);
 }

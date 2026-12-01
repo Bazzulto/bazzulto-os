@@ -233,26 +233,40 @@ pub(super) unsafe fn sys_setgroups(size: usize, list_ptr: *const u32) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// chmod / fchmod — set file mode bits
+// chmod / fchmodat / fchmod — set file mode bits
 //
 // Permission: euid==0 or euid==inode.uid.
-// Reference: POSIX.1-2017 chmod(2), fchmod(2).
+// fchmodat with AT_SYMLINK_NOFOLLOW acts on a final symbolic link itself;
+// a link has no mode of its own, so that is EOPNOTSUPP, as on Linux.
+// Reference: POSIX.1-2017 chmod(2), fchmodat(2), fchmod(2).
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe fn sys_chmod(path_ptr: *const u8, mode: u32) -> i64 {
-    let path_buf = match copy_path_from_user(path_ptr) {
-        Ok(path) => path,
+/// `path` resolved from `dirfd`, following a final symbolic link unless
+/// `flags` holds AT_SYMLINK_NOFOLLOW, which is the only flag allowed.
+unsafe fn resolve_user_path_at(dirfd: i32, path_ptr: *const u8, flags: i32) -> Result<alloc::sync::Arc<dyn crate::fs::Inode>, i64> {
+    if flags & !AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(EINVAL);
+    }
+    let path = super::vfs::copy_user_path_at(dirfd, path_ptr)?;
+    let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        crate::fs::vfs_resolve_no_follow(&path)
+    } else {
+        crate::fs::vfs_resolve(&path)
+    };
+    resolved.map_err(|error| error.to_errno())
+}
+
+pub(super) unsafe fn sys_chmod(dirfd: i32, path_ptr: *const u8, mode: u32, flags: i32) -> i64 {
+    const EOPNOTSUPP: i64 = -95;
+    let inode = match resolve_user_path_at(dirfd, path_ptr, flags) {
+        Ok(inode) => inode,
         Err(error) => return error,
     };
-    let path_text = crate::fs::decode_name_bytes(&path_buf);
-    let path = path_text.as_str();
+    if inode.inode_type() == crate::fs::InodeType::Symlink {
+        return EOPNOTSUPP;
+    }
 
     let euid = crate::scheduler::with_scheduler(|s| s.current_process().unwrap().euid);
-
-    let inode = match crate::fs::vfs_resolve(&super::vfs::resolve_to_absolute(path)) {
-        Ok(i) => i,
-        Err(e) => return e.to_errno(),
-    };
 
     let stat = inode.stat();
     // Permission check: must be owner or root.
@@ -299,7 +313,6 @@ pub(super) unsafe fn sys_fchmod(fd: i32, mode: u32) -> i64 {
 pub(super) unsafe fn sys_utimensat(dirfd: i32, path_ptr: *const u8, times_ptr: *const u64, flags: i32) -> i64 {
     const UTIME_NOW: u64 = 0x3fff_ffff;
     const UTIME_OMIT: u64 = 0x3fff_fffe;
-    const AT_SYMLINK_NOFOLLOW: i32 = 0x100;
 
     let (now_seconds, now_nanoseconds) = crate::platform::qemu_virt::rtc::wall_clock_now();
     let now = (now_seconds, now_nanoseconds as u32);
@@ -324,23 +337,9 @@ pub(super) unsafe fn sys_utimensat(dirfd: i32, path_ptr: *const u8, times_ptr: *
             None => return EBADF,
         }
     } else {
-        let path_text = match copy_path_from_user(path_ptr) {
-            Ok(path) => crate::fs::decode_name_bytes(&path),
-            Err(error) => return error,
-        };
-        let path = path_text.as_str();
-        if dirfd != AT_FDCWD && !path.starts_with('/') {
-            return EBADF;
-        }
-        let absolute = super::vfs::resolve_to_absolute(path);
-        let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
-            crate::fs::vfs_resolve_no_follow(&absolute)
-        } else {
-            crate::fs::vfs_resolve(&absolute)
-        };
-        let inode = match resolved {
+        let inode = match resolve_user_path_at(dirfd, path_ptr, flags) {
             Ok(inode) => inode,
-            Err(error) => return error.to_errno(),
+            Err(error) => return error,
         };
         let euid = crate::scheduler::with_scheduler(|s| s.current_process().map_or(0, |p| p.euid));
         (euid, inode)
@@ -362,32 +361,26 @@ pub(super) unsafe fn sys_utimensat(dirfd: i32, path_ptr: *const u8, times_ptr: *
 }
 
 // ---------------------------------------------------------------------------
-// chown / fchown — change file owner/group
+// chown / lchown / fchownat / fchown — change file owner/group
 //
 // Only root (euid==0) can change the owner UID.
 // Owner or root can change the group to a group in their supplementary groups.
 // u32::MAX (-1) means "no change" for that argument.
+// lchown and AT_SYMLINK_NOFOLLOW change a final symbolic link itself.
 //
-// Reference: POSIX.1-2017 chown(2), fchown(2).
+// Reference: POSIX.1-2017 chown(2), lchown(2), fchownat(2), fchown(2).
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe fn sys_chown(path_ptr: *const u8, new_uid: u32, new_gid: u32) -> i64 {
-    let path_buf = match copy_path_from_user(path_ptr) {
-        Ok(path) => path,
+pub(super) unsafe fn sys_chown(dirfd: i32, path_ptr: *const u8, new_uid: u32, new_gid: u32, flags: i32) -> i64 {
+    let inode = match resolve_user_path_at(dirfd, path_ptr, flags) {
+        Ok(inode) => inode,
         Err(error) => return error,
     };
-    let path_text = crate::fs::decode_name_bytes(&path_buf);
-    let path = path_text.as_str();
 
     let (euid, inode_uid, groups, ngroups) = crate::scheduler::with_scheduler(|s| {
         let p = s.current_process().unwrap();
         (p.euid, p.uid, p.supplemental_groups, p.ngroups)
     });
-
-    let inode = match crate::fs::vfs_resolve(&super::vfs::resolve_to_absolute(path)) {
-        Ok(i) => i,
-        Err(e) => return e.to_errno(),
-    };
 
     chown_impl(&*inode, new_uid, new_gid, euid, inode_uid, &groups, ngroups)
 }
@@ -473,7 +466,7 @@ fn chown_impl(
 }
 
 /// Get the inode and caller's euid from an fd.
-unsafe fn get_inode_from_fd(fd: i32) -> Option<(u32, alloc::sync::Arc<dyn crate::fs::Inode>)> {
+pub(super) unsafe fn get_inode_from_fd(fd: i32) -> Option<(u32, alloc::sync::Arc<dyn crate::fs::Inode>)> {
     crate::scheduler::with_scheduler(|s| {
         let p = s.current_process()?;
         let euid = p.euid;
