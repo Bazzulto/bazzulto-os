@@ -174,6 +174,10 @@ def check_scrollback_off_in_alternate_screen(guest):
         return "Shift-PgUp showed the scrollback on the alternate screen"
     if not guest.wait_for(MARKER + r" (\d+)", COMMAND_TIMEOUT):
         return "timeout"
+    # The prompt comes after the marker, and new output brings the view
+    # back to the live screen: let it be drawn before paging up (as
+    # check_scrollback does).
+    time.sleep(1)
     # Back on the main screen, its history is still there.
     press_and_wait(guest, "shift-pgup")
     found = has_color(guest.screendump(), RED)
@@ -465,6 +469,90 @@ def check_wrapped_line_editing(guest):
     return None
 
 
+def check_prompt_after_output_without_newline(guest):
+    # `printf abc` leaves the cursor at column 3. The prompt after it must
+    # still start at the left margin (sh writes a PROMPT_SP marker, as zsh
+    # does: "abc%" stays on its row), or every position on a wrapped line
+    # is 3 columns off. A line typed there, moved across the wrap and
+    # edited, must be the same pixels as its text printed plainly.
+    columns = grid_columns(guest.screendump())
+    guest.type("clear; printf abc")
+    time.sleep(2)
+    line = list("echo " + alphabet(columns + 12))
+    keys = [key_name(char) for char in line] + ["left"] * 15 + ["shift-x"]
+    line.insert(len(line) - 15, "X")
+    final = "".join(line)
+    end = 2 + len(final) - 15
+    press_all(guest, keys)
+    time.sleep(1.5)
+    edited = guest.screendump()
+    guest.press("ctrl-c")
+    time.sleep(1)
+    error = run_case(guest, f"clear; printf '%s\\n' '$ {final}'", 0, [], ())
+    if error:
+        return error
+    time.sleep(1.5)
+    reference = guest.screendump()
+    # The edited line starts on row 1, below "abc%"; the reference on row 0.
+    rows = range((2 + len(final) - 1) // columns + 1)
+    if [text_row(edited, row + 1, end % columns if row == end // columns else None) for row in rows] != \
+       [text_row(reference, row, end % columns if row == end // columns else None) for row in rows]:
+        return "the line after unterminated output is not drawn as its text"
+    return None
+
+
+def check_line_taller_than_the_screen(guest):
+    # A line of more than rows x columns cells, recalled from the history
+    # of a nested sh: its end is on the bottom row with the cursor; Home
+    # repaints the screen with the line's first rows ("$ echo 00000 ...");
+    # End repaints it with the last ones. Each must be the pixels of the
+    # same text printed plainly.
+    screen = guest.screendump()
+    columns, rows = grid_columns(screen), (screen[1] - TEXT_TOP) // LINE_HEIGHT
+    count = rows * columns // 6 + 30
+    if (6 + 6 * count) % columns == 0:
+        count += 1  # the line's last row must hold text, not only the cursor
+    history = "/home/user/.bzsh_history"
+    error = run_case(guest, f"i=0; {{ printf 'echo'; while [ $i -lt {count} ]; do printf ' %05d' $i; i=$((i+1)); done; echo; }} > {history}", 0, [], ())
+    if error:
+        return error
+    end = 2 + 4 + 6 * count  # "$ " + "echo" + " %05d" each
+    if end <= rows * columns:
+        return "the line is not taller than the screen"
+    tail = end % columns
+    guest.type("clear; sh")
+    time.sleep(3)
+    press_all(guest, ["up", "up"])
+    time.sleep(3)
+    recalled = guest.screendump()
+    guest.press("home")
+    time.sleep(3)
+    top = guest.screendump()
+    guest.press("end")
+    time.sleep(3)
+    bottom = guest.screendump()
+    guest.press("ctrl-c")
+    time.sleep(1)
+    guest.type("exit")
+    time.sleep(1)
+    error = run_case(guest, f"clear; {{ printf '$ '; head -c {3 * columns - 2} {history}; echo; }}", 0, [], ())
+    if error:
+        return error
+    time.sleep(1.5)
+    first_rows = [text_row(guest.screendump(), row, 2 if row == 0 else None) for row in range(3)]
+    if [text_row(top, row, 2 if row == 0 else None) for row in range(3)] != first_rows:
+        return "Home did not show the line's first rows"
+    error = run_case(guest, f"clear; dd if={history} bs=1 skip={end - 2 - tail} count={tail} 2> /dev/null; echo", 0, [], ())
+    if error:
+        return error
+    time.sleep(1.5)
+    last_row = text_row(guest.screendump(), 0, tail)
+    for name, screen in (("the recalled line", recalled), ("End", bottom)):
+        if text_row(screen, rows - 1, tail) != last_row:
+            return f"{name}: the bottom row is not the line's last row"
+    return None
+
+
 def check_cooked_erase_across_wrap(guest):
     # The kernel's cooked-mode echo of an erase (BS SPACE BS) at the left
     # margin of a row the wrap started goes back to the row above: after
@@ -711,6 +799,11 @@ CASES = [
     ("jobs: background read stops", "cat & sleep 1; jobs; kill %1; wait", 0, ["[1] Stopped  cat"], ()),
     ("jobs: kill -STOP, -CONT", "sleep 100 & /system/bin/kill -STOP $!; sleep 1; jobs; kill -CONT $!; sleep 1; jobs; kill $!; wait", 0, ["[1] Stopped  sleep 100", "[1] Running  sleep 100"], ()),
     ("libc: job control",     "/data/test/test_jobctl", 0, ["PASS test_jobctl"], ("yes",)),
+    # A Ctrl-C typed while the foreground group is empty (a job has just
+    # exited, its shell has not taken the terminal back) reaches the next
+    # foreground group. "always" first, so no permission prompt takes the key.
+    ("jobs: ctrl-c with an empty foreground group (grant)", "/data/test/test_emptyfg prime", 0, ["PASS test_emptyfg prime"], ("always",)),
+    ("jobs: ctrl-c with an empty foreground group", "/data/test/test_emptyfg", 0, ["PASS test_emptyfg"], ("interrupt",)),
     ("coreutils: cat files and stdin", "t=/data/temp; echo alpha > $t/c1; echo beta > $t/c2; cat $t/c1 - $t/c2 < $t/c2 | cksum", 0, ["1899546234 16"], ()),
     ("coreutils: cat continues after an error", "t=/data/temp; echo alpha > $t/c3; cat /nope $t/c3 | wc -c; cat /nope $t/c3 > /dev/null", 1, ["6"], ()),
     ("coreutils: cp into a directory", "t=/data/temp; echo data > $t/p1; mkdir $t/pd; cp $t/p1 $t/p2; cp $t/p1 $t/p2 $t/pd; cat $t/pd/p1 $t/pd/p2 | wc -c", 0, ["10"], ()),
@@ -984,6 +1077,8 @@ CASES = [
     ("display: a big cat is drawn fast", check_big_output_is_fast, 0, [], ()),
     ("sh: a trap that prints while typing redraws the prompt and line", check_trap_redraws_the_line, 0, [], ()),
     ("sh: editing a line that wraps past the screen width", check_wrapped_line_editing, 0, [], ()),
+    ("sh: the prompt after output without a newline starts a row", check_prompt_after_output_without_newline, 0, [], ()),
+    ("sh: a line taller than the screen", check_line_taller_than_the_screen, 0, [], ()),
     ("display: cooked-mode erase goes back over the wrap", check_cooked_erase_across_wrap, 0, [], ()),
     ("display: key echo waits while bzdisplayd is stalled", check_echo_kept_while_display_stalled, 0, [], ()),
     ("display: cursor up, down, column and erase below", check_cursor_movement, 0, [], ()),

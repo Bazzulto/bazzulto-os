@@ -9,7 +9,7 @@
 //!
 //! Every place on the edited line is a *cell offset*: how many cells after
 //! the first cell of the prompt it is. With the prompt `width` columns wide
-//! (`prompt_width`) and the screen `columns` wide (`TIOCGWINSZ`), byte `i`
+//! (the length of `prompt_cells`) and the screen `columns` wide (`TIOCGWINSZ`), byte `i`
 //! of the line (the editor keeps printable ASCII only, one cell a byte) is
 //! at offset `prompt_width + i`, which is
 //!
@@ -27,9 +27,42 @@
 //!
 //! `motion` moves between two offsets with relative sequences only: cursor
 //! up or down (`ESC[<n>A`, `ESC[<n>B`) for the rows, then right or left
-//! (`ESC[<n>C`, `ESC[<n>D`) for the columns. Relative moves keep working
-//! when the prompt does not start at the left margin (the output before it
-//! did not end with a newline) as long as the line fits on the row.
+//! (`ESC[<n>C`, `ESC[<n>D`) for the columns. The arithmetic above needs
+//! the prompt to start at the left margin; `prompt_sp` makes sure it does.
+//!
+//! # Output that did not end with a newline
+//!
+//! After `printf abc` the cursor is at column 3, and a prompt written there
+//! would put every offset 3 columns off. The shell cannot ask where the
+//! cursor is: bzdisplayd answers no queries (no `ESC[6n` report), and
+//! a reply would arrive mixed with the keys typed ahead. So it does what
+//! zsh (`PROMPT_SP`) and fish do: before the prompt it writes a marker,
+//! a reverse-video `%`, and then spaces up to `columns` cells in all.
+//!
+//! ```text
+//!   cursor at column 0:   %_________      fills the row exactly: the cursor
+//!                         ^ESC[G ESC[K    waits in the deferred wrap, ESC[G
+//!                                         goes back and ESC[K erases it all
+//!   cursor at column 3:   abc%______      the spaces wrap onto the next row,
+//!                         ___  <- cursor  ESC[G and ESC[K start it clean;
+//!                                         "abc%" stays, marking the cut line
+//! ```
+//!
+//! zsh uses a carriage return where this uses `ESC[G` (cursor to column 1):
+//! bzdisplayd drops CR, because every `\n` it draws already returns to the
+//! margin.
+//!
+//! # A line taller than the screen
+//!
+//! When the line needs more rows than the screen has, its first rows have
+//! scrolled off the top, and `ESC[<n>A` stops at the top row: the cursor
+//! cannot reach them. From the moment the line is that tall, the editor
+//! knows which of the line's rows is on the screen's top row (`top`): the
+//! last row drawn is on the bottom one (the screen had to scroll to show
+//! it), and `top_after_drawing` keeps that up to date. To move to a row
+//! outside the screen, the editor repaints the whole screen with the
+//! screenful of rows around the target (`window_top`), as readline
+//! redraws its display, and moves on it as before.
 //!
 //! # The deferred wrap
 //!
@@ -46,12 +79,12 @@
 
 use alloc::vec::Vec;
 
-/// How many cells `prompt` takes on its last row: its characters after the
-/// last newline, without escape sequences (`ESC [` ... final byte, as the
-/// prompt may set colors).
-pub fn prompt_width(prompt: &str) -> usize {
+/// The characters `prompt` shows on its last row, one cell each: those
+/// after the last newline, without escape sequences (`ESC [` ... final
+/// byte, as the prompt may set colors) and carriage returns.
+pub fn prompt_cells(prompt: &str) -> Vec<char> {
     let last_row = prompt.rsplit('\n').next().unwrap_or("");
-    let mut width = 0;
+    let mut cells = Vec::new();
     let mut in_escape = false;
     let mut characters = last_row.chars().peekable();
     while let Some(character) = characters.next() {
@@ -62,10 +95,42 @@ pub fn prompt_width(prompt: &str) -> usize {
             characters.next();
             in_escape = true;
         } else if character != '\r' {
-            width += 1;
+            cells.push(character);
         }
     }
-    width
+    cells
+}
+
+/// What goes before the prompt so that it starts at the left margin of a
+/// clean row, wherever the cursor was (module comment, "Output that did
+/// not end with a newline"): a bold reverse-video `%`, spaces up to
+/// `columns` cells, cursor to column 1, erase to the end of the row.
+pub fn prompt_sp(columns: usize) -> Vec<u8> {
+    let mut bytes = b"\x1b[1;7m%\x1b[22;27m".to_vec();
+    bytes.resize(bytes.len() + columns.max(1) - 1, b' ');
+    bytes.extend_from_slice(b"\x1b[G\x1b[K");
+    bytes
+}
+
+/// The line's row on the screen's top row after text was drawn down to
+/// row `end_row` (the cursor is there), on a screen `rows` high. `top` is
+/// what it was before: `None` while the whole line has fit on the screen,
+/// where the prompt's screen row is not known and not needed (module
+/// comment, "A line taller than the screen").
+pub fn top_after_drawing(top: Option<usize>, end_row: usize, rows: usize) -> Option<usize> {
+    let lowest = (end_row + 1).saturating_sub(rows.max(1));
+    match top {
+        Some(top) => Some(top.max(lowest)),
+        None if end_row >= rows.max(1) => Some(lowest),
+        None => None,
+    }
+}
+
+/// The top row of the screenful to repaint so that the line's row `row`
+/// is on the screen, which shows rows `top..top + rows` now: the least
+/// scrolling that brings it in.
+pub fn window_top(top: usize, row: usize, rows: usize) -> usize {
+    if row < top { row } else { row + 1 - rows.max(1) }
 }
 
 /// The bytes that move the cursor from cell offset `from` to `to` on a

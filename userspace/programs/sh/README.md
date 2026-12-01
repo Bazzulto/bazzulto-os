@@ -224,7 +224,14 @@ sequenceDiagram
   finished jobs before each prompt.
 - The shell itself survives Ctrl-C: `set_signal_disposition` installs
   `on_interrupt` for SIGINT, which sets the `INTERRUPTED` flag that
-  `execute_compound_list` checks.
+  `execute_compound_list` checks. A Ctrl-C typed just as a job exits, before
+  the shell takes the terminal back, is held by the kernel and reaches the
+  shell with its `tcsetpgrp` (`kernel/src/drivers/README.md`, "Job control
+  hooks"), so `while true; do id; done` always stops.
+- The interactive shell ignores SIGQUIT and SIGTERM (POSIX sh, "Asynchronous
+  Events"): Ctrl-\ and a stray `kill` do not end the session. Every process
+  it forks gets the default action back (`ShellState::enter_subshell`),
+  unless a trap ignores them.
 
 The kernel side of this contract (terminal ownership, SIGTTIN, stops acted on
 the way back to user mode) is described in the root `CLAUDE.md` under
@@ -270,8 +277,35 @@ screen width from `TIOCGWINSZ` (`line_layout.rs`):
   below the end of the line (`LineView::leave`), so nothing is drawn over
   its last rows.
 
-Relative moves keep working on a line that fits its row when the prompt did
-not start at the left margin; a line that wraps assumes it did.
+### Output that did not end with a newline
+
+The arithmetic above needs the prompt to start at the left margin. After
+`printf abc` the cursor is at column 3, so before PS1 the shell writes the
+marker zsh calls `PROMPT_SP` (`line_layout::prompt_sp`, written by
+`start_prompt_row`): a bold reverse-video `%`, then spaces up to exactly
+one row of cells, then `ESC[G` (column 1) and `ESC[K`. From column 0 the
+row fills exactly and the cursor waits in the deferred wrap, so `ESC[G`
+returns to the start of the same row and `ESC[K` erases the marker; from
+any other column the spaces wrap onto a new row, and `abc%` stays above
+the prompt, showing where the output was cut. fish does the same. The
+alternative, asking the terminal where the cursor is (`ESC[6n`), is not
+taken: bzdisplayd answers no queries, and the reply would arrive mixed
+with keys typed ahead. The trap redraw (below) writes the marker too.
+
+### A line taller than the screen
+
+When the prompt and the line need more rows than the screen has, the first
+rows have scrolled off the top, and `ESC[<n>A` stops at the top row. From
+the moment the line is that tall, `LineView::top` records which row of the
+line is on the screen's top row: right after the line is drawn to its end,
+that end is on the bottom row, because the screen had to scroll to show it
+(`line_layout::top_after_drawing`). A move to a row off the screen
+(`LineView::move_to`) repaints the whole screen with the screenful of rows
+that brings it in with the least scrolling (`line_layout::window_top`,
+`LineView::paint_window`: `ESC[2J`, the cells, `ESC[H`), as readline
+redraws its display; moves within the screen stay relative. Home on such a
+line shows its first rows with the prompt, End its last ones. The prompt is
+repainted without its colors.
 
 ## Traps
 
@@ -289,8 +323,8 @@ shell is between commands, as POSIX §2.14 asks:
   stderr red), then draws the prompt and the line typed so far again,
   with the cursor where it was (QEMU case `sh: a trap that prints while
   typing redraws the prompt and line` compares the pixels). Output of the
-  action that does not end in a newline is followed by the prompt on the
-  same row, as after any command;
+  action that does not end in a newline is followed by the `PROMPT_SP`
+  marker and the prompt on a new row, as after any command;
 - `wait` returns `128 + N` when a trapped signal arrives (§2.11), and the
   action runs after it.
 
@@ -359,6 +393,10 @@ End-to-end cases are in `tests/run_qemu.py` `CASES`, run by `make test`.
 than the screen, moves left over the wrap, deletes and inserts there, goes
 Home and End, and compares the rows on a screendump with the same text
 printed by `printf`, then again after recalling the line from the history.
+`sh: the prompt after output without a newline starts a row` does the same
+after `printf abc`, and `sh: a line taller than the screen` recalls a line
+of more than rows x columns cells in a nested `sh` and checks the bottom
+row, then the top rows after Home, then the bottom row after End.
 
 ## Files
 
@@ -374,7 +412,7 @@ printed by `printf`, then again after recalling the line from the history.
 | `src/printf.rs` | Formatting for the `printf` built-in, including `%b` and the `\xHH` / octal escapes (the same rules as `/system/bin/printf`). |
 | `src/traps.rs` | The trap table rules: signal names, the `trap` listing, the subshell reset, the `$(trap)` exception. |
 | `src/test_expression.rs` | Expression evaluator for `test` / `[`. |
-| `src/line_layout.rs` | Where the edited line sits on screen across wraps: the prompt's width, the moves between two cell offsets, the deferred wrap. Pure: host tests. |
+| `src/line_layout.rs` | Where the edited line sits on screen across wraps: the prompt's cells, the moves between two cell offsets, the deferred wrap, the `PROMPT_SP` marker, the screenful shown of a line taller than the screen. Pure: host tests. |
 | `build.rs` | Links with `userspace/bsl.ld` so `PT_LOAD` segments are 4 KiB aligned, as the kernel ELF loader requires. |
 
 ## Limitations

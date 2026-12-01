@@ -139,7 +139,9 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   sends SIGTTIN to the reader's group. `fork` keeps the parent's group; the
   interactive shell leads its own group, ignores SIGTSTP/SIGTTIN/SIGTTOU and
   runs every job (a command, or a process that runs a pipeline) in a group
-  of its own.
+  of its own. A signal key typed while the foreground group has no live
+  process (a job just exited) is held and sent to the next group made the
+  foreground (`tty_foreground_changed`), so it is not lost.
 - **Stops happen on the way back to EL0**: a stop signal with the default
   action is acted on in `deliver_pending_signals` (`Scheduler::stop_current`),
   never by the sender. SIGCONT and SIGKILL resume a stopped process.

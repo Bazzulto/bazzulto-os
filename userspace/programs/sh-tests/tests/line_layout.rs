@@ -6,7 +6,11 @@ extern crate alloc;
 #[path = "../../sh/src/line_layout.rs"]
 mod line_layout;
 
-use line_layout::{ends_in_deferred_wrap, motion, prompt_width};
+use line_layout::{ends_in_deferred_wrap, motion, prompt_cells, prompt_sp, top_after_drawing, window_top};
+
+fn prompt_width(prompt: &str) -> usize {
+    prompt_cells(prompt).len()
+}
 
 fn moves(from: usize, to: usize, columns: usize) -> String {
     String::from_utf8(motion(from, to, columns)).unwrap().replace('\x1b', "ESC")
@@ -18,6 +22,37 @@ fn prompt_width_skips_escapes_and_earlier_rows() {
     assert_eq!(prompt_width("\x1b[32muser\x1b[m$ "), 6);
     assert_eq!(prompt_width("first row\n> "), 2);
     assert_eq!(prompt_width(""), 0);
+    assert_eq!(prompt_cells("\x1b[1mé\x1b[m> "), vec!['é', '>', ' ']);
+}
+
+#[test]
+fn prompt_sp_fills_exactly_one_row_then_returns() {
+    // The marker and the spaces take `columns` cells: from column 0 they
+    // end in the deferred wrap of the same row; from any other column they
+    // wrap onto the next one. ESC[G and ESC[K then start that row clean.
+    let bytes = String::from_utf8(prompt_sp(10)).unwrap();
+    assert_eq!(bytes, "\x1b[1;7m%\x1b[22;27m         \x1b[G\x1b[K");
+    assert_eq!(prompt_width(&bytes[..bytes.len() - 6]), 10);
+}
+
+#[test]
+fn top_is_known_once_the_line_outgrows_the_screen() {
+    // A screen 5 rows high: a line whose end is on its row 4 still fits.
+    assert_eq!(top_after_drawing(None, 4, 5), None);
+    // Its end on row 5: the screen scrolled once, row 1 is on top.
+    assert_eq!(top_after_drawing(None, 5, 5), Some(1));
+    // Once known, drawing further down scrolls it, drawing above does not.
+    assert_eq!(top_after_drawing(Some(1), 8, 5), Some(4));
+    assert_eq!(top_after_drawing(Some(4), 6, 5), Some(4));
+}
+
+#[test]
+fn window_scrolls_the_least_to_show_a_row() {
+    // Rows 4..9 on a screen 5 rows high.
+    assert_eq!(window_top(4, 1, 5), 1);
+    assert_eq!(window_top(4, 0, 5), 0);
+    assert_eq!(window_top(4, 9, 5), 5);
+    assert_eq!(window_top(4, 12, 5), 8);
 }
 
 #[test]

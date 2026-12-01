@@ -139,6 +139,9 @@ struct TtyState {
     pending_echo_length: usize,
     /// A refused key was reported on the UART since the queue last emptied.
     refused_key_reported: bool,
+    /// The signal of a key typed while the foreground group had no process
+    /// to take it, or 0 (see "Signal delivery" below).
+    held_signal: u8,
 }
 
 impl TtyState {
@@ -155,6 +158,7 @@ impl TtyState {
             pending_echo: [0; PENDING_ECHO_CAPACITY],
             pending_echo_length: 0,
             refused_key_reported: false,
+            held_signal: 0,
         }
     }
 }
@@ -286,7 +290,7 @@ unsafe fn tty_input_ready() -> bool {
 ///   - All other printable bytes: append to buffer and echo.
 fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
     if let Some((signal, echo)) = signal_key(byte) {
-        unsafe { deliver_signal_to_foreground(signal) };
+        unsafe { deliver_signal_to_foreground(state, signal) };
         // Shown like any echo, as Linux does with ECHOCTL.
         tty_echo_bytes(state, echo);
         return;
@@ -434,17 +438,59 @@ fn echo_has_room(state: &TtyState) -> bool {
 // Signal delivery
 // ---------------------------------------------------------------------------
 
+// A signal key goes to the terminal's foreground process group (POSIX.1-2017
+// §11.1.9). Between the moment the last process of a foreground job exits
+// and the moment its shell takes the terminal back (`tcsetpgrp` right after
+// `waitpid`), that group has no process: a Ctrl-C typed then would reach no
+// one. On Linux that gap lasts microseconds. Here system calls run with IRQs
+// masked, so a key typed while the job exits is only taken when the shell
+// returns from `waitpid` to EL0, before its `tcsetpgrp`: the key always
+// lands in the gap. `while true; do id; done` ran one short job after the
+// other and ignored Ctrl-C about one time in twenty (the regression suite
+// then typed every later command into the still-running loop).
+//
+// So a signal key that finds no live process in the foreground group is
+// held, and sent to the next group made the foreground
+// (`tty_foreground_changed`, from `tcsetpgrp`): the shell's own group when
+// it takes the terminal back. The shell gets the Ctrl-C exactly as if it
+// had been typed a moment later, at its prompt. A later key replaces a
+// held one.
+//
+//   job exits --> fg group empty --Ctrl-C--> held --tcsetpgrp(shell)--> SIGINT to the shell
+
 /// Send the given signal to the terminal's foreground process group (set
-/// with `tcsetpgrp`); nothing happens before a group has been set.
+/// with `tcsetpgrp`), or hold it when that group has no live process.
+/// Nothing happens before a group has been set.
 ///
 /// # Safety
-/// Must be called with IRQs disabled.
-unsafe fn deliver_signal_to_foreground(signal: u8) {
+/// Must be called with IRQs disabled, without the scheduler lock held.
+unsafe fn deliver_signal_to_foreground(state: &mut TtyState, signal: u8) {
     let pgid = crate::systemcalls::terminal_foreground_pgid();
-    if pgid != 0 {
-        crate::scheduler::with_scheduler(|scheduler| {
-            scheduler.send_signal_to_group(pgid, signal);
+    if pgid == 0 {
+        return;
+    }
+    let delivered = crate::scheduler::with_scheduler(|scheduler| {
+        let has_live_process = scheduler.processes().any(|process| {
+            process.pgid == pgid && !matches!(process.state, crate::process::ProcessState::Zombie { .. })
         });
+        if has_live_process {
+            scheduler.send_signal_to_group(pgid, signal);
+        }
+        has_live_process
+    });
+    state.held_signal = if delivered { 0 } else { signal };
+}
+
+/// The terminal has a new foreground group (`tcsetpgrp`): send it the
+/// signal key held while the old one had no process.
+///
+/// # Safety
+/// Must be called with IRQs disabled, without the scheduler lock held.
+pub unsafe fn tty_foreground_changed() {
+    let state = &mut *TTY.0.get();
+    let signal = core::mem::take(&mut state.held_signal);
+    if signal != 0 {
+        deliver_signal_to_foreground(state, signal);
     }
 }
 
@@ -528,7 +574,7 @@ pub unsafe fn tty_receive_char(byte: u8) {
         }
         if state.mode == TtyMode::Cooked {
             if let Some((signal, _)) = signal_key(byte) {
-                deliver_signal_to_foreground(signal);
+                deliver_signal_to_foreground(state, signal);
             }
         }
         return;

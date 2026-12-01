@@ -497,6 +497,12 @@ pub extern "C" fn kernel_main() -> ! {
     };
 
     unsafe {
+        // The boot CPU's per-CPU block first: `platform_init` unmasks IRQs,
+        // and the first timer tick reads it (`smp::current_cpu`). Set any
+        // later, a tick that comes before it finds TPIDR_EL1 still zero and
+        // panics; it did, on a host slow enough to let 10 ms pass. The boot
+        // CPU is always cpu_id 0 (Phase 3.5).
+        smp::per_cpu_init(0);
         platform::qemu_virt::platform_init(hhdm_offset, dtb_phys_addr);
     }
 
@@ -525,9 +531,8 @@ pub extern "C" fn kernel_main() -> ! {
                 let cpu_info = &mut **smp_response.cpus.add(cpu_index);
 
                 if cpu_info.mpidr == smp_response.bsp_mpidr {
-                    // This is the BSP; initialise its per-CPU data now that we know cpu_id.
-                    // The BSP always receives cpu_id 0 in our scheme.
-                    smp::per_cpu_init(0);
+                    // This is the BSP, cpu_id 0: its per-CPU data was set
+                    // before IRQs were unmasked (Phase 3).
                     continue;
                 }
 
@@ -568,9 +573,8 @@ pub extern "C" fn kernel_main() -> ! {
             uart::put_hex(online_count as u64);
             uart::puts(" AP(s) online\r\n");
         } else {
-            // Limine did not provide an SMP response; boot in single-core mode.
-            // Still initialise BSP per-CPU data so current_cpu() works.
-            smp::per_cpu_init(0);
+            // Limine did not provide an SMP response; boot in single-core mode
+            // (the BSP's per-CPU data is already set, Phase 3).
             uart::puts("SMP: no Limine SMP response — single-core mode\r\n");
         }
     }

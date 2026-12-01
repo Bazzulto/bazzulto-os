@@ -345,12 +345,12 @@ impl Scheduler {
 
     /// Return the cpu_id of the calling core, clamped to [0, MAX_CPUS).
     ///
-    /// If TPIDR_EL1 has not been set yet (early boot, before per_cpu_init),
-    /// `current_cpu()` may return a zeroed struct — cpu_id 0. The `.min` clamp
-    /// ensures we never index out of bounds regardless.
+    /// TPIDR_EL1 is always set here: the boot CPU's per-CPU data is
+    /// initialised before IRQs are first unmasked (`kernel_main`, Phase 3),
+    /// and each AP's before its own. The `.min` clamp keeps the index in
+    /// bounds regardless.
     fn current_cpu_id() -> usize {
-        // SAFETY: We only read cpu_id from the PerCpuData; even if TPIDR_EL1
-        // is zero early in boot, the worst case is cpu_id 0, which is valid.
+        // SAFETY: TPIDR_EL1 points at this core's PerCpuData (see above).
         let raw_cpu_id = unsafe { smp::current_cpu() }.cpu_id as usize;
         raw_cpu_id.min(MAX_CPUS - 1)
     }
@@ -1941,8 +1941,7 @@ pub unsafe fn schedule_next() {
     scheduler_raw_lock_acquire();
     // SAFETY: SCHEDULER_CELL is initialized; lock is held.
     let cpu_id = {
-        // TPIDR_EL1 may be zero very early in boot (before per_cpu_init).
-        // current_cpu_id() defensively clamps to [0, MAX_CPUS).
+        // TPIDR_EL1 is set before IRQs are unmasked (see current_cpu_id).
         let raw_id = smp::current_cpu().cpu_id as usize;
         raw_id.min(MAX_CPUS - 1)
     };
