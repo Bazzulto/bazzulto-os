@@ -86,8 +86,6 @@ const BLK_VIRTQUEUE_SIZE: usize = 16;
 const BLK_VIRTQUEUE_ALIGN: u32 = 256;
 const PAGE_SIZE: u64 = 4096;
 
-const IRQ_VIRTIO_MMIO_BASE: u32 = 48;
-
 // ---------------------------------------------------------------------------
 // Virtqueue structures (virtio spec 1.1 §2.7)
 // ---------------------------------------------------------------------------
@@ -510,9 +508,12 @@ pub unsafe fn disk_init_instance(hhdm_offset: u64, instance: usize) -> bool {
     mmio_write(base, REG_LEGACY_QUEUE_ALIGN, BLK_VIRTQUEUE_ALIGN);
     mmio_write(base, REG_LEGACY_QUEUE_PFN, (queue_phys / PAGE_SIZE) as u32);
 
-    // Step 7: Enable GIC interrupt for this slot.
-    state.irq_intid = IRQ_VIRTIO_MMIO_BASE + slot;
-    crate::platform::qemu_virt::gic_enable_interrupt(state.irq_intid);
+    // Step 7: register this disk's handler for the slot's INTID, then
+    // enable it in the interrupt controller (in that order, so the first
+    // interrupt already finds the handler).
+    state.irq_intid = super::virtio_mmio::VIRTIO_MMIO_INTID_BASE + slot;
+    crate::hal::irq::set_handler(state.irq_intid, disk_interrupt, instance);
+    crate::hal::irq::enable(state.irq_intid);
 
     // Step 8: DRIVER_OK
     mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
@@ -597,12 +598,14 @@ pub fn disk_capacity(disk_index: usize) -> u64 {
     unsafe { (*DISK_STATES.0.get())[disk_index].capacity_sectors }
 }
 
-pub fn disk_get_irq_id(disk_index: usize) -> u32 {
-    if disk_index >= MAX_BLKS { return 0; }
-    unsafe { (*DISK_STATES.0.get())[disk_index].irq_intid }
+/// Interrupt handler registered with `hal::irq::set_handler`; the argument
+/// is the disk index given at registration.
+fn disk_interrupt(disk_index: usize) {
+    // SAFETY: called from the EL1 IRQ handler, after `disk_init_instance`.
+    unsafe { disk_irq_handler(disk_index) };
 }
 
-pub unsafe fn disk_irq_handler(disk_index: usize) {
+unsafe fn disk_irq_handler(disk_index: usize) {
     if disk_index >= MAX_BLKS { return; }
     // A raw pointer, not `&mut`: the requester that sleeps on this disk
     // holds a reference to the same state across its wait.

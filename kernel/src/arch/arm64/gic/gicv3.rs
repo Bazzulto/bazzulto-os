@@ -1,4 +1,4 @@
-// platform/qemu_virt/gicv3.rs — ARM GICv3 interrupt controller driver.
+// arch/arm64/gic/gicv3.rs - ARM GICv3 interrupt controller driver.
 //
 // GICv3 splits the interrupt controller into:
 //   - Distributor (GICD): global, configures and enables SPIs.

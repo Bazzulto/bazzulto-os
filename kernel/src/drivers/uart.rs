@@ -1,8 +1,8 @@
 // PL011 UART driver — ARM DDI 0183G
 //
-// QEMU virt maps the PL011 at physical 0x09000000.
-// We access it through the HHDM: hhdm_offset + 0x09000000.
-// hhdm_offset is set by kernel_main before any UART call.
+// The driver knows no address: `early_init` takes the physical base from
+// `hal::uart::init`, and the registers are reached through the HHDM
+// (hhdm_offset + base). kernel_main calls it before any other UART use.
 //
 // Output is polled: `putc` spins on UARTFR.TXFF, so it works from the first
 // line of `kernel_main`, before the GIC or the scheduler exist, and from
@@ -10,8 +10,9 @@
 //
 // Input is interrupt driven. Once the GIC is up, `enable_receive_interrupt`
 // unmasks the receive (RX) and receive-timeout (RT) interrupts; the PL011
-// then raises UARTINTR, wired to GIC SPI 1 (INTID 33,
-// `qemu_virt::INTID_UART`) on QEMU virt, when a byte arrives.
+// then raises UARTINTR when a byte arrives; the board says which GIC INTID
+// it is wired to (SPI 1, INTID 33 on QEMU virt) and registers
+// `receive_interrupt` for it with `hal::irq::set_handler`.
 // `receive_interrupt` drains the receive FIFO into the
 // terminal line discipline (`tty::tty_receive_char`), which wakes the
 // readers and pollers of the terminal. Nothing polls the UART for input.
@@ -20,7 +21,7 @@
 // sequenceDiagram
 //     participant U as PL011 (UARTINTR)
 //     participant G as GIC (INTID 33)
-//     participant K as irq_dispatch
+//     participant K as hal::irq::dispatch
 //     participant T as tty_receive_char
 //     U->>G: RXINTR / RTINTR (level)
 //     G->>K: acknowledge 33
@@ -70,10 +71,13 @@ const CR_RXE: u32 = 1 << 9;
 
 static mut UART_BASE: usize = 0;
 
-pub fn early_init(hhdm_offset: u64) {
+/// Point the driver at the PL011 whose registers start at physical
+/// `physical_base` and program it. The caller (`hal::uart::init`) supplies
+/// the address; the driver assumes none.
+pub fn early_init(hhdm_offset: u64, physical_base: u64) {
     // Safety: called once from kernel_main before any UART use, single-core.
     unsafe {
-        UART_BASE = (hhdm_offset + 0x09000000) as usize;
+        UART_BASE = (hhdm_offset + physical_base) as usize;
         uart_hw_init();
     }
 }

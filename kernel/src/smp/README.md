@@ -24,8 +24,8 @@ current_cpu():             mrs tpidr_el1 -> &mut PerCpuData
 
 ## Who calls it, and what it calls
 
-- Called by: `kernel_main` (`per_cpu_init(0)` for the BSP, before `platform_init` unmasks IRQs, `ap_entry` as each AP's `goto_address`, `AP_ONLINE_COUNT`), the scheduler (`current_cpu`, `MAX_CPUS`), and `arch/arm64/exceptions` (`MAX_CPUS` sizes the emergency stacks).
-- Calls: `arch::arm64::exceptions::exceptions_init`, `platform::qemu_virt::ap_gic_cpu_interface_init`, `platform::qemu_virt::ap_timer_arm_this_core`, `scheduler::schedule_next`.
+- Called by: `kernel_main` (`per_cpu_init(0)` for the BSP, before `hal::platform::init` unmasks IRQs, `ap_entry` as each AP's `goto_address`, `AP_ONLINE_COUNT`), the scheduler (`current_cpu`, `MAX_CPUS`), and `arch/arm64/exceptions` (`MAX_CPUS` sizes the emergency stacks).
+- Calls: `arch::arm64::exceptions::exceptions_init`, `hal::platform::secondary_cpu_init`, `scheduler::schedule_next`.
 
 ## Contracts
 

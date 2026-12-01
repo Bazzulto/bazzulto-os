@@ -128,7 +128,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 - **Drop a page table only after leaving it.** A dropped `PageTable` is freed at the next allocator entry, so it must not be live in `TTBR0_EL1`: `exit_group` calls `clear_ttbr0` first, and `exec` activates the new table first.
 - **Every frame removed from a page table goes through `free_page`**, never back onto the free list directly, so frames shared with another address space survive.
 - **Write order for translation registers.** `PageTable::activate` writes `MAIR_EL1`, then `TCR_EL1`, `isb`, then `TTBR1_EL1`, `isb`, then invalidates the TLB (ARM ARM §D8.11). TTBR0 walks stay disabled (`TCR_EL1.EPD0 = 1`) until `PageTable::enable_user_space`.
-- **MMIO addresses are QEMU `virt` facts.** `memory_init` maps the GIC (`0x08000000`, `0x08010000`), the PL011 UART (`0x09000000`) and the virtio-mmio window (`0x0A000000`); these come from the QEMU DTB listed in `CLAUDE.md`.
+- **Device registers come from the platform layer.** `memory_init` maps, as Device memory, every range `hal::platform::mmio_regions` returns: today the GIC, the PL011 and the virtio-mmio window of QEMU `virt` (`platform::qemu_virt::platform_mmio_regions`). No address is written here; P2 reads them from the devicetree.
 
 ## Files
 

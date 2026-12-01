@@ -276,9 +276,9 @@ pub fn deadline_after_milliseconds(milliseconds: i64) -> Option<u64> {
     if milliseconds < 0 {
         return None;
     }
-    let tick_milliseconds = crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
+    let tick_milliseconds = crate::hal::timer::TICK_INTERVAL_MS;
     let ticks = (milliseconds as u64).div_ceil(tick_milliseconds);
-    Some(crate::platform::qemu_virt::timer::current_tick().saturating_add(ticks))
+    Some(crate::hal::timer::current_tick().saturating_add(ticks))
 }
 
 /// `deadline_after_milliseconds` for a `struct timespec` (seconds and
@@ -296,7 +296,7 @@ pub fn deadline_after_timespec(seconds: i64, nanoseconds: i64) -> Result<Option<
 
 /// True once `deadline_tick` (if any) has come.
 pub fn deadline_passed(deadline_tick: Option<u64>) -> bool {
-    deadline_tick.is_some_and(|tick| crate::platform::qemu_virt::timer::current_tick() >= tick)
+    deadline_tick.is_some_and(|tick| crate::hal::timer::current_tick() >= tick)
 }
 
 // ---------------------------------------------------------------------------

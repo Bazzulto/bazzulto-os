@@ -49,7 +49,7 @@ sequenceDiagram
 ## Who calls it, and what it calls
 
 - `SpinLock` is called by: `process::Process` (`file_descriptor_table: Arc<SpinLock<FileDescriptorTable>>`), `fs::vfs` (`DirectoryPath`, an open directory's remembered path), `fs::btrfs` (`VOLUMES`, the list of mounted volumes), and `systemcalls/system.rs` (`HOST_NAME`). `memory/heap.rs` only mentions it as the planned replacement for masking IRQs. It calls only `core::sync::atomic`.
-- `Mutex` is called by: `fs::btrfs`, `fs::fat32`, `fs::bafs_driver` (one lock per mounted volume) and `platform::qemu_virt::virtio_blk` (`DEVICE_LOCKS`, one per disk). It calls the scheduler (`with_scheduler`, `block_current_uninterruptible`, `end_uninterruptible_wait`, `unblock`, `is_live_task`).
+- `Mutex` is called by: `fs::btrfs`, `fs::fat32`, `fs::bafs_driver` (one lock per mounted volume) and `platform::qemu_virt::virtio_blk` (through `hal::disk`) (`DEVICE_LOCKS`, one per disk). It calls the scheduler (`with_scheduler`, `block_current_uninterruptible`, `end_uninterruptible_wait`, `unblock`, `is_live_task`).
 
 ## Contracts
 

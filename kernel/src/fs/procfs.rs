@@ -225,8 +225,8 @@ fn procfs_cpuinfo() -> Option<ProcSnapshot> {
 fn procfs_uptime() -> Option<ProcSnapshot> {
     // current_tick() returns the number of TICK_INTERVAL_MS (10 ms) intervals
     // elapsed since boot.
-    let tick = crate::platform::qemu_virt::timer::current_tick();
-    let tick_interval_ms = crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
+    let tick = crate::hal::timer::current_tick();
+    let tick_interval_ms = crate::hal::timer::TICK_INTERVAL_MS;
 
     let total_ms = tick.saturating_mul(tick_interval_ms);
     let seconds      = total_ms / 1000;

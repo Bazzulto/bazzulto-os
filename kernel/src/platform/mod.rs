@@ -1,8 +1,8 @@
 // platform/mod.rs — Platform abstraction layer.
 //
-// The `qemu_virt` module is the only supported platform for now.
-// Future platforms (e.g. Raspberry Pi) would add a sibling module and
-// be selected via a cargo feature or build-time configuration.
+// The `qemu_virt` module is the only board module, reached only through
+// `hal/`. ADR 0011 replaces per-board modules with run-time discovery:
+// from P2 on, the facts it holds come from the devicetree or ACPI.
 
 pub mod dtb;
 pub mod platform_trait;
@@ -12,9 +12,3 @@ pub use platform_trait::{
     DetectedPlatform, Platform, platform_get, platform_set,
 };
 
-/// Dispatch one pending IRQ from the platform interrupt controller.
-///
-/// Called by `exception_handler_irq_el0/el1` in `arch::arm64::exceptions`.
-pub fn irq_dispatch() {
-    qemu_virt::irq_dispatch();
-}

@@ -1,17 +1,17 @@
-// platform/qemu_virt/gicv2.rs — ARM GICv2 interrupt controller driver.
+// arch/arm64/gic/gicv2.rs - ARM GICv2 interrupt controller driver.
 //
 // The GICv2 consists of two logical components:
 //   - Distributor (GICD): global, manages interrupt routing and priority for all CPUs.
 //   - CPU Interface (GICC): per-CPU, used to acknowledge and end interrupts.
 //
-// QEMU virt MMIO addresses (verified from QEMU DTB — see CLAUDE.md):
-//   GICD physical base: 0x08000000
-//   GICC physical base: 0x08010000
+// The driver knows no addresses: `GicV2::new` takes the physical bases of
+// both frames from the caller (the platform layer, which reads them from
+// the firmware description). Arm BSA DEN0094 allows a GICv2 as the
+// interrupt controller of a generic system; nothing here is board specific.
 //
 // All accesses go through the HHDM: virt = phys + hhdm_offset.
 //
 // Reference: ARM GIC Architecture Specification IHI 0048B.
-// Reference: QEMU hw/arm/virt.c for MMIO layout on QEMU virt machine.
 
 use core::ptr::{read_volatile, write_volatile};
 
@@ -26,31 +26,10 @@ use core::ptr::{read_volatile, write_volatile};
 // Reference: IHI 0048B §2.2.1.
 // ---------------------------------------------------------------------------
 
-/// EL1 physical timer interrupt — PPI 14, INTID 30.
-///
-/// The ARM Generic Timer PPI for the EL1 physical timer is always INTID 30
-/// on GICv2, regardless of SoC.  This is defined by the ARM architecture,
-/// not QEMU.
-/// Reference: ARM ARM DDI 0487 D11.2 "Generic Timer", Table D11-1 (PPI assignments).
-pub const INTID_TIMER: u32 = 30;
-
-/// PL011 UART0 interrupt — SPI 1, INTID 33.
-///
-/// QEMU virt maps UART0 to SPI 1 (INTID 32 + 1 = 33).
-/// Reference: QEMU hw/arm/virt.c, virt_irqmap[], entry for UART.
-pub const INTID_UART: u32 = 33;
-
 /// Spurious interrupt identifier returned by GICC_IAR when no real interrupt
 /// is pending.  Software must NOT send EOI for a spurious interrupt.
 /// Reference: IHI 0048B §3.3 "Spurious interrupt".
 pub const INTID_SPURIOUS: u32 = 1023;
-
-/// First virtio-mmio SPI INTID.  Slot N maps to INTID_VIRTIO_BASE + N.
-///
-/// QEMU virt maps 32 virtio-mmio slots to SPIs 16..47 (INTID 48..79).
-/// Formula: slot N → SPI (16 + N) → INTID (32 + 16 + N) = INTID (48 + N).
-/// Reference: QEMU hw/arm/virt.c, virt_irqmap[], virtio-mmio entries.
-pub const INTID_VIRTIO_BASE: u32 = 48;
 
 // ---------------------------------------------------------------------------
 // GICD (Distributor) register offsets
@@ -123,9 +102,9 @@ const PRIORITY_MASK_ALL: u32 = 0xFF;
 // ---------------------------------------------------------------------------
 
 pub struct GicV2 {
-    /// Virtual base address of the GIC distributor (phys 0x08000000 + hhdm).
+    /// Virtual base address of the GIC distributor (physical base + HHDM offset).
     gicd_base: usize,
-    /// Virtual base address of the GIC CPU interface (phys 0x08010000 + hhdm).
+    /// Virtual base address of the GIC CPU interface (physical base + HHDM offset).
     gicc_base: usize,
 }
 
@@ -135,8 +114,6 @@ impl GicV2 {
     /// `gicd_phys` and `gicc_phys` are the physical base addresses of the
     /// distributor and CPU interface, respectively.  `hhdm_offset` is the
     /// Higher-Half Direct Map offset used to access physical memory.
-    ///
-    /// For QEMU virt: `gicd_phys = 0x08000000`, `gicc_phys = 0x08010000`.
     pub const fn new(gicd_phys: u64, gicc_phys: u64, hhdm_offset: u64) -> Self {
         Self {
             gicd_base: (gicd_phys + hhdm_offset) as usize,
@@ -232,7 +209,7 @@ impl GicV2 {
     ///   - Set the priority mask to allow all priorities (GICC_PMR = 0xFF).
     ///   - Enable the CPU interface (GICC_CTLR = 1).
     ///
-    /// The EL1 physical timer PPI (INTID 30) is a banked PPI; it is enabled
+    /// The timer PPI is banked per CPU; it is enabled
     /// in the per-CPU GICD_ISENABLER[0] and GICD_IPRIORITYR registers here
     /// so that the timer interrupt is delivered to this core.
     ///

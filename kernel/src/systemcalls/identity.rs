@@ -314,7 +314,7 @@ pub(super) unsafe fn sys_utimensat(dirfd: i32, path_ptr: *const u8, times_ptr: *
     const UTIME_NOW: u64 = 0x3fff_ffff;
     const UTIME_OMIT: u64 = 0x3fff_fffe;
 
-    let (now_seconds, now_nanoseconds) = crate::platform::qemu_virt::rtc::wall_clock_now();
+    let (now_seconds, now_nanoseconds) = crate::hal::clock::wall_clock_now();
     let now = (now_seconds, now_nanoseconds as u32);
     // (time to set or None to keep, explicitly given)
     let mut requested = [(Some(now), false); 2];

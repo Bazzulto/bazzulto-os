@@ -196,8 +196,8 @@ pub(super) unsafe fn sys_sysinfo(info_ptr: *mut u64) -> i64 {
         return EFAULT;
     }
 
-    let uptime_seconds = crate::platform::qemu_virt::timer::current_tick()
-        * crate::platform::qemu_virt::timer::TICK_INTERVAL_MS
+    let uptime_seconds = crate::hal::timer::current_tick()
+        * crate::hal::timer::TICK_INTERVAL_MS
         / 1000;
 
     let (total_ram, free_ram) = crate::memory::physical_stats();
@@ -234,7 +234,7 @@ pub(super) unsafe fn sys_getrusage(who: i32, usage_ptr: *mut u64) -> i64 {
 
     // Convert ticks to (seconds, microseconds).
     // TICK_INTERVAL_MS is the timer period in ms; ticks_per_second = 1000 / interval.
-    let ticks_per_second = 1000 / crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
+    let ticks_per_second = 1000 / crate::hal::timer::TICK_INTERVAL_MS;
     let user_seconds  = user_ticks / ticks_per_second;
     let user_useconds = (user_ticks % ticks_per_second)
         * (1_000_000 / ticks_per_second);
@@ -310,9 +310,9 @@ pub(super) unsafe fn sys_prctl(option: i32, name_ptr: *const u8, name_len: usize
 pub(super) unsafe fn sys_alarm(seconds: u64) -> i64 {
     // TICK_INTERVAL_MS = 10 ms → 100 ticks per second.
     const TICKS_PER_SECOND: u64 =
-        1_000 / crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
+        1_000 / crate::hal::timer::TICK_INTERVAL_MS;
 
-    let now_tick = crate::platform::qemu_virt::timer::current_tick();
+    let now_tick = crate::hal::timer::current_tick();
 
     crate::scheduler::with_scheduler(|scheduler| {
         let process = match scheduler.current_process_mut() {
@@ -346,49 +346,22 @@ pub(super) unsafe fn sys_alarm(seconds: u64) -> i64 {
 // sys_machine_reboot / sys_machine_poweroff — PSCI machine control
 // ---------------------------------------------------------------------------
 
-/// Reboot the machine via PSCI SYSTEM_RESET.
-///
-/// Uses the PSCI v0.2 / v1.0 `SYSTEM_RESET` function (ID 0x84000009)
-/// invoked as an HVC call.  QEMU virt exposes PSCI via HVC by default.
-///
-/// Reference: ARM DEN0022D — Power State Coordination Interface (PSCI) §5.16.
+/// Reboot the machine (PSCI SYSTEM_RESET through `hal::power`).
 ///
 /// # Safety
 /// Terminates all execution unconditionally.
 pub(super) unsafe fn sys_machine_reboot() -> i64 {
     // Changes the file systems keep in memory reach the disk first.
     crate::fs::vfs_sync_all();
-    // PSCI_SYSTEM_RESET = 0x84000009 (SMC32 calling convention, function ID).
-    // x0 = function ID; HVC #0.
-    // MOVZ x0, #0x0009          → x0[15:0]  = 0x0009
-    // MOVK x0, #0x8400, lsl #16 → x0[31:16] = 0x8400  → x0 = 0x84000009
-    core::arch::asm!(
-        "movz x0, #0x0009",
-        "movk x0, #0x8400, lsl #16",
-        "hvc #0",
-        options(nostack, noreturn)
-    );
+    crate::hal::power::reset()
 }
 
-/// Power off the machine via PSCI SYSTEM_OFF.
-///
-/// Uses the PSCI v0.2 / v1.0 `SYSTEM_OFF` function (ID 0x84000008)
-/// invoked as an HVC call.
-///
-/// Reference: ARM DEN0022D — Power State Coordination Interface (PSCI) §5.15.
+/// Power off the machine (PSCI SYSTEM_OFF through `hal::power`).
 ///
 /// # Safety
 /// Terminates all execution unconditionally.
 pub(super) unsafe fn sys_machine_poweroff() -> i64 {
     crate::fs::vfs_sync_all();
-    // PSCI_SYSTEM_OFF = 0x84000008.
-    // MOVZ x0, #0x0008          → x0[15:0]  = 0x0008
-    // MOVK x0, #0x8400, lsl #16 → x0[31:16] = 0x8400  → x0 = 0x84000008
-    core::arch::asm!(
-        "movz x0, #0x0008",
-        "movk x0, #0x8400, lsl #16",
-        "hvc #0",
-        options(nostack, noreturn)
-    );
+    crate::hal::power::power_off()
 }
 

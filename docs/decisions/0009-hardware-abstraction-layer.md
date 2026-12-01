@@ -1,6 +1,6 @@
 # 0009: Route the kernel through the HAL; keep `platform::qemu_virt` for board facts and virtio
 
-- Status: proposed (bz-cu2)
+- Status: accepted in part: steps 1, 2 and 5 implemented in release 1.1 phase P1 (bz-cu2); steps 3 and 4 superseded by [0011](0011-generic-arm-platform-baseline.md)
 - Date: 2026-11-28
 - Deciders: project owner
 

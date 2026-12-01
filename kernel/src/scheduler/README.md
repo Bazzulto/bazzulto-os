@@ -56,7 +56,7 @@ A new process has never called `context_switch`, so its `CpuContext.link_registe
 ## Who calls it, and what it calls
 
 - Called by: `kernel_main` (`scheduler_init`, `schedule_next`, `set_init_pid`), `smp::ap_entry` (`schedule_next`), the exception handlers in `arch` (`schedule`, `scheduler_lock_is_held`), almost every file in `systemcalls`, `memory::handle_page_fault`, `loader::spawn_from_vfs`, and the code that wakes blocked processes (`drivers/tty.rs`, `fs/pipe.rs`, `fs/fifo.rs`, `fs/epoll.rs`, `ipc/socket.rs`, `ipc/sem.rs`, `ipc/mqueue.rs`).
-- Calls: `process` (`Process::new`, `context_switch`, `KernelStack`), `memory` (`PageTable::cow_copy_user`, `with_physical_allocator`, `Process::unmap_range`), `smp::current_cpu`, `platform::qemu_virt::timer::current_tick`, and `permission::ipc_channel::unregister_permissiond` on exit.
+- Calls: `process` (`Process::new`, `context_switch`, `KernelStack`), `memory` (`PageTable::cow_copy_user`, `with_physical_allocator`, `Process::unmap_range`), `smp::current_cpu`, `hal::timer::current_tick`, and `permission::ipc_channel::unregister_permissiond` on exit.
 
 ## Contracts
 

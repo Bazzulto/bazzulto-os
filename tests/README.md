@@ -31,7 +31,7 @@ sequenceDiagram
     Script->>Script: compare status and [stdout] text
 ```
 
-`make test` first runs the host unit tests with `cargo test` (`-p sh-tests -p coreutils-tests -p bsl-tests`), then starts `run_qemu.py` with the QEMU command line from the `Makefile`.
+`make test` first runs the hardware boundary check (`tools/check_hardware_boundary.py`, see [`tools/README.md`](../tools/README.md)), then the host unit tests with `cargo test` (`-p sh-tests -p coreutils-tests -p bsl-tests`), then starts `run_qemu.py` with the QEMU command line from the `Makefile`.
 `Guest.__init__` removes the `-monitor`, `-serial` and `-display` options from that command line.
 It adds its own: no display, serial output to a temporary `serial.log`, and the monitor on a local TCP port.
 

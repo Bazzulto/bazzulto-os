@@ -152,30 +152,7 @@ pub unsafe fn init(hhdm_offset: u64) {
     }
 }
 
-/// Read `count` 512-byte sectors from disk 0 starting at `lba` into `buf`.
-/// Returns true on success.
-pub fn read_sectors(lba: u64, count: u32, buf: &mut [u8]) -> bool {
-    unsafe { crate::platform::qemu_virt::virtio_blk::disk_read_sectors(0, lba, count, buf) }
-}
-
-/// Write `count` 512-byte sectors to disk 0 starting at `lba` from `buf`.
-/// Returns true on success.
-pub fn write_sectors(lba: u64, count: u32, buf: &[u8]) -> bool {
-    unsafe { crate::platform::qemu_virt::virtio_blk::disk_write_sectors(0, lba, count, buf) }
-}
-
 /// Total capacity in 512-byte sectors for disk 0.
 pub fn capacity() -> u64 {
     crate::platform::qemu_virt::virtio_blk::disk_capacity(0)
-}
-
-pub fn get_irq_id() -> u32 {
-    crate::platform::qemu_virt::virtio_blk::disk_get_irq_id(0)
-}
-
-pub fn irq_handler() {
-    // Dispatch to all initialised disks.
-    for i in 0..4 {
-        unsafe { crate::platform::qemu_virt::virtio_blk::disk_irq_handler(i) };
-    }
 }

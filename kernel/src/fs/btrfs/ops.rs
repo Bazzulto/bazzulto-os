@@ -47,7 +47,7 @@ fn file_type_of_mode(mode: u32) -> u8 {
 }
 
 fn now() -> BtrfsTimespec {
-    let (sec, nsec) = crate::platform::qemu_virt::rtc::wall_clock_now();
+    let (sec, nsec) = crate::hal::clock::wall_clock_now();
     BtrfsTimespec { sec, nsec: nsec as u32 }
 }
 

@@ -44,8 +44,6 @@ const KEYBOARD_VIRTQUEUE_SIZE: usize = 16;
 const KEYBOARD_VIRTQUEUE_ALIGN: u32 = 256;
 const PAGE_SIZE: u64 = 4096;
 
-const IRQ_VIRTIO_MMIO_BASE: u32 = 48;
-
 // virtio-input EV_KEY event type
 const EV_KEY: u16 = 1;
 
@@ -357,7 +355,7 @@ unsafe fn handle_key_event(state: &mut KeyboardState, keycode: u16, event_value:
 // IRQ handler
 // ---------------------------------------------------------------------------
 
-pub unsafe fn keyboard_irq_handler() {
+unsafe fn keyboard_irq_handler() {
     let state = &mut *KEYBOARD_STATE.0.get();
     if !state.initialized {
         return;
@@ -411,8 +409,10 @@ pub unsafe fn keyboard_irq_handler() {
     mmio_write(base, REG_QUEUE_NOTIFY, 0);
 }
 
-pub fn keyboard_get_irq_id() -> u32 {
-    unsafe { (*KEYBOARD_STATE.0.get()).irq_intid }
+/// Interrupt handler registered with `hal::irq::set_handler`.
+fn keyboard_interrupt(_argument: usize) {
+    // SAFETY: called from the EL1 IRQ handler, after `keyboard_init`.
+    unsafe { keyboard_irq_handler() };
 }
 
 // ---------------------------------------------------------------------------
@@ -505,9 +505,11 @@ pub unsafe fn keyboard_init(hhdm_offset: u64) {
     let avail_ring = &mut (*vq).available_ring as *mut VirtqAvailableRing;
     write_volatile(&mut (*avail_ring).idx, KEYBOARD_VIRTQUEUE_SIZE as u16);
 
-    // Step 7: Enable GIC interrupt.
-    state.irq_intid = IRQ_VIRTIO_MMIO_BASE + slot;
-    crate::platform::qemu_virt::gic_enable_interrupt(state.irq_intid);
+    // Step 7: register the handler for the slot's INTID, then enable it in
+    // the interrupt controller.
+    state.irq_intid = super::virtio_mmio::VIRTIO_MMIO_INTID_BASE + slot;
+    crate::hal::irq::set_handler(state.irq_intid, keyboard_interrupt, 0);
+    crate::hal::irq::enable(state.irq_intid);
 
     // Step 8: DRIVER_OK
     mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);

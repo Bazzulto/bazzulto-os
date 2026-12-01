@@ -145,7 +145,7 @@ Consequence: Linux `btrfs check` would see an extent tree that does not match th
 - `kernel_main` (`kernel/src/main.rs`) calls `btrfs_probe`, `btrfs_label` and `btrfs_mount` (with the `rootflags=` options), then `vfs_mount`. A partition is mounted once: a second instance on the same partition would commit its own in-memory tree over the first.
 - The idle loops (`kernel_main`, `smp`) and `exception_handler_irq_el0` call `commit_due_volumes`; `sys_sync`, `sys_machine_poweroff` and `sys_machine_reboot` reach `BtrfsInode::fsync` through `vfs_sync_all`; procfs calls `proc_status` for `/proc/btrfs`.
 - After that, all access comes through the `Inode` methods of `BtrfsInode` (from `sys_read`, `sys_write`, `sys_open`, `sys_rename`, ...).
-- The driver calls `hal::disk::BlockDevice::read_sectors` / `write_sectors` / `flush` and `platform::qemu_virt::rtc::wall_clock_now` for timestamps.
+- The driver calls `hal::disk::BlockDevice::read_sectors` / `write_sectors` / `flush` and `hal::clock::wall_clock_now` for timestamps.
 
 ## Contracts
 
