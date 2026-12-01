@@ -5,8 +5,9 @@ entry state to v2.0. Each version maps to one milestone with a theme, its main
 tasks and its exit criteria. The task lists are condensed. The binding scope of
 1.0 is defined in `docs/releases/1.0.md`.
 
-Milestones M1 to M15 lead to v1.0. Milestones N1 to N11 lead to v2.0 and
-assume v1.0 is delivered and tagged.
+Milestones M1 to M15 lead to v1.0. After 1.0, milestones P1 to P6 make the
+system solid on real hardware first; milestones N1 to N11 then lead to v2.0.
+The Bazz language has its own roadmap in its repository.
 
 ## Design philosophy
 
@@ -339,12 +340,122 @@ to a shell in QEMU and in VirtualBox 7.x AArch64.
 - Print the version and build date at boot.
 - Release notes in `docs/releases/1.0.md`.
 
-Exit: the ISO boots to the shell in QEMU and VirtualBox, and the test suite
-passes from the ISO boot.
+Exit: the ISO boots to the shell in QEMU, and the test suite passes from the
+ISO boot. VirtualBox needs PCIe and ACPI, which P1 adds.
 
 The source's v1.0 definition of done also requires every `[STABLE]` syscall to
 have a passing test, the wiki documents to be complete, and BSL 1.0.0 with no
 `TODO` in frozen modules.
+
+## After 1.0: foundations first (P1 to P6)
+
+Before the network and the toolchain, Bazzulto has to run on more than one
+emulated board, keep its data honest, use every core and protect its secrets.
+These six milestones come first, in this order, because each one is something
+the later work stands on.
+
+```mermaid
+flowchart LR
+    P1["P1 Real hardware"] --> P3["P3 SMP"]
+    P2["P2 Btrfs checksums"]
+    P4["P4 Strong cryptography"] --> P5["P5 BSL 1.x additions"]
+    P5 --> P6["P6 Windowed display"]
+    P3 --> N["N1 to N11"]
+    P6 --> N
+```
+
+### v1.1: P1 Full HAL and real hardware (PCIe and ACPI)
+
+Design target: the Arm generic platform standards, BSA and BBR (the machines
+certified as Arm SystemReady), not any one machine
+([ADR 0011](../decisions/0011-generic-arm-platform-baseline.md)). QEMU,
+VirtualBox and real boards are validation targets only.
+
+Theme: the main goal of 1.1 is a complete hardware abstraction layer that
+learns the machine at boot, so Bazzulto can start running on real PCs. The
+kernel stops knowing it is on QEMU `virt`: every address, interrupt, memory
+range, core count, clock, screen size and pixel format is read from what the
+firmware and the devices report, never assumed.
+
+The rule, binding from 1.1 on: **no code may hardcode a resolution or assume
+any hardware it did not discover at run time.** A value that cannot be read
+from the machine is either negotiated with the device or refused with a clear
+message; it is never guessed.
+
+- Full HAL: every driver and subsystem reaches hardware only through `hal/`;
+  ARM-standard drivers (Generic Timer, GIC, PL011/Generic UART; PL031 is
+  not a BSA device and stays a devicetree-only option) move out of
+  `platform/qemu_virt`, and a check in `make test` forbids board-specific
+  code outside the platform layer (bz-cu2).
+- Hardware discovery from ACPI (MADT, MCFG, SPCR, GTDT) as well as the DTB.
+- PCIe enumeration through ECAM; MSI/MSI-X where the platform has it.
+- virtio-pci transport (block, keyboard, later net) next to virtio-mmio.
+- NVMe for disks and xHCI for a USB keyboard.
+- GIC and timer taken from ACPI; console from SPCR.
+- Nothing hardcoded: every address and interrupt comes from firmware tables.
+
+- Plan, phases P0 to P10 and owner decisions: [release 1.1](1.1.md).
+- First step (P0, bz-i35.1): the normative baseline
+  [arm-platform-baseline.md](../specs/arm-platform-baseline.md), what
+  Bazzulto requires, supports and never assumes, taken from BSA, BBR, ACPI,
+  the devicetree specification and PSCI; and ACPI/devicetree dumps of QEMU
+  `virt`, the Arm FVP and the Raspberry Pi 4 kept as parser fixtures in
+  [`tests/firmware/`](../../tests/firmware/README.md).
+- ACPI tables read besides MADT, MCFG, SPCR and GTDT: the FADT (PSCI conduit)
+  and the IORT (ITS DeviceIDs, DMA coherency). No AML is interpreted.
+
+Exit: the release image boots on any machine that meets the baseline, checked
+on QEMU `virt` with ACPI and PCIe-only devices (where the suite passes) and on
+at least one machine from another vendor (a VM or real hardware).
+
+### v1.2: P2 Btrfs checksums (bz-npc)
+
+Theme: every block read from disk is checked against its checksum, and a
+mismatch is an I/O error, never silent corruption. Item offsets match what
+Linux writes, so Linux `btrfs check` accepts Bazzulto volumes.
+
+Exit: a flipped byte in a test image is reported as EIO with the file and
+block in the log; `btrfs check` on the host passes for images Bazzulto wrote.
+
+### v1.3: P3 SMP (bz-2sn, N7 brought forward)
+
+Theme: every core runs processes. Secondary cores load the kernel page table,
+the scheduler has per-CPU run queues, and every lock and per-CPU assumption
+written for one core is revisited.
+
+Exit: the suite passes with `-smp 4`, and a CPU-bound test runs faster on four
+cores than on one.
+
+### v1.4: P4 Strong cryptography
+
+Theme: Bazzulto.Crypto in the BSL with a reviewed, constant-time design: a
+CSPRNG fed by the hardware (RNDR where present, timer jitter otherwise),
+SHA-2, HMAC, and a memory-hard password hash (Argon2id). Account passwords move
+to it; old hashes are upgraded at the next successful login.
+
+Exit: published test vectors pass, and `passwd` writes Argon2id hashes.
+
+### v1.5: P5 BSL 1.x additions
+
+Theme: the additions decided for BSL 1.x, as minor versions under the SemVer
+policy: Bazzulto.Text (regex, glob, encodings, moved out of coreutils,
+bz-p3k), Diagnostics logging and panic backtraces (bz-67u), and Timers on
+epoll and timerfd (bz-7n6).
+
+Exit: coreutils use Bazzulto.Text; every new item has a stability note and
+tests.
+
+### v1.6: P6 Windowed display (bz-3ef)
+
+Theme: the foundations for leaving the text terminal behind. Applications get
+windows through the display protocol (RFC 0010): shared pixel buffers over
+file-backed `MAP_SHARED` (bz-6mm), a compositor in `bzdisplayd`, keyboard
+events routed to the focused window, and the console as a terminal-emulator
+window over a PTY with a real line discipline (bz-hvx). A TUI toolkit and,
+later, a graphical toolkit build on it.
+
+Exit: two applications draw in separate windows at once, focus moves between
+them, and the shell runs inside a terminal window.
 
 ## Theme of v2.0: connected and buildable
 
@@ -354,7 +465,8 @@ and run on multiple cores.
 
 ## Excluded from v2.0
 
-- GUI, compositor and windowing system (v3.0).
+- A desktop environment. P6 provides windows and a compositor; desktop
+  applications and a graphical toolkit come after v2.0.
 - Audio (v3.0).
 - Full USB support.
 - `rustc`, GCC and Clang, which are still too complex.
@@ -372,12 +484,12 @@ N1 → N2 → N3
 N3 → N6        (baz downloads from a repository)
 N4 → N5 → N6   (baz builds from source)
 N6 → N8        (baz reads the permission section at install time)
-N7             (independent, can run in parallel with N1 to N6)
+N7             (done early as P3)
 N8 → N9
 N1, N4 → N10
 ```
 
-## v1.1: N1 VirtIO-net driver and TCP/IP stack
+## v1.7: N1 VirtIO-net driver and TCP/IP stack
 
 Theme: the kernel sends and receives packets on the QEMU network, using
 smoltcp (pure Rust, no_std) for TCP/IP.
@@ -394,7 +506,7 @@ smoltcp (pure Rust, no_std) for TCP/IP.
 Exit: the kernel answers ping from the host and does not panic under packet
 load.
 
-## v1.2: N2 BSD socket API for AF_INET and AF_INET6
+## v1.8: N2 BSD socket API for AF_INET and AF_INET6
 
 Theme: the existing socket syscalls support `AF_INET` and `AF_INET6`, so
 userspace can open TCP and UDP connections.
@@ -410,7 +522,7 @@ userspace can open TCP and UDP connections.
 Exit: an HTTP request to a literal IP returns a response and the echo server
 works from the host.
 
-## v1.3: N3 DHCP, DNS and network tools
+## v1.9: N3 DHCP, DNS and network tools
 
 Theme: the system configures its network by DHCP, resolves names and ships
 basic network tools.
@@ -426,7 +538,7 @@ basic network tools.
 Exit: the system gets an IP by DHCP, `ping 1.1.1.1` works, `host google.com`
 resolves, `wget http://example.com/` downloads.
 
-## v1.4: N4 TCC compiler, assembler and ar
+## v1.10: N4 TCC compiler, assembler and ar
 
 Theme: a programmer can write and compile C programs on Bazzulto itself.
 
@@ -441,7 +553,7 @@ Theme: a programmer can write and compile C programs on Bazzulto itself.
 Exit: `tcc -run` prints `ok`, `tcc -o hello hello.c` produces a working
 binary, `make` runs a basic Makefile.
 
-## v1.5: N5 Minimal C++ standard library
+## v1.11: N5 Minimal C++ standard library
 
 Theme: basic C++ programs compile and run. The goal is the common cases, not
 full C++23.
@@ -457,7 +569,7 @@ full C++23.
 Exit: a program using `std::string`, `std::vector` and `std::cout` compiles
 and runs, and `new`/`delete` do not leak.
 
-## v1.6: N6 Package manager (baz)
+## v1.12: N6 Package manager (baz)
 
 Theme: `baz` installs, removes, lists and searches packages from an HTTP
 repository, with a BPM permission dialog at install time.
@@ -473,23 +585,11 @@ repository, with a BPM permission dialog at install time.
 Exit: `baz install hello` downloads, verifies and installs, `hello` runs,
 `baz remove hello` removes it, `baz search editor` shows results.
 
-## v1.7: N7 SMP multi-core
+## N7 SMP multi-core: moved to P3
 
-Theme: the kernel starts every CPU on QEMU `virt` and the scheduler spreads
-work across cores.
+SMP is done before the network, as P3 (v1.3); see above.
 
-- Secondary CPU startup through PSCI.
-- Per-CPU data reached through `TPIDR_EL1`.
-- Per-CPU run queues, work stealing, `sched_setaffinity` and a per-CPU timer
-  tick.
-- Audit spinlocks for acquire/release ordering and add barriers where needed.
-- IPIs through GIC SGIs: TLB shootdown, scheduler kick, panic halt.
-- QEMU runs with `-smp 4`, plus a 4-process stress test.
-
-Exit: four cores are active, `/proc/cpuinfo` lists four processors, a
-4-thread program finishes correctly.
-
-## v1.8: N8 Binary Permission Model Tier 3
+## v1.14: N8 Binary Permission Model Tier 3
 
 Theme: binaries declare their permissions in an ELF `.bazzulto_permissions`
 section and the user sees exactly which namespaces they request.
@@ -509,7 +609,7 @@ section and the user sees exactly which namespaces they request.
 Exit: a declaring binary shows the dialog on first run, Permanent survives
 reboots, Never gives `EPERM`, `readelf -S` shows the section.
 
-## v1.9: N9 Security hardening
+## v1.15: N9 Security hardening
 
 Theme: finish the hardening pieces left out of v1.0.
 

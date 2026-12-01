@@ -257,7 +257,34 @@ From the QEMU-generated DTB (`-machine virt,dumpdtb=...`):
   (QEMU `a15irqmap[VIRT_UART] = 1`)
 - virtio-mmio window starts at `0x0A000000`
 
-Code that hardcodes an MMIO address must cite these facts or the QEMU source.
+These facts describe the test machine; they are not assumptions for code.
+**No code may hardcode a resolution, an address, an interrupt, a memory size,
+a core count or any hardware it did not discover at run time** from the
+firmware (UEFI, ACPI, DTB, Limine) or the device itself. A value that cannot
+be read is negotiated or refused with a clear message, never guessed. Existing
+hardcoded values in `platform/qemu_virt` are debt to remove in 1.1 (P1, full
+HAL); do not add new ones.
+
+## Hardware target: the Arm generic platform, never one machine
+
+Design every hardware path against the Arm generic platform standards, not
+against a machine ([ADR 0011](docs/decisions/0011-generic-arm-platform-baseline.md)):
+
+- **Arm BSA** (DEN0094) says what hardware a generic system has; **Arm BBR**
+  (DEN0044) says what firmware hands the OS (UEFI plus ACPI via SBBR, or a
+  devicetree via EBBR); **Arm SystemReady** certifies machines that meet both.
+- `docs/specs/arm-platform-baseline.md` lists what Bazzulto requires and what
+  it never assumes. Anything optional in the standards (GIC version, ITS, UART
+  type, PSCI conduit, storage controller, core count, memory layout, screen)
+  is discovered, and an unsupported variant is refused with a message.
+- QEMU, VirtualBox, UTM, Parallels, servers and boards are **validation
+  targets**, never design targets: plans, phases and exit criteria name the
+  standard first and the machines second. Their ACPI and devicetree dumps are
+  test fixtures for the parsers.
+- When a machine misbehaves, fix it the way the standard says. A
+  machine-specific workaround needs its own ADR naming the deviation.
+- Cite the standard (BSA, BBR, ACPI, devicetree spec) for every discovered
+  value, like the ARM ARM for system registers.
 
 ## Documentation
 
