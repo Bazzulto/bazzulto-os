@@ -39,7 +39,7 @@ for how the shell that runs these tools is started. Terms are defined in the
 | Archives and raw data | `tar` (ustar format), `dd` |
 | Scripting | `echo`, `printf`, `test` (also installed as `[`), `expr`, `seq`, `xargs`, `true`, `false`, `yes`, `sleep`, `env`, `time`, `which` |
 | Processes and system | `ps`, `kill`, `uptime`, `uname`, `hostname`, `date`, `reboot`, `shutdown` |
-| Users | `id`, `whoami`, `su` |
+| Users | `id`, `whoami`, `su` (its password hash is `../accounts/src/password.rs`, compiled in with `#[path]`; `passwd`, `useradd` and `groups` are in [`../accounts`](../accounts/README.md)) |
 | Test programs | `hello`, `readhome` (installed in `/data/test`, not `/system/bin`; they exercise the Binary Permission Model) |
 
 `echo`, `printf`, `test`, `pwd` and `kill` also exist as shell built-ins. The
@@ -126,7 +126,6 @@ in `tests/run_qemu.py` `CASES`, run by `make test`.
 
 - `exec` copies at most 64 arguments (`MAXIMUM_EXEC_ARGUMENTS`), so `xargs`
   batches its input to fit (bz-6v8).
-- No account tools: `passwd`, `useradd`, `groups` (bz-59s).
 - No `tput`, and no colored standard error (bz-7ta).
 - `*at` system calls with directory descriptors, the `access()` mode and `..`
   in relative symlink targets are incomplete in the kernel (bz-65y).

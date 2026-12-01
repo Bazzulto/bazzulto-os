@@ -1,0 +1,14 @@
+[package]
+name    = "accounts-tests"
+version = "0.1.0"
+edition = "2021"
+
+# No dependencies: the tests include the pure accounts sources via #[path].
+
+[[test]]
+name = "records"
+path = "tests/records.rs"
+
+[[test]]
+name = "password"
+path = "tests/password.rs"

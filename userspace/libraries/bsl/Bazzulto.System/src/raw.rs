@@ -449,6 +449,14 @@ pub fn raw_rename(old_path: *const u8, new_path: *const u8) -> i64 {
     vdso_call!(SLOT_RENAME, old_path, new_path)
 }
 
+/// `getrandom(buf, len, flags)`: fill `buf` with `len` bytes from the
+/// kernel's random source; returns the count written. `flags` is ignored.
+/// The source is not cryptographic yet (`docs/debt/security-permissions.md`).
+#[inline]
+pub fn raw_getrandom(buf: *mut u8, len: usize, flags: u32) -> i64 {
+    vdso_call!(SLOT_GETRANDOM, buf, len, flags)
+}
+
 /// `fsync(fd)`. Returns 0.
 #[inline]
 pub fn raw_fsync(fd: i32) -> i64 {

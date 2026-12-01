@@ -22,6 +22,10 @@ members = [
     "programs/coreutils-tests",
     "programs/edit",
 
+    # Account tools — passwd, useradd, groups
+    "programs/accounts",
+    "programs/accounts-tests",
+
     # BSL integration test programs (tests/bsl, run inside QEMU)
     "../tests/bsl",
 ]

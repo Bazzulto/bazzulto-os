@@ -218,9 +218,9 @@ pasar sus buffers al heap.
   una pantalla se copia sin esperar (como `less -F`). Ctrl-C se ignora.
 - `nl` no reconoce las secciones de página lógica (`\:`); `seq` no acepta
   `-f`; `du` no tiene `-x`, `-H`/`-L` ni `-c`.
-- `su`: el hash de `shadow` es SHA-256 iterado con sal (`$5b$`), no un KDF
-  lento estándar (yescrypt, bcrypt); no hay `passwd` para cambiarlo y las
-  cuentas por defecto se generan a mano.
+- `su`, `passwd`, `useradd`: el hash de `shadow` es SHA-256 iterado con sal
+  (`$5b$`, `userspace/programs/accounts/src/password.rs`), no un KDF lento
+  estándar (yescrypt, bcrypt).
 
 ---
 

@@ -260,11 +260,12 @@ fn main() {
             (if path == "/data/temp" { 0o041777u32 } else { 0o040755u32 }, BTRFS_FT_DIR)
         } else {
             // File permissions based on path:
-            //   /system/bin/su → 4755 (setuid root — privilege escalation)
+            //   /system/bin/su, /system/bin/passwd → 4755 (setuid root:
+            //       su changes identity, passwd rewrites the root-only shadow)
             //   /system/bin/*  → 0755 (executables)
             //   */shadow       → 0600 (passwords, root only)
             //   everything else → 0644 (world-readable)
-            let file_mode = if path == "/system/bin/su" {
+            let file_mode = if path == "/system/bin/su" || path == "/system/bin/passwd" {
                 0o104755u32  // Setuid root: S_ISUID + rwxr-xr-x
             } else if path.contains("/system/bin/") || path.ends_with(".sh") {
                 0o100755u32  // Executables need +x for DAC
