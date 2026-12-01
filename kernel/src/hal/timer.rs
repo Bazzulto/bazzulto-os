@@ -12,10 +12,6 @@ pub fn handle_irq() {
     unsafe { crate::platform::qemu_virt::timer_handle_irq() };
 }
 
-pub fn delay_ms(milliseconds: u64) {
-    unsafe { crate::platform::qemu_virt::timer_delay_ms(milliseconds) };
-}
-
 pub fn read_counter() -> u64 {
     let count: u64;
     unsafe {

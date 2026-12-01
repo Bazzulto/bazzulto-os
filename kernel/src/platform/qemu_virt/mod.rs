@@ -12,18 +12,16 @@
 // These constants are the ONLY place in the Rust kernel where QEMU virt
 // addresses appear; all other code receives them as parameters.
 
-pub mod gicv2;
-pub mod gicv3;
 pub mod keyboard_virtio;
 pub mod rtc;
-pub mod timer;
 pub mod virtio_blk;
 pub mod virtio_mmio;
 
-use core::cell::UnsafeCell;
+// Transitional: callers outside platform/ still name `qemu_virt::timer`
+// until they are routed through `hal::timer`.
+pub use crate::arch::arm64::timer;
 
-use gicv2::{GicV2, INTID_SPURIOUS, INTID_TIMER};
-use timer::Timer;
+use crate::arch::arm64::gic::{self, InterruptPriority, INTID_SPURIOUS};
 
 use crate::drivers::uart;
 use crate::platform::dtb;
@@ -50,30 +48,11 @@ pub const UART_PHYS_BASE: u64 = 0x09000000;
 /// hw/arm/virt.c `a15irqmap[VIRT_UART] = 1`.
 pub const INTID_UART: u32 = 33;
 
-// ---------------------------------------------------------------------------
-// Global platform state
-// ---------------------------------------------------------------------------
-
-/// Which GIC variant is active.
-enum ActiveGic {
-    Version2(GicV2),
-    Version3(gicv3::GicV3),
-}
-
-/// Platform state holding the GIC and timer driver instances.
-struct PlatformState {
-    gic: ActiveGic,
-    timer: Timer,
-}
-
-// SAFETY: single-core kernel; all accesses are from EL1 with IRQs managed
-// by the caller.  SMP will require a spinlock here.
-unsafe impl Sync for PlatformState {}
-
-struct SyncCell<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for SyncCell<T> {}
-
-static PLATFORM: SyncCell<Option<PlatformState>> = SyncCell(UnsafeCell::new(None));
+/// GIC interrupt ID of the EL1 physical timer: PPI 14, INTID 30. Arm BSA
+/// DEN0094 recommends this INTID and the QEMU-generated DTB node `timer`
+/// gives it (`interrupts = <1 14 ...>`, the second entry); a firmware
+/// description may give another, which P2 reads.
+pub const INTID_TIMER: u32 = 30;
 
 // ---------------------------------------------------------------------------
 // Initialisation
@@ -134,34 +113,20 @@ pub unsafe fn platform_init(hhdm_offset: u64, dtb_addr: u64) {
     virtio_mmio::enumerate(hhdm_offset);
 
     // --- Step 3: initialise the interrupt controller ---
-
-    let active_gic = if dtb_info.gic_version == 3 && dtb_info.gicr_phys_base != 0 {
-        uart::puts("GIC: GICv3 detected\r\n");
-        let gic = gicv3::GicV3::new(
-            dtb_info.gicd_phys_base,
-            dtb_info.gicr_phys_base,
-            hhdm_offset,
-        );
-        gic.init();
-        // Enable the EL1 physical timer PPI (INTID 30).
-        gic.enable_interrupt(INTID_TIMER, gicv3::PRIORITY_TIMER);
-        ActiveGic::Version3(gic)
-    } else {
-        uart::puts("GIC: GICv2 detected\r\n");
-        let gic = GicV2::new(
-            dtb_info.gicd_phys_base,
-            dtb_info.gicc_phys_base,
-            hhdm_offset,
-        );
-        gic.init();
-        gic.enable_interrupt(INTID_TIMER, gicv2::PRIORITY_TIMER);
-        ActiveGic::Version2(gic)
-    };
+    gic::init(
+        dtb_info.gic_version,
+        dtb_info.gicd_phys_base,
+        dtb_info.gicc_phys_base,
+        dtb_info.gicr_phys_base,
+        hhdm_offset,
+    );
+    // Enable the EL1 physical timer PPI.
+    gic::enable_interrupt(INTID_TIMER, InterruptPriority::Timer);
 
     uart::puts("GIC: initialised\r\n");
 
     // --- Step 4: initialise the timer ---
-    let timer = Timer::init();
+    timer::init();
     uart::puts("Timer: armed\r\n");
 
     // --- Step 4b: initialise the PL031 RTC and record boot-time wall clock ---
@@ -172,11 +137,6 @@ pub unsafe fn platform_init(hhdm_offset: u64, dtb_addr: u64) {
     // Also populate the vDSO data page so fast clock_gettime can read it from EL0.
     crate::vdso::vdso_set_boot_rtc_seconds(boot_rtc_seconds);
     uart::puts("RTC: PL031 enabled\r\n");
-
-    *PLATFORM.0.get() = Some(PlatformState {
-        gic: active_gic,
-        timer,
-    });
 
     // --- Step 4c: serial input by interrupt (drivers/uart.rs) ---
     gic_enable_interrupt(INTID_UART);
@@ -197,22 +157,8 @@ pub unsafe fn platform_init(hhdm_offset: u64, dtb_addr: u64) {
 ///
 /// Called from `exception_handler_irq_el1` and `exception_handler_irq_el0`
 /// in the exception handler module.
-///
-/// # Safety
-/// Must be called from an EL1 IRQ handler context.
 pub fn irq_dispatch() {
-    let state = unsafe {
-        (*PLATFORM.0.get())
-            .as_ref()
-            .expect("irq_dispatch called before platform_init")
-    };
-
-    let intid = unsafe {
-        match &state.gic {
-            ActiveGic::Version2(gic) => gic.acknowledge(),
-            ActiveGic::Version3(gic) => gic.acknowledge(),
-        }
-    };
+    let intid = unsafe { gic::acknowledge() };
 
     match intid {
         INTID_SPURIOUS => {
@@ -220,22 +166,12 @@ pub fn irq_dispatch() {
             // Per IHI 0048B §3.3 / IHI 0069: do NOT send EOI for spurious interrupts.
         }
         INTID_TIMER => {
-            unsafe { state.timer.handle_irq() };
-            unsafe {
-                match &state.gic {
-                    ActiveGic::Version2(gic) => gic.end_of_interrupt(intid),
-                    ActiveGic::Version3(gic) => gic.end_of_interrupt(intid),
-                }
-            };
+            timer::handle_interrupt(0);
+            unsafe { gic::end_of_interrupt(intid) };
         }
         INTID_UART => {
             unsafe { uart::receive_interrupt() };
-            unsafe {
-                match &state.gic {
-                    ActiveGic::Version2(gic) => gic.end_of_interrupt(intid),
-                    ActiveGic::Version3(gic) => gic.end_of_interrupt(intid),
-                }
-            };
+            unsafe { gic::end_of_interrupt(intid) };
         }
         other => {
             // Check if this is a virtio-blk or virtio-keyboard IRQ.
@@ -259,62 +195,25 @@ pub fn irq_dispatch() {
                 uart::put_hex(other as u64);
                 uart::puts("\r\n");
             }
-            unsafe {
-                match &state.gic {
-                    ActiveGic::Version2(gic) => gic.end_of_interrupt(other),
-                    ActiveGic::Version3(gic) => gic.end_of_interrupt(other),
-                }
-            };
+            unsafe { gic::end_of_interrupt(other) };
         }
     }
 }
 
 /// Initialise the GIC CPU interface for the calling AP core.
 ///
-/// Called from `ap_entry()` on each secondary core.  The GIC distributor is
-/// already globally configured by the BSP's `platform_init()` call.  This
-/// function runs only the per-CPU portion (GICC_PMR and GICC_CTLR).
-///
 /// # Safety
 /// Must be called after `platform_init()` has run on the BSP.
 pub unsafe fn ap_gic_cpu_interface_init() {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("ap_gic_cpu_interface_init called before platform_init");
-    match &state.gic {
-        ActiveGic::Version2(gic) => gic.cpu_interface_init(),
-        ActiveGic::Version3(_gic) => {
-            // GICv3 redistributor initialisation for APs would go here.
-            // Not yet implemented; GICv3 requires per-CPU GICR configuration.
-            uart::puts("SMP: GICv3 AP CPU interface init not yet implemented\r\n");
-        }
-    }
+    gic::secondary_cpu_interface_init();
 }
 
 /// Arm the EL1 physical timer on the calling AP core.
 ///
-/// The Generic Timer's control and compare registers are banked per PE; each
-/// core must arm its own timer.
-/// Reference: ARM ARM DDI 0487 §D11.2 (CNTP_CTL_EL0 is banked).
-///
 /// # Safety
 /// Must be called from EL1 after `platform_init()`.
 pub unsafe fn ap_timer_arm_this_core() {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("ap_timer_arm_this_core called before platform_init");
-    state.timer.arm_this_core();
-}
-
-/// Access the timer for delay operations.
-///
-/// # Safety
-/// Must be called after `platform_init`.
-pub unsafe fn timer() -> &'static Timer {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("timer() called before platform_init");
-    &state.timer
+    timer::arm_this_core();
 }
 
 // ---------------------------------------------------------------------------
@@ -333,13 +232,7 @@ pub fn platform_mmio_regions() -> &'static [crate::hal::MmioRegion] {
 /// # Safety
 /// Must be called after platform_init.
 pub unsafe fn gic_enable_interrupt(intid: u32) {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("gic_enable_interrupt called before platform_init");
-    match &state.gic {
-        ActiveGic::Version2(gic) => gic.enable_interrupt(intid, gicv2::PRIORITY_PERIPHERAL),
-        ActiveGic::Version3(gic) => gic.enable_interrupt(intid, gicv3::PRIORITY_PERIPHERAL),
-    }
+    gic::enable_interrupt(intid, InterruptPriority::Peripheral);
 }
 
 /// Acknowledge the highest-priority pending interrupt.
@@ -347,13 +240,7 @@ pub unsafe fn gic_enable_interrupt(intid: u32) {
 /// # Safety
 /// Must be called from an IRQ handler.
 pub unsafe fn gic_acknowledge() -> u32 {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("gic_acknowledge called before platform_init");
-    match &state.gic {
-        ActiveGic::Version2(gic) => gic.acknowledge(),
-        ActiveGic::Version3(gic) => gic.acknowledge(),
-    }
+    gic::acknowledge()
 }
 
 /// Signal end-of-interrupt.
@@ -361,13 +248,7 @@ pub unsafe fn gic_acknowledge() -> u32 {
 /// # Safety
 /// Must be called after handling the interrupt.
 pub unsafe fn gic_end_of_interrupt(intid: u32) {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("gic_end_of_interrupt called before platform_init");
-    match &state.gic {
-        ActiveGic::Version2(gic) => gic.end_of_interrupt(intid),
-        ActiveGic::Version3(gic) => gic.end_of_interrupt(intid),
-    }
+    gic::end_of_interrupt(intid);
 }
 
 /// Handle the timer IRQ (rearm the timer).
@@ -375,19 +256,5 @@ pub unsafe fn gic_end_of_interrupt(intid: u32) {
 /// # Safety
 /// Must be called from an IRQ handler.
 pub unsafe fn timer_handle_irq() {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("timer_handle_irq called before platform_init");
-    state.timer.handle_irq();
-}
-
-/// Delay for `milliseconds` milliseconds using the timer.
-///
-/// # Safety
-/// Must be called after platform_init.
-pub unsafe fn timer_delay_ms(milliseconds: u64) {
-    let state = (*PLATFORM.0.get())
-        .as_ref()
-        .expect("timer_delay_ms called before platform_init");
-    state.timer.delay_ms(milliseconds);
+    timer::handle_interrupt(0);
 }
