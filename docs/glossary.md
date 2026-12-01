@@ -74,8 +74,12 @@ Filesystems that exist only in memory: `devfs` at `/dev` (devices), `procfs` at 
 Mounted by `vfs_init` in [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs).
 
 **Display pipe.**
-The pipe `bzinit` creates at boot: `bzdisplayd` reads its read end on fd 0, and services with `display_output = "true"` write to its write end on fd 1 and fd 2.
+One of the two pipes `bzinit` creates at boot: `bzdisplayd` reads the stdout one on fd 0 and the stderr one on fd 3, and services with `display_output = "true"` write to them on fd 1 and fd 2. bzdisplayd draws text from the stderr one in red unless its program chose a color.
 See `DisplayPipe` in [`userspace/system/bzinit/src/supervisor.rs`](../userspace/system/bzinit/src/supervisor.rs).
+
+**Display keys.**
+Keys the kernel terminal passes to `bzdisplayd` instead of the foreground program: Shift-PgUp and Shift-PgDn (scrollback), plus a note for every other key.
+See "Display keys" in [`kernel/src/drivers/README.md`](../kernel/src/drivers/README.md).
 
 **DTB (device tree blob).**
 A binary description of the hardware (memory, interrupt controller, devices) that the firmware passes to the kernel.
@@ -180,6 +184,14 @@ Sources: [`userspace/config/services/`](../userspace/config/services/); parser: 
 **Signal mask.**
 The set of signals a process blocks. The kernel uses bit `n` for signal `n`; user `sigset_t` uses bit `n-1`, and the syscalls shift between them.
 See `sys_sigprocmask` in [`kernel/src/systemcalls/signals.rs`](../kernel/src/systemcalls/signals.rs).
+
+**Scrollback.**
+The lines that scrolled off the top of the terminal's main screen, kept by `bzdisplayd` and shown with Shift-PgUp / Shift-PgDn.
+See `Scrollback` in [`userspace/system/bzdisplayd/src/scrollback.rs`](../userspace/system/bzdisplayd/src/scrollback.rs).
+
+**SGR (Select Graphic Rendition).**
+The escape sequence `ESC [ n ; ... m` that sets the color and attributes of the text that follows (ECMA-48 §8.3.117).
+See [`docs/specs/bzdisplayd-escapes.md`](specs/bzdisplayd-escapes.md).
 
 **SPSR_EL1 (Saved Program Status Register, EL1).**
 Holds the processor state (exception level, interrupt masks, flags) at the moment of the exception; `eret` restores it.

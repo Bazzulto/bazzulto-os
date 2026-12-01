@@ -35,7 +35,7 @@ for how the shell that runs these tools is started. Terms are defined in the
 |---|---|
 | Files and directories | `ls`, `cp`, `mv`, `rm`, `rmdir`, `mkdir`, `ln`, `touch`, `chmod`, `chown`, `stat`, `find`, `du`, `df`, `mktemp`, `readlink`, `realpath`, `basename`, `dirname`, `sync` |
 | Text | `cat`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`, `paste`, `tr`, `nl`, `comm`, `diff`, `grep`, `sed`, `strings`, `od`, `cksum`, `tee` |
-| Paging and terminal | `more`, `less`, `clear`, `stty`, `tty` |
+| Paging and terminal | `more`, `less`, `clear`, `stty`, `tput`, `tty` |
 | Archives and raw data | `tar` (ustar format), `dd` |
 | Scripting | `echo`, `printf`, `test` (also installed as `[`), `expr`, `seq`, `xargs`, `true`, `false`, `yes`, `sleep`, `env`, `time`, `which` |
 | Processes and system | `ps`, `kill`, `uptime`, `uname`, `hostname`, `date`, `reboot`, `shutdown` |
@@ -45,6 +45,23 @@ for how the shell that runs these tools is started. Terms are defined in the
 `echo`, `printf`, `test`, `pwd` and `kill` also exist as shell built-ins. The
 shell runs its built-in unless the command is given by path
 (`/system/bin/printf`). The shell leaves `kill -l` to this `kill`.
+
+### `tput` without terminfo
+
+Elsewhere `tput` looks a capability up in the terminfo entry of `$TERM`. Bazzulto has one terminal, `bzdisplayd`, so `src/bin/tput.rs` writes the strings itself, and only sequences bzdisplayd understands ([escape spec](../../../docs/specs/bzdisplayd-escapes.md)):
+
+| Capability | Output |
+|---|---|
+| `clear` | `ESC[H ESC[2J` |
+| `cup ROW COL` | `ESC[<ROW+1>;<COL+1>H` (terminfo is zero-based, CSI one-based) |
+| `cols`, `lines` | the window size from `TIOCGWINSZ` (stdout, then stdin, then stderr), as `stty size` |
+| `bold`, `sgr0` | `ESC[1m`, `ESC[m` |
+| `setaf N`, `setab N` | `ESC[3Nm` / `ESC[4Nm` for 0-7, `ESC[9(N-8)m` / `ESC[10(N-8)m` for 8-15 |
+| `el` | `ESC[K` |
+| `civis`, `cnorm` | `ESC[?25l`, `ESC[?25h` |
+| `smcup`, `rmcup` | `ESC[?1049h`, `ESC[?1049l` |
+
+Exit status as ncurses `tput`: 2 for a missing or bad operand (a color outside 0-15), 4 for an unknown capability. Tested by the `tput: *` cases in `tests/run_qemu.py`.
 
 ## Shared helpers in `src/lib.rs`
 
@@ -127,7 +144,7 @@ in `tests/run_qemu.py` `CASES`, run by `make test`.
 
 - `exec` copies at most 64 arguments (`MAXIMUM_EXEC_ARGUMENTS`), so `xargs`
   batches its input to fit (bz-6v8).
-- No `tput`, and no colored standard error (bz-7ta).
+- `tput` knows only bzdisplayd's sequences and has no terminfo database: `TERM` is not read.
 - `*at` system calls with directory descriptors, the `access()` mode and `..`
   in relative symlink targets are incomplete in the kernel (bz-65y).
 - `regex.rs` matches leftmost with greedy choices, not POSIX

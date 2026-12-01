@@ -34,27 +34,46 @@ pub fn now_milliseconds() -> u64 {
 // Display pipe
 // ---------------------------------------------------------------------------
 
-/// Holds the read and write ends of the display output pipe.
+/// The two display pipes: what services write on stdout and on stderr.
 ///
-/// - `read_fd`  — bzdisplayd's stdin: it reads text from here and renders it.
-/// - `write_fd` — other services' stdout/stderr: their output arrives here.
+/// - `read_fd` / `error_read_fd` — bzdisplayd's fd 0 and fd 3
+///   (`DISPLAY_ERROR_INPUT_FD`): it reads both and renders them, stderr
+///   text in red (bzdisplayd README, "Colors").
+/// - `write_fd` / `error_write_fd` — fd 1 and fd 2 of every
+///   `display_output` service.
+///
+/// Two pipes, not one, so bzdisplayd knows which bytes are error output.
+/// The kernel numbers every pipe write, so it can still draw the two in the
+/// order they were written (ioctl `BZ_PIPE_OLDEST_WRITE`).
 #[derive(Clone, Copy)]
 pub struct DisplayPipe {
     pub read_fd:  i32,
     pub write_fd: i32,
+    pub error_read_fd:  i32,
+    pub error_write_fd: i32,
 }
 
+/// The descriptor on which the display server finds the stderr pipe.
+pub const DISPLAY_ERROR_INPUT_FD: i32 = 3;
+
 impl DisplayPipe {
-    /// Create the pipe.  Returns `None` if the syscall fails.
+    /// Create both pipes.  Returns `None` if either syscall fails.
     pub fn create() -> Option<DisplayPipe> {
-        let mut fd_pair = [0i32; 2];
-        let result = raw::raw_pipe(fd_pair.as_mut_ptr());
-        if result < 0 {
+        let mut output_pair = [0i32; 2];
+        let mut error_pair = [0i32; 2];
+        if raw::raw_pipe(output_pair.as_mut_ptr()) < 0 {
+            return None;
+        }
+        if raw::raw_pipe(error_pair.as_mut_ptr()) < 0 {
+            raw::raw_close(output_pair[0]);
+            raw::raw_close(output_pair[1]);
             return None;
         }
         Some(DisplayPipe {
-            read_fd:  fd_pair[0],
-            write_fd: fd_pair[1],
+            read_fd:  output_pair[0],
+            write_fd: output_pair[1],
+            error_read_fd:  error_pair[0],
+            error_write_fd: error_pair[1],
         })
     }
 }
@@ -540,22 +559,24 @@ fn open_service_log(service_name: &str, maximum_bytes: u64) -> i32 {
 /// and 2 where the child's must go, starts the child, then puts its own
 /// back (from copies made with `dup`):
 ///
-/// - the display server reads the display pipe on fd 0;
-/// - a `display_output` service writes to the display pipe on 1 and 2;
+/// - the display server reads the stdout display pipe on fd 0 and the
+///   stderr one on fd 3;
+/// - a `display_output` service writes the stdout display pipe on 1 and
+///   the stderr one on 2;
 /// - any other service writes on 1 and 2 to a pipe of its own, which bzinit
 ///   reads into `/data/logs/<name>.log` (see "Service output"). If no pipe
 ///   can be made, it writes to that file directly.
 fn spawn_service(service_state: &mut ServiceState, display_pipe: Option<DisplayPipe>, now: u64) {
     let definition = &service_state.definition;
-    let input_fd = match display_pipe {
-        Some(pipe) if definition.is_display_server => Some(pipe.read_fd),
+    let input_fds = match display_pipe {
+        Some(pipe) if definition.is_display_server => Some((pipe.read_fd, pipe.error_read_fd)),
         _ => None,
     };
     // Descriptors made for this child alone, closed once it has its copies.
     let mut child_only_fd = -1;
     let mut output_pipe_read = -1;
-    let output_fd = match display_pipe {
-        Some(pipe) if definition.display_output => Some(pipe.write_fd),
+    let output_fds = match display_pipe {
+        Some(pipe) if definition.display_output => Some((pipe.write_fd, pipe.error_write_fd)),
         _ => {
             if let Some((read_fd, write_fd)) = create_output_pipe() {
                 output_pipe_read = read_fd;
@@ -563,22 +584,33 @@ fn spawn_service(service_state: &mut ServiceState, display_pipe: Option<DisplayP
             } else {
                 child_only_fd = open_service_log(&definition.name, definition.policy.log_max_bytes);
             }
-            if child_only_fd >= 0 { Some(child_only_fd) } else { None }
+            if child_only_fd >= 0 { Some((child_only_fd, child_only_fd)) } else { None }
         }
     };
 
-    let saved_stdin = input_fd.map(|fd| { let saved = raw::raw_dup(0); raw::raw_dup2(fd, 0); saved });
-    let saved_output = output_fd.map(|fd| {
+    let saved_input = input_fds.map(|(output_read, error_read)| {
+        let saved = (raw::raw_dup(0), raw::raw_dup(DISPLAY_ERROR_INPUT_FD));
+        raw::raw_dup2(output_read, 0);
+        raw::raw_dup2(error_read, DISPLAY_ERROR_INPUT_FD);
+        saved
+    });
+    let saved_output = output_fds.map(|(stdout_fd, stderr_fd)| {
         let saved = (raw::raw_dup(1), raw::raw_dup(2));
-        raw::raw_dup2(fd, 1);
-        raw::raw_dup2(fd, 2);
+        raw::raw_dup2(stdout_fd, 1);
+        raw::raw_dup2(stderr_fd, 2);
         saved
     });
 
     spawn_process(service_state);
 
-    if let Some(saved) = saved_stdin {
-        restore_descriptor(saved, 0);
+    if let Some((saved_stdin, saved_error_input)) = saved_input {
+        restore_descriptor(saved_stdin, 0);
+        // fd 3 may have been closed in bzinit before: then close it again.
+        if saved_error_input >= 0 {
+            restore_descriptor(saved_error_input, DISPLAY_ERROR_INPUT_FD);
+        } else {
+            raw::raw_close(DISPLAY_ERROR_INPUT_FD);
+        }
     }
     if let Some((saved_stdout, saved_stderr)) = saved_output {
         restore_descriptor(saved_stdout, 1);

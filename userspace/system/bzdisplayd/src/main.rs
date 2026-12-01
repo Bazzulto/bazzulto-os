@@ -1,19 +1,14 @@
 //! bzdisplayd — Bazzulto Display Server
 //!
-//! # v1.0 responsibilities
+//! The only process that draws on the screen. It maps the boot-time
+//! framebuffer (`sys_framebuffer_map`), loads the console font, and draws as
+//! terminal text everything the programs on screen write to their stdout
+//! and stderr: two pipes bzinit hands it on fd 0 and fd 3. It also keeps
+//! the scrollback, moved with Shift-PgUp / Shift-PgDn, which the kernel
+//! terminal passes it as "display keys".
 //!
-//! 1. Call `sys_framebuffer_map` to obtain exclusive read-write access to the
-//!    boot-time framebuffer.
-//! 2. Initialise `FontManager` and load system fonts.
-//! 3. Render an initial splash / status line to prove the stack works.
-//! 4. Stay resident — future versions will accept drawing requests from apps
-//!    via MAP_SHARED backbuffers + signals.
-//!
-//! # v2.0 plan
-//!
-//! - Fork app processes; they inherit a MAP_SHARED backbuffer and a pipe pair.
-//! - App signals SIGUSR1 when a frame is ready; bzdisplayd composites it to
-//!   the framebuffer.
+//! Start reading at `main`, then `render_loop`. The README has the whole
+//! output path and the escape-sequence table.
 
 #![no_std]
 #![no_main]
@@ -21,12 +16,16 @@
 extern crate alloc;
 
 mod framebuffer;
+mod pixel_format;
+mod scrollback;
+mod sgr;
 mod text_renderer;
 
 use bazzulto_system::raw;
 use bazzulto_display::font_manager::{FontManager, FontVariant};
 use framebuffer::{FramebufferSurface, FramebufferError};
-use text_renderer::{TextRenderer, Color};
+use sgr::{Attributes, Color, DEFAULT_FOREGROUND, STDERR_FOREGROUND};
+use text_renderer::{TextRenderer, FONT_FAMILY};
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -39,13 +38,16 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
     raw::raw_exit(0)
 }
 
-fn write_stdout(message: &str) {
-    raw::raw_write(1, message.as_ptr(), message.len());
-}
-
 fn write_stderr(message: &str) {
     raw::raw_write(2, message.as_ptr(), message.len());
 }
+
+/// The stdout display pipe (bzinit `DisplayPipe`).
+const OUTPUT_FD: i32 = 0;
+/// The stderr display pipe (bzinit `DISPLAY_ERROR_INPUT_FD`).
+const ERROR_OUTPUT_FD: i32 = 3;
+/// Where the scrollback size is configured (bzdisplayd README).
+const CONFIG_PATH: &[u8] = b"/system/config/bzdisplayd.conf\0";
 
 fn main() {
     // --- Step 1: map the framebuffer ---
@@ -59,13 +61,19 @@ fn main() {
             write_stderr("bzdisplayd: sys_framebuffer_map failed\n");
             raw::raw_exit(1);
         }
+        Err(FramebufferError::UnsupportedFormat(reason)) => {
+            write_stderr("bzdisplayd: unsupported framebuffer pixel format: ");
+            write_stderr(reason);
+            write_stderr("\n");
+            raw::raw_exit(1);
+        }
     };
 
     // --- Step 2: initialise font manager ---
     let mut font_manager = FontManager::new();
 
     // Try to load the preferred console font.
-    let font_id = match font_manager.load_font("JetBrainsMono", FontVariant::default()) {
+    let font_id = match font_manager.load_font(FONT_FAMILY, FontVariant::default()) {
         Ok(font_id) => font_id,
         Err(_) => {
             write_stderr(
@@ -81,27 +89,43 @@ fn main() {
     // --- Step 3: render initial frame ---
     surface.clear();
 
-    let mut renderer = TextRenderer::new(
+    let renderer = TextRenderer::new(
         13.0,
-        Color::WHITE,
-        Color::BLACK,
         8, // left margin (pixels)
         8, // top margin (pixels)
         font_id,
         &mut font_manager,
+        &surface,
+        read_scrollback_screens(),
     );
 
     // --- Step 4: main render loop ---
     //
-    // Read text from stdin line by line and render each line to the
-    // framebuffer.  bzinit wired the write ends of the display pipe to the
-    // stdout/stderr of every service that has `display_output = true`, so
-    // their output arrives here.
-    //
-    // Protocol: raw UTF-8 bytes.  '\n' triggers a new line on screen.
-    // '\r' is ignored (some services may emit CRLF).
-    publish_window_size(renderer.grid_size(&surface));
-    render_loop(font_id, &mut font_manager, &mut surface, &mut renderer);
+    // bzinit wired the two display pipes to the stdout and stderr of every
+    // service that has `display_output = true`, so their output arrives
+    // here, on fd 0 and fd 3.
+    publish_window_size(renderer.grid_size());
+    let mut terminal = Terminal { renderer, font_manager, surface, cursor_enabled: true };
+    render_loop(&mut terminal);
+}
+
+/// `scrollback_screens` from `/system/config/bzdisplayd.conf`, or the
+/// default when the file is missing (`scrollback::screens_from_config`).
+fn read_scrollback_screens() -> usize {
+    let mut text = [0u8; 1024];
+    let mut length = 0;
+    let file = raw::raw_open(CONFIG_PATH.as_ptr(), 0 /* O_RDONLY */, 0);
+    if file >= 0 {
+        while length < text.len() {
+            let count = raw::raw_read(file as i32, text[length..].as_mut_ptr(), text.len() - length);
+            if count <= 0 {
+                break;
+            }
+            length += count as usize;
+        }
+        raw::raw_close(file as i32);
+    }
+    scrollback::screens_from_config(core::str::from_utf8(&text[..length]).unwrap_or(""))
 }
 
 /// Report the text grid to the kernel TTY so TIOCGWINSZ returns what is
@@ -118,34 +142,26 @@ fn publish_window_size((rows, cols): (u32, u32)) {
 }
 
 // ---------------------------------------------------------------------------
-// Render loop
+// The terminal: what every stream draws on
 // ---------------------------------------------------------------------------
 
-/// Read stdin and render UTF-8 text to the framebuffer.
-///
-/// Bytes are accumulated in a 4-byte buffer until a complete UTF-8 codepoint
-/// is formed before passing it to the text renderer.  This correctly handles
-/// multibyte sequences (2–4 bytes) such as accented characters, CJK ideographs,
-/// and emoji.  Invalid sequences are discarded after 4 bytes have accumulated
-/// without forming a valid codepoint — the same behavior as most terminals.
-///
-/// CR (`\r`) bytes are dropped; LF (`\n`) is rendered as a newline.
+struct Terminal {
+    renderer: TextRenderer,
+    font_manager: FontManager,
+    surface: FramebufferSurface,
+    /// `ESC[?25l` / `ESC[?25h`.
+    cursor_enabled: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Streams: the stdout and stderr display pipes
+// ---------------------------------------------------------------------------
+
 /// ANSI escape sequence parser state.
 ///
 /// Recognises the subset of CSI (Control Sequence Introducer) sequences
-/// used by Bazzulto programs (sh, clear, edit):
-///
-///   ESC [ 2 J          — erase entire display (clear screen)
-///   ESC [ H            — cursor home (move to row 1, col 1)
-///   ESC [ <r> ; <c> H  — cursor position (1-based; `f` is a synonym)
-///   ESC [ K            — erase to end of line
-///   ESC [ <n> C / D    — cursor forward / backward
-///   ESC [ 7 m          — inverse video; ESC [ m, ESC [ 0 m, ESC [ 27 m end it
-///   ESC [ ? 25 l / h   — hide / show the cursor
-///   ESC [ ? 1049 h / l — switch to the alternate screen / back to the main one
-///
-/// Any unrecognised sequence is silently discarded once the final byte
-/// (an ASCII letter) is received.
+/// listed in `dispatch_csi`. Any unrecognised sequence is silently
+/// discarded once the final byte (an ASCII letter) is received.
 #[derive(Clone, Copy, PartialEq)]
 enum AnsiState {
     /// Normal text rendering.
@@ -156,94 +172,80 @@ enum AnsiState {
     Csi,
 }
 
-/// Set O_NONBLOCK on a file descriptor via fcntl(fd, F_SETFL, O_NONBLOCK).
-fn set_nonblock(fd: i32) {
-    const F_SETFL: i32 = 4;
-    const O_NONBLOCK: u64 = 0x800;
-    bazzulto_system::raw::raw_fcntl(fd, F_SETFL, O_NONBLOCK);
+/// One display pipe and everything that belongs to its byte stream: the
+/// escape-sequence parser, a partial UTF-8 character, and the SGR state.
+/// Each pipe has its own, so a color set on stdout does not leak into
+/// stderr, and a sequence split across two writes is still understood even
+/// when the other pipe's bytes are drawn in between.
+struct Stream {
+    fd: i32,
+    /// Foreground of text whose program chose none: white on stdout, red
+    /// on stderr (`sgr.rs`, "The stream default").
+    default_foreground: Color,
+    attributes: Attributes,
+    ansi_state: AnsiState,
+    csi_buffer: [u8; 16],
+    csi_length: usize,
+    /// UTF-8 accumulator — holds a partial multibyte sequence between reads.
+    utf8_buffer: [u8; 4],
+    utf8_length: usize,
 }
 
-fn render_loop(
-    font_id: bazzulto_display::font_manager::FontId,
-    font_manager: &mut FontManager,
-    surface: &mut framebuffer::FramebufferSurface,
-    renderer: &mut text_renderer::TextRenderer,
-) -> ! {
-    let mut read_buf = [0u8; 256];
-
-    // UTF-8 accumulator — holds a partial multibyte sequence between reads.
-    let mut utf8_buf = [0u8; 4];
-    let mut utf8_len: usize = 0;
-
-    // ANSI escape sequence parser state.
-    let mut ansi_state = AnsiState::Normal;
-    let mut csi_buf = [0u8; 16];
-    let mut csi_len: usize = 0;
-
-    // Cursor state: `cursor_enabled` follows ESC[?25l/h, `cursor_visible`
-    // is the blink phase, and the cell is only restored when it was drawn.
-    let mut cursor_enabled = true;
-    let mut cursor_visible = true;
-    let mut idle_ticks: u32 = 0;
-    const BLINK_INTERVAL: u32 = 10; // 10 × 50ms = 500ms
-
-    // Set stdin to non-blocking so we can blink the cursor while idle.
-    set_nonblock(0);
-
-    // Draw the initial cursor before entering the loop.
-    renderer.draw_cursor_with_font(font_id, font_manager, surface);
-
-    loop {
-        let bytes_read = raw::raw_read(0, read_buf.as_mut_ptr(), read_buf.len());
-        if bytes_read <= 0 {
-            // No data available — blink the cursor while idle.
-            idle_ticks += 1;
-            if idle_ticks >= BLINK_INTERVAL && cursor_enabled {
-                idle_ticks = 0;
-                cursor_visible = !cursor_visible;
-                if cursor_visible {
-                    renderer.draw_cursor_with_font(font_id, font_manager, surface);
-                } else {
-                    renderer.erase_cursor_with_font(font_id, font_manager, surface);
-                }
-            }
-            let sleep_ts: [u64; 2] = [0, 50_000_000]; // 50ms
-            raw::raw_nanosleep(sleep_ts.as_ptr());
-            continue;
+impl Stream {
+    fn new(fd: i32, default_foreground: Color) -> Stream {
+        Stream {
+            fd,
+            default_foreground,
+            attributes: Attributes::RESET,
+            ansi_state: AnsiState::Normal,
+            csi_buffer: [0; 16],
+            csi_length: 0,
+            utf8_buffer: [0; 4],
+            utf8_length: 0,
         }
+    }
 
-        // Erase the cursor before updating the text so the cursor cell is
-        // restored to its normal appearance before new glyphs are rendered.
-        idle_ticks = 0;
-        if cursor_enabled && cursor_visible {
-            renderer.erase_cursor_with_font(font_id, font_manager, surface);
-        }
-        cursor_visible = true;
+    /// Give the renderer this stream's colors.
+    fn apply_pen(&self, terminal: &mut Terminal) {
+        let (foreground, background) = self.attributes.colors(self.default_foreground);
+        terminal.renderer.set_pen(foreground, background, self.attributes.bold);
+    }
 
-        for &byte in &read_buf[..bytes_read as usize] {
+    /// Draw bytes read from this stream.
+    ///
+    /// Bytes are accumulated in a 4-byte buffer until a complete UTF-8
+    /// codepoint is formed before passing it to the text renderer.  This
+    /// correctly handles multibyte sequences (2–4 bytes) such as accented
+    /// characters, CJK ideographs, and emoji.  Invalid sequences are
+    /// discarded after 4 bytes have accumulated without forming a valid
+    /// codepoint — the same behavior as most terminals.
+    ///
+    /// CR (`\r`) bytes are dropped; LF (`\n`) is rendered as a newline.
+    fn feed(&mut self, bytes: &[u8], terminal: &mut Terminal) {
+        self.apply_pen(terminal);
+        for &byte in bytes {
             // --- ANSI escape sequence state machine ---
-            match ansi_state {
+            match self.ansi_state {
                 AnsiState::Escape => {
                     if byte == b'[' {
-                        ansi_state = AnsiState::Csi;
-                        csi_len = 0;
+                        self.ansi_state = AnsiState::Csi;
+                        self.csi_length = 0;
                         continue;
                     }
                     // Not a CSI sequence — discard the ESC and process
                     // this byte as normal text.
-                    ansi_state = AnsiState::Normal;
-                    // fall through to Normal handling below
+                    self.ansi_state = AnsiState::Normal;
                 }
                 AnsiState::Csi => {
                     // CSI parameter bytes are 0x30–0x3F; intermediate 0x20–0x2F;
                     // final byte is 0x40–0x7E (an ASCII letter or symbol).
-                    if byte >= 0x40 && byte <= 0x7E {
-                        // Final byte — dispatch the sequence.
-                        dispatch_csi(&csi_buf[..csi_len], byte, font_id, font_manager, renderer, surface, &mut cursor_enabled);
-                        ansi_state = AnsiState::Normal;
-                    } else if csi_len < csi_buf.len() {
-                        csi_buf[csi_len] = byte;
-                        csi_len += 1;
+                    if (0x40..=0x7E).contains(&byte) {
+                        let parameters = self.csi_buffer;
+                        self.dispatch_csi(&parameters[..self.csi_length], byte, terminal);
+                        self.ansi_state = AnsiState::Normal;
+                    } else if self.csi_length < self.csi_buffer.len() {
+                        self.csi_buffer[self.csi_length] = byte;
+                        self.csi_length += 1;
                     }
                     // else: overflow — keep consuming until final byte.
                     continue;
@@ -251,13 +253,11 @@ fn render_loop(
                 AnsiState::Normal => {}
             }
 
-            // --- Normal text path ---
-
             // ESC byte starts a potential escape sequence.
             if byte == 0x1B {
                 // Flush any partial UTF-8 sequence before entering escape mode.
-                utf8_len = 0;
-                ansi_state = AnsiState::Escape;
+                self.utf8_length = 0;
+                self.ansi_state = AnsiState::Escape;
                 continue;
             }
 
@@ -268,120 +268,239 @@ fn render_loop(
 
             // If we encounter an ASCII byte while holding a partial sequence,
             // the previous sequence was invalid — discard it and start fresh.
-            if byte < 0x80 && utf8_len > 0 {
-                utf8_len = 0;
+            if byte < 0x80 && self.utf8_length > 0 {
+                self.utf8_length = 0;
             }
 
-            utf8_buf[utf8_len] = byte;
-            utf8_len += 1;
+            self.utf8_buffer[self.utf8_length] = byte;
+            self.utf8_length += 1;
 
-            // Attempt to decode the accumulated bytes as a UTF-8 string.
-            match core::str::from_utf8(&utf8_buf[..utf8_len]) {
+            match core::str::from_utf8(&self.utf8_buffer[..self.utf8_length]) {
                 Ok(text) => {
-                    // Complete codepoint(s) decoded — render and reset buffer.
-                    renderer.draw_str(text, font_id, font_manager, surface);
-                    utf8_len = 0;
+                    terminal.renderer.draw_str(text, &mut terminal.font_manager, &mut terminal.surface);
+                    self.utf8_length = 0;
                 }
-                Err(_) if utf8_len == 4 => {
-                    // Four bytes never formed a valid codepoint — discard.
-                    utf8_len = 0;
-                }
-                Err(_) => {
-                    // Partial sequence — keep accumulating.
-                }
+                // Four bytes never formed a valid codepoint — discard.
+                Err(_) if self.utf8_length == 4 => self.utf8_length = 0,
+                // Partial sequence — keep accumulating.
+                Err(_) => {}
             }
         }
+    }
 
-        // Redraw the cursor at the updated position after rendering is done.
-        if cursor_enabled {
-            renderer.draw_cursor_with_font(font_id, font_manager, surface);
+    /// Dispatch a completed CSI sequence.
+    ///
+    /// `params` contains the parameter bytes between `ESC [` and the final
+    /// byte. `final_byte` is the command character (e.g. `J`, `H`, `K`).
+    ///
+    ///   ESC [ 2 J          — erase entire display (clear screen)
+    ///   ESC [ H            — cursor home (move to row 1, col 1)
+    ///   ESC [ <r> ; <c> H  — cursor position (1-based; `f` is a synonym)
+    ///   ESC [ K            — erase to end of line
+    ///   ESC [ <n> C / D    — cursor forward / backward
+    ///   ESC [ <n> ; ... m  — colors and attributes (`sgr.rs`)
+    ///   ESC [ ? 25 l / h   — hide / show the cursor
+    ///   ESC [ ? 1049 h / l — switch to the alternate screen / back to the main one
+    fn dispatch_csi(&mut self, params: &[u8], final_byte: u8, terminal: &mut Terminal) {
+        let Terminal { renderer, font_manager, surface, cursor_enabled } = terminal;
+        match final_byte {
+            b'J' if params == b"2" => renderer.clear_screen(surface),
+            b'H' | b'f' => {
+                let mut fields = params.split(|&byte| byte == b';');
+                let row = parse_csi_number(fields.next().unwrap_or(b""));
+                let col = parse_csi_number(fields.next().unwrap_or(b""));
+                renderer.move_to(row - 1, col - 1);
+            }
+            b'm' => {
+                self.attributes.apply(params);
+                self.apply_pen(terminal);
+            }
+            b'l' if params == b"?25" => *cursor_enabled = false,
+            b'h' if params == b"?25" => *cursor_enabled = true,
+            // xterm's alternate screen: a full-screen program enters it at
+            // start and leaves it at exit, and the screen it covered comes back.
+            b'h' if params == b"?1049" => renderer.enter_alternate_screen(surface),
+            b'l' if params == b"?1049" => renderer.leave_alternate_screen(font_manager, surface),
+            b'K' => renderer.erase_to_end_of_line(surface),
+            b'C' => renderer.cursor_forward(parse_csi_number(params)),
+            b'D' => renderer.cursor_backward(parse_csi_number(params)),
+            // Unrecognised — silently discard.
+            _ => {}
         }
     }
 }
 
-/// Dispatch a completed CSI sequence.
-///
-/// `params` contains the parameter bytes between `ESC [` and the final byte.
-/// `final_byte` is the command character (e.g. `J`, `H`, `K`).
 /// Parse a CSI numeric parameter (e.g. "12" → 12). Returns 1 for empty params
 /// (ANSI default for movement commands).
 fn parse_csi_number(params: &[u8]) -> u32 {
-    if params.is_empty() { return 1; }
     let mut value: u32 = 0;
     for &byte in params {
-        if byte >= b'0' && byte <= b'9' {
+        if byte.is_ascii_digit() {
             value = value.saturating_mul(10).saturating_add((byte - b'0') as u32);
         }
     }
-    if value == 0 { 1 } else { value }
+    value.max(1)
 }
 
-fn dispatch_csi(
-    params: &[u8],
-    final_byte: u8,
-    font_id: bazzulto_display::font_manager::FontId,
-    font_manager: &mut FontManager,
-    renderer: &mut text_renderer::TextRenderer,
-    surface: &mut framebuffer::FramebufferSurface,
-    cursor_enabled: &mut bool,
-) {
-    match final_byte {
-        // ESC[2J — erase entire display.
-        b'J' if params == b"2" => {
-            renderer.clear_screen(surface);
+// ---------------------------------------------------------------------------
+// Kernel interfaces of the render loop
+// ---------------------------------------------------------------------------
+
+/// Bazzulto ioctl: `[number, unread bytes]` of the oldest write in a pipe
+/// (kernel `systemcalls/terminal.rs`).
+const BZ_PIPE_OLDEST_WRITE: u64 = 0x8010_4201;
+/// Bazzulto ioctl: take the waiting display keys from the terminal.
+const BZ_TIOCGDISPLAYKEYS: u64 = 0x8010_4202;
+/// Display keys (kernel `drivers/tty.rs`, "Display keys").
+const DISPLAY_KEY_PAGE_UP: u8 = 1;
+const DISPLAY_KEY_PAGE_DOWN: u8 = 2;
+
+/// Set O_NONBLOCK on a file descriptor via fcntl(fd, F_SETFL, O_NONBLOCK).
+fn set_nonblock(fd: i32) {
+    const F_SETFL: i32 = 4;
+    const O_NONBLOCK: u64 = 0x800;
+    raw::raw_fcntl(fd, F_SETFL, O_NONBLOCK);
+}
+
+/// `(number, byte count)` of the oldest write waiting in `fd`, or `None`
+/// when it is empty. If the pipe cannot say (not a pipe, an older kernel),
+/// it is simply read last.
+fn oldest_write(fd: i32) -> Option<(u64, usize)> {
+    let mut answer = [0u64; 2];
+    if raw::raw_ioctl(fd, BZ_PIPE_OLDEST_WRITE, answer.as_mut_ptr() as u64) < 0 {
+        return Some((u64::MAX - 1, usize::MAX));
+    }
+    if answer[1] == 0 { None } else { Some((answer[0], answer[1] as usize)) }
+}
+
+// ---------------------------------------------------------------------------
+// Render loop
+// ---------------------------------------------------------------------------
+
+/// Draw what arrives on both display pipes, in the order it was written,
+/// act on the display keys, and blink the cursor while idle.
+///
+/// The pipes are non-blocking and polled every 50 ms. In each round, the
+/// kernel tells which pipe holds the oldest write (`oldest_write`), and
+/// that write is read and drawn before any newer one, so stdout and stderr
+/// interleave on screen exactly as the programs wrote them.
+fn render_loop(terminal: &mut Terminal) -> ! {
+    let mut streams = [Stream::new(OUTPUT_FD, DEFAULT_FOREGROUND), Stream::new(ERROR_OUTPUT_FD, STDERR_FOREGROUND)];
+    let mut read_buffer = [0u8; 256];
+
+    // `cursor_visible` is the blink phase; the cell is only restored when
+    // it was drawn.
+    let mut cursor_visible = true;
+    let mut idle_ticks: u32 = 0;
+    const BLINK_INTERVAL: u32 = 10; // 10 × 50ms = 500ms
+
+    for stream in &streams {
+        set_nonblock(stream.fd);
+    }
+    // The display keys come through the terminal; without it there are
+    // none, and scrollback is never shown.
+    let keyboard = raw::raw_open(b"/dev/tty\0".as_ptr(), 0, 0) as i32;
+
+    terminal.renderer.draw_cursor(&mut terminal.font_manager, &mut terminal.surface);
+
+    loop {
+        let mut drew = false;
+
+        // --- Display keys: Shift-PgUp / Shift-PgDn, any other key ---
+        let mut keys = [0u8; 16];
+        let key_count = if keyboard >= 0 {
+            raw::raw_ioctl(keyboard, BZ_TIOCGDISPLAYKEYS, keys.as_mut_ptr() as u64).max(0) as usize
+        } else {
+            0
+        };
+        for &key in &keys[..key_count] {
+            let Terminal { renderer, font_manager, surface, .. } = terminal;
+            if renderer.is_live() && cursor_visible {
+                renderer.erase_cursor(font_manager, surface);
+            }
+            match key {
+                DISPLAY_KEY_PAGE_UP => renderer.page_up(font_manager, surface),
+                DISPLAY_KEY_PAGE_DOWN => renderer.page_down(font_manager, surface),
+                _ => renderer.return_to_live(font_manager, surface),
+            }
+            drew = true;
         }
-        // ESC[H — cursor home; ESC[<row>;<col>H — cursor position.
-        b'H' | b'f' => {
-            let mut fields = params.split(|&byte| byte == b';');
-            let row = parse_csi_number(fields.next().unwrap_or(b""));
-            let col = parse_csi_number(fields.next().unwrap_or(b""));
-            renderer.move_to(row - 1, col - 1, surface);
-        }
-        // ESC[<n>;...m — select graphic rendition: only inverse video.
-        b'm' => {
-            for field in params.split(|&byte| byte == b';') {
-                match field {
-                    b"7" => renderer.set_inverse(true),
-                    b"" | b"0" | b"27" => renderer.set_inverse(false),
-                    _ => {}
+
+        // --- Output, oldest write first ---
+        let mut exhausted = [false; 2];
+        loop {
+            let mut next: Option<(usize, u64, usize)> = None;
+            for (index, stream) in streams.iter().enumerate() {
+                if exhausted[index] {
+                    continue;
+                }
+                match oldest_write(stream.fd) {
+                    Some((number, count)) if next.map_or(true, |(_, oldest, _)| number < oldest) => {
+                        next = Some((index, number, count));
+                    }
+                    Some(_) => {}
+                    None => exhausted[index] = true,
                 }
             }
+            let Some((index, _, count)) = next else { break };
+            let length = count.min(read_buffer.len());
+            let bytes_read = raw::raw_read(streams[index].fd, read_buffer.as_mut_ptr(), length);
+            if bytes_read <= 0 {
+                exhausted[index] = true;
+                continue;
+            }
+            // New output brings the view back to the live screen (a full
+            // repaint, which also removes the cursor), or else the cursor
+            // is taken off its cell before the text changes.
+            let Terminal { renderer, font_manager, surface, cursor_enabled } = terminal;
+            if !renderer.is_live() {
+                renderer.return_to_live(font_manager, surface);
+            } else if !drew && *cursor_enabled && cursor_visible {
+                renderer.erase_cursor(font_manager, surface);
+            }
+            drew = true;
+            streams[index].feed(&read_buffer[..bytes_read as usize], terminal);
         }
-        // ESC[?25l / ESC[?25h — hide / show the cursor.
-        b'l' if params == b"?25" => *cursor_enabled = false,
-        b'h' if params == b"?25" => *cursor_enabled = true,
-        // ESC[?1049h / ESC[?1049l — alternate screen (xterm). A full-screen
-        // program enters it at start and leaves it at exit, and the screen
-        // it covered comes back.
-        b'h' if params == b"?1049" => renderer.enter_alternate_screen(surface),
-        b'l' if params == b"?1049" => renderer.leave_alternate_screen(font_id, font_manager, surface),
-        // ESC[K — erase from cursor to end of line.
-        b'K' => {
-            renderer.erase_to_end_of_line(surface);
+
+        let Terminal { renderer, font_manager, surface, cursor_enabled } = terminal;
+        if drew {
+            // Redraw the cursor at the updated position.
+            idle_ticks = 0;
+            cursor_visible = true;
+            if *cursor_enabled {
+                renderer.draw_cursor(font_manager, surface);
+            }
+            continue;
         }
-        // ESC[<n>C — cursor forward (right) by n columns.
-        b'C' => {
-            let count = parse_csi_number(params);
-            renderer.cursor_forward(count, surface);
+
+        // Nothing arrived — blink the cursor while idle.
+        idle_ticks += 1;
+        if idle_ticks >= BLINK_INTERVAL && *cursor_enabled {
+            idle_ticks = 0;
+            cursor_visible = !cursor_visible;
+            if cursor_visible {
+                renderer.draw_cursor(font_manager, surface);
+            } else {
+                renderer.erase_cursor(font_manager, surface);
+            }
         }
-        // ESC[<n>D — cursor backward (left) by n columns.
-        b'D' => {
-            let count = parse_csi_number(params);
-            renderer.cursor_backward(count);
-        }
-        // Unrecognised — silently discard.
-        _ => {}
+        let sleep_ts: [u64; 2] = [0, 50_000_000]; // 50ms
+        raw::raw_nanosleep(sleep_ts.as_ptr());
     }
 }
 
-/// Called when no font is available.  Drains stdin so the pipe does not fill
-/// up and block writers, but produces no visual output.
+/// Called when no font is available.  Drains both display pipes so they do
+/// not fill up and block writers, but produces no visual output.
 fn render_loop_no_font() -> ! {
     let mut buffer = [0u8; 256];
+    set_nonblock(OUTPUT_FD);
+    set_nonblock(ERROR_OUTPUT_FD);
     loop {
-        let result = raw::raw_read(0, buffer.as_mut_ptr(), buffer.len());
-        if result <= 0 {
-            raw::raw_yield();
+        let output = raw::raw_read(OUTPUT_FD, buffer.as_mut_ptr(), buffer.len());
+        let error_output = raw::raw_read(ERROR_OUTPUT_FD, buffer.as_mut_ptr(), buffer.len());
+        if output <= 0 && error_output <= 0 {
+            let sleep_ts: [u64; 2] = [0, 50_000_000]; // 50ms
+            raw::raw_nanosleep(sleep_ts.as_ptr());
         }
     }
 }

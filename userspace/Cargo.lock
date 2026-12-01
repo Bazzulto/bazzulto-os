@@ -83,6 +83,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bzdisplayd-tests"
+version = "0.1.0"
+
+[[package]]
 name = "bzinit"
 version = "0.1.0"
 dependencies = [

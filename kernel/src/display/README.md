@@ -31,6 +31,7 @@ sequenceDiagram
 ```
 
 The three colour words pack `(mask_size << 8) | mask_shift`.
+`bzdisplayd` uses all of it: bits per pixel and each channel's size and shift decide how it packs a pixel (`userspace/system/bzdisplayd/src/pixel_format.rs`).
 The module calls nothing.
 
 ## Contracts

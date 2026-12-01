@@ -278,6 +278,18 @@ unsafe fn handle_key_event(state: &mut KeyboardState, keycode: u16, event_value:
         return;
     }
 
+    // Shift-PgUp / Shift-PgDn scroll bzdisplayd's scrollback. They go to
+    // the display server, never to the foreground program (tty.rs,
+    // "Display keys").
+    if state.shift_held && (keycode == 104 || keycode == 109) {
+        crate::drivers::tty::tty_receive_display_key(if keycode == 104 {
+            crate::drivers::tty::DISPLAY_KEY_PAGE_UP
+        } else {
+            crate::drivers::tty::DISPLAY_KEY_PAGE_DOWN
+        });
+        return;
+    }
+
     // Arrow keys and special keys → the CSI sequences an xterm sends.
     // These keycodes fall outside the ASCII keymap and must be handled
     // separately.

@@ -1,0 +1,18 @@
+[package]
+name    = "bzdisplayd-tests"
+version = "0.1.0"
+edition = "2021"
+
+# No dependencies: the tests include bzdisplayd's pure sources via #[path].
+
+[[test]]
+name = "sgr"
+path = "tests/sgr.rs"
+
+[[test]]
+name = "scrollback"
+path = "tests/scrollback.rs"
+
+[[test]]
+name = "pixel_format"
+path = "tests/pixel_format.rs"

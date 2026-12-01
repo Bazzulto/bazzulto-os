@@ -20,6 +20,16 @@ use super::*;
 ///   TIOCGPGRP / TIOCSPGRP (0x540F / 0x5410) — get / set the foreground
 ///     process group through a `pid_t *` (musl's tcgetpgrp / tcsetpgrp).
 ///
+/// Bazzulto's own requests, in the ioctl group 'B' (0x42), encoded like
+/// Linux `_IOR('B', n, type)` so they cannot collide with a Linux request
+/// musl might make:
+///   BZ_PIPE_OLDEST_WRITE (0x80104201) — on a pipe read end: write
+///     `[u64 number, u64 unread bytes]` of the oldest write still in the
+///     pipe (`[u64::MAX, 0]` when empty), `PipeBuffer::oldest_unread_write`.
+///   BZ_TIOCGDISPLAYKEYS (0x80104202) — on the terminal, `CAP_DISPLAY`
+///     only: move up to 16 waiting display keys into a `u8[16]` and return
+///     how many (`drivers::tty::tty_take_display_keys`).
+///
 /// Reference: Linux include/uapi/asm-generic/ioctls.h.
 const TIOCGWINSZ: u64 = 0x5413;
 
@@ -39,6 +49,11 @@ const TIOCSPTLCK: u64 = 0x40045431;
 /// Reference: Linux include/uapi/asm-generic/ioctls.h.
 const TIOCGPGRP: u64 = 0x540F;
 const TIOCSPGRP: u64 = 0x5410;
+
+/// `_IOR('B', 1, u64[2])`: (2 << 30) | (16 << 16) | ('B' << 8) | 1.
+const BZ_PIPE_OLDEST_WRITE: u64 = 0x8010_4201;
+/// `_IOR('B', 2, u8[16])`: (2 << 30) | (16 << 16) | ('B' << 8) | 2.
+const BZ_TIOCGDISPLAYKEYS: u64 = 0x8010_4202;
 
 pub(super) unsafe fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
     match request {
@@ -92,6 +107,38 @@ pub(super) unsafe fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
         TIOCSPGRP => {
             match get_user(arg as *const i32) {
                 Ok(group) => super::scheduler::sys_tcsetpgrp(fd, group),
+                Err(error) => error,
+            }
+        }
+        BZ_PIPE_OLDEST_WRITE => {
+            let oldest = match current_file(fd).as_deref() {
+                Some(crate::fs::vfs::FileDescriptor::Pipe(handle))
+                    if handle.end() == crate::fs::pipe::PipeEnd::ReadEnd =>
+                    handle.buffer_mut().oldest_unread_write(),
+                Some(_) => return ENOTTY,
+                None => return EBADF,
+            };
+            match put_user(arg as *mut [u64; 2], [oldest.0, oldest.1 as u64]) {
+                Ok(()) => 0,
+                Err(error) => error,
+            }
+        }
+        BZ_TIOCGDISPLAYKEYS => {
+            let check = terminal_check(fd);
+            if check != 0 {
+                return check;
+            }
+            let authorized = crate::scheduler::with_scheduler(|scheduler| {
+                scheduler.current_process()
+                    .is_some_and(|process| process.capabilities & crate::process::CAP_DISPLAY != 0)
+            });
+            if !authorized {
+                return EPERM;
+            }
+            let mut keys = [0u8; 16];
+            let count = crate::drivers::tty::tty_take_display_keys(&mut keys);
+            match put_user(arg as *mut [u8; 16], keys) {
+                Ok(()) => count as i64,
                 Err(error) => error,
             }
         }

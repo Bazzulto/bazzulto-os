@@ -211,10 +211,22 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   that runs by its path after `vfs_resolve_with_path` (links, `.` and `..`
   resolved), never by the text the caller passed.
 - **Display escape sequences**: `bzdisplayd` handles only `ESC[2J`,
-  `ESC[H`, `ESC[<row>;<col>H`, `ESC[K`, `ESC[<n>C`/`D`, `ESC[7m`/`ESC[m`,
-  `ESC[?25l`/`h` and `ESC[?1049h`/`l` (alternate screen: `h` saves the
-  text grid and cursor and shows a blank screen, `l` brings them back),
-  wraps lines like a VT100 (deferred), and drops everything else. A
+  `ESC[H`, `ESC[<row>;<col>H`, `ESC[K`, `ESC[<n>C`/`D`, SGR `ESC[...m`
+  (`0`, `1`/`22` bold, `7`/`27` inverse, `30`-`37`/`90`-`97`/`39`
+  foreground, `40`-`47`/`100`-`107`/`49` background, combined with `;`,
+  xterm's 16-color palette), `ESC[?25l`/`h` and `ESC[?1049h`/`l`
+  (alternate screen: `h` saves the text grid and cursor and shows a blank
+  screen, `l` brings them back), wraps lines like a VT100 (deferred), and
+  drops everything else. `tput` emits only these. stdout and stderr reach
+  it on two pipes (its fd 0 and fd 3), drawn in write order (the kernel
+  numbers pipe writes, ioctl `BZ_PIPE_OLDEST_WRITE`); stderr text is red
+  until its program sets a foreground, so interactive `sh` writes
+  `ESC[39m` before its prompt and `ESC[m` after the line is read.
+  Shift-PgUp/PgDn never reach programs: the keyboard driver hands them to
+  `tty_receive_display_key` for bzdisplayd's scrollback
+  (`BZ_TIOCGDISPLAYKEYS`, `CAP_DISPLAY` only), which holds
+  `scrollback_screens` (`/system/config/bzdisplayd.conf`, default 10)
+  screens of history and none on the alternate screen. A
   full-screen program (`edit`, `less`) enters the alternate screen at start
   and leaves it on every exit path, panic and SIGHUP/SIGINT/SIGQUIT/SIGTERM
   included; after a foreground job dies of any signal, `sh` restores the

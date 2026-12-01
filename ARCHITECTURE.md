@@ -77,7 +77,7 @@ Each folder below has its own README with a "Start reading here" list.
 
 The kernel starts exactly one program, [`bzinit`](userspace/system/bzinit/README.md), as PID 1.
 `bzinit` reads the service files in [`userspace/config/services/`](userspace/config/services/) (installed at `/system/config/services`) and starts the rest:
-[`bzdisplayd`](userspace/system/bzdisplayd/README.md) draws text on the framebuffer, and
+[`bzdisplayd`](userspace/system/bzdisplayd/README.md) draws the terminal on the framebuffer (16 colors, stderr in red, scrollback), and
 [`permissiond`](userspace/system/permissiond/README.md) answers Binary Permission Model prompts.
 [`bzctl`](userspace/system/bzctl/README.md) shows, starts, stops and restarts services and prints their logs, and [`bzpermctl`](userspace/system/bzpermctl/README.md) manages permission policy records.
 
@@ -87,7 +87,7 @@ The kernel starts exactly one program, [`bzinit`](userspace/system/bzinit/README
 [`coreutils`](userspace/programs/coreutils/README.md) provides the standard commands (`ls`, `cat`, ...).
 [`edit`](userspace/programs/edit/README.md) is a full-screen text editor.
 [`accounts`](userspace/programs/accounts/README.md) provides `passwd` (setuid root), `useradd` and `groups`.
-`sh-tests`, `coreutils-tests` and `accounts-tests` are host-side unit tests for `sh`, `coreutils` and `accounts`.
+`sh-tests`, `coreutils-tests`, `accounts-tests` and `bzdisplayd-tests` are host-side unit tests for `sh`, `coreutils`, `accounts` and the pure parts of `bzdisplayd`.
 
 ## Layer 6: build and test tooling
 

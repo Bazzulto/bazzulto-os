@@ -20,6 +20,10 @@ BOOT_TIMEOUT = 120
 COMMAND_TIMEOUT = 60
 MARKER = "E-N-D"
 STEP_MARKER = "S-T-E-P"
+# bzdisplayd's text grid: top margin and line height in pixels
+# (userspace/system/bzdisplayd/src/main.rs, text_renderer.rs).
+TEXT_TOP = 8
+LINE_HEIGHT = 16
 
 # (name, command, expected exit status, substrings expected on stdout, options)
 # options: "yes" / "no" / "always" answer the Binary Permission Model prompt,
@@ -43,6 +47,185 @@ STEP_MARKER = "S-T-E-P"
 #          "reboot" types the first line, waits for the machine to boot
 #              again and then types the second line,
 #          "known-failure" reports the case without failing the run.
+
+# ---------------------------------------------------------------------------
+# Screen cases: bzdisplayd's colors and scrollback, checked on screendumps.
+# Each takes the guest and returns an error text or None.
+# ---------------------------------------------------------------------------
+
+# Palette colors (userspace/system/bzdisplayd/src/sgr.rs PALETTE).
+RED, GREEN, BRIGHT_BLUE, BRIGHT_YELLOW = (205, 0, 0), (0, 205, 0), (92, 92, 255), (255, 255, 0)
+
+
+def pixels_of(screen):
+    width, height, data = screen
+    return [tuple(data[i:i + 3]) for i in range(0, width * height * 3, 3)]
+
+
+def has_color(screen, color):
+    return color in set(pixels_of(screen))
+
+
+def is_reddish(pixel):
+    """A glyph pixel of red text: red blended over black keeps g = b = 0."""
+    r, g, b = pixel
+    return r >= 60 and g == 0 and b == 0
+
+
+def is_greenish(pixel):
+    r, g, b = pixel
+    return g >= 60 and r == 0 and b == 0
+
+
+def is_bluish(pixel):
+    r, g, b = pixel
+    return b >= 60 and r == 0 and g == 0
+
+
+def row_kinds(screen, tests):
+    """For each text row, the names of the `tests` (name -> predicate) that
+    some pixel of the row passes."""
+    width, height, data = screen
+    kinds = []
+    for top in range(TEXT_TOP, height - LINE_HEIGHT + 1, LINE_HEIGHT):
+        band = (tuple(data[i:i + 3]) for i in range(top * width * 3, (top + LINE_HEIGHT) * width * 3, 3))
+        found = set()
+        for pixel in band:
+            for name, test in tests.items():
+                if name not in found and test(pixel):
+                    found.add(name)
+        kinds.append(found)
+    return kinds
+
+
+def top_half(screen):
+    """The upper half of the screen: far from the prompt's blinking cursor."""
+    width, height, data = screen
+    return data[:(height // 2) * width * 3]
+
+
+# Prints a line on a red background, then exactly one screen of lines:
+# after the end marker and the prompt, the red line is just above the
+# live screen, inside the first page of scrollback.
+SCROLLBACK_SETUP = "clear; r=$(stty size | cut -d' ' -f1); printf '\\033[41mtop\\033[m\\n'; seq $r"
+
+
+def settled_screen(guest, done, timeout=8):
+    """A screendump once `done(screen)` holds, or the last one after
+    `timeout` seconds. The end marker reaches the serial log when it is
+    written, before bzdisplayd has drawn it (and the bold face is loaded
+    the first time bold text is drawn)."""
+    deadline = time.time() + timeout
+    while True:
+        screen = guest.screendump()
+        if screen is not None and (done(screen) or time.time() > deadline):
+            return screen
+        if screen is None and time.time() > deadline:
+            return None
+
+
+def press_and_wait(guest, key):
+    """Press a key and give bzdisplayd time to repaint (it polls every
+    50 ms; a full repaint draws every cell)."""
+    guest.press(key)
+    time.sleep(1)
+
+
+def check_scrollback(guest):
+    error = run_case(guest, SCROLLBACK_SETUP, 0, [], ())
+    if error:
+        return error
+    time.sleep(1)
+    live = guest.screendump()
+    if live is None or has_color(live, RED):
+        return "the red line is still on the live screen"
+    press_and_wait(guest, "shift-pgup")
+    back = guest.screendump()
+    if back is None or not has_color(back, RED):
+        return "Shift-PgUp did not show the earlier lines"
+    press_and_wait(guest, "shift-pgdn")
+    if has_color(guest.screendump(), RED):
+        return "Shift-PgDn did not show the later lines"
+    press_and_wait(guest, "shift-pgup")
+    if not has_color(guest.screendump(), RED):
+        return "the second Shift-PgUp did not show the earlier lines"
+    # Any other key goes back to the bottom; Backspace at an empty prompt
+    # changes nothing else.
+    press_and_wait(guest, "backspace")
+    after = guest.screendump()
+    if after is None or top_half(after) != top_half(live):
+        return "a key did not bring back the live screen"
+    return None
+
+
+def check_scrollback_off_in_alternate_screen(guest):
+    error = run_case(guest, SCROLLBACK_SETUP, 0, [], ())
+    if error:
+        return error
+    guest.mark()
+    guest.type(f"tput smcup; echo on-the-alternate-screen; sleep 5; tput rmcup; echo {MARKER} $?")
+    if not guest.wait_for("on-the-alternate-screen", COMMAND_TIMEOUT):
+        return "no output on the alternate screen"
+    press_and_wait(guest, "shift-pgup")
+    if has_color(guest.screendump(), RED):
+        return "Shift-PgUp showed the scrollback on the alternate screen"
+    if not guest.wait_for(MARKER + r" (\d+)", COMMAND_TIMEOUT):
+        return "timeout"
+    # Back on the main screen, its history is still there.
+    press_and_wait(guest, "shift-pgup")
+    found = has_color(guest.screendump(), RED)
+    press_and_wait(guest, "backspace")
+    return None if found else "the main screen lost its scrollback"
+
+
+def check_sgr_colors(guest):
+    command = "clear; printf '\\033[41m R \\033[42m G \\033[104m B \\033[m\\n\\033[1;93mYYYY\\033[m\\n'"
+    error = run_case(guest, command, 0, [], ())
+    if error:
+        return error
+    wanted = (RED, GREEN, BRIGHT_BLUE, BRIGHT_YELLOW)
+    screen = settled_screen(guest, lambda screen: set(wanted) <= set(pixels_of(screen)))
+    if screen is None:
+        return "no screendump"
+    colors = set(pixels_of(screen))
+    missing = [name for name, color in (("41 red", RED), ("42 green", GREEN), ("104 bright blue", BRIGHT_BLUE),
+                                         ("1;93 bright yellow", BRIGHT_YELLOW)) if color not in colors]
+    return f"colors not on screen: {missing}" if missing else None
+
+
+def check_stderr_red(guest):
+    error = run_case(guest, "clear; ls /no-such-file-for-red; true", 0, [], ())
+    if error:
+        return error
+    count = lambda screen: sum(1 for pixel in pixels_of(screen) if is_reddish(pixel))
+    red = count(settled_screen(guest, lambda screen: count(screen) > 20))
+    return None if red > 20 else f"stderr text is not red ({red} red pixels)"
+
+
+def check_stderr_explicit_color(guest):
+    error = run_case(guest, "clear; printf '\\033[32mgreen-on-stderr\\033[m\\n' >&2", 0, [], ())
+    if error:
+        return error
+    pixels = pixels_of(settled_screen(guest, lambda screen: any(is_greenish(pixel) for pixel in pixels_of(screen))))
+    red = sum(1 for pixel in pixels if is_reddish(pixel))
+    green = sum(1 for pixel in pixels if is_greenish(pixel))
+    return None if red == 0 and green > 20 else f"explicit color on stderr: {green} green and {red} red pixels"
+
+
+def check_stdout_stderr_order(guest):
+    # Three lines from one process, without a pause: green on stdout, red
+    # on stderr, blue on stdout. They must appear in that order.
+    command = "clear; printf '\\033[32mfirst\\033[m\\n'; echo second >&2; printf '\\033[34mthird\\033[m\\n'"
+    error = run_case(guest, command, 0, [], ())
+    if error:
+        return error
+    screen = settled_screen(guest, lambda screen: any(is_bluish(pixel) for pixel in pixels_of(screen)))
+    kinds = row_kinds(screen, {"red": is_reddish, "green": is_greenish, "blue": is_bluish})
+    colored = [kind for kind in kinds if kind]
+    expected = [{"green"}, {"red"}, {"blue"}]
+    return None if colored == expected else f"rows in the wrong order: {colored}"
+
+
 CASES = [
     ("sh: sequence",          "echo alpha; echo beta", 0, ["alpha", "beta"], ()),
     ("sh: command subst",     "echo al$(echo pha)", 0, ["alpha"], ()),
@@ -452,6 +635,25 @@ CASES = [
     ("accounts: a failed useradd changes nothing",
      "printf 'mkdir /system/config/passwd.new\\ncksum /system/config/group /system/config/shadow /system/config/passwd > /data/temp/acc_before\\nuseradd -G user hank 2> /data/temp/acc_h\\necho h$?\\ncat /data/temp/acc_h\\ncksum /system/config/group /system/config/shadow /system/config/passwd > /data/temp/acc_after\\nrmdir /system/config/passwd.new\\n' | su; diff /data/temp/acc_before /data/temp/acc_after && echo unchanged; ls -d /home/hank 2> /dev/null || echo no-home; [ -e /run/accounts.lock ] || echo no-lock",
      0, ["user 'hank' not added", "h1", "unchanged", "no-home", "no-lock"], ("keys:system<ret>",)),
+    # bzdisplayd: colors, stderr in red, scrollback, tput. The screen cases
+    # are functions: they type commands and compare screendumps.
+    ("display: SGR colors", check_sgr_colors, 0, [], ()),
+    ("display: stderr is red", check_stderr_red, 0, [], ()),
+    ("display: an explicit color on stderr wins", check_stderr_explicit_color, 0, [], ()),
+    ("display: stdout and stderr in write order", check_stdout_stderr_order, 0, [], ()),
+    ("display: Shift-PgUp shows the scrollback, a key returns", check_scrollback, 0, [], ()),
+    ("display: no scrollback on the alternate screen", check_scrollback_off_in_alternate_screen, 0, [], ()),
+    # Shift-PgUp/PgDn go to bzdisplayd, never to the program reading keys.
+    ("display: Shift-PgUp is not delivered to the program", 'read -r x; echo "got[$x]"', 0, ["got[abc]"],
+     ("keys:<shift-pgup><shift-pgdn>abc<ret>",)),
+    ("tput: cols and lines match stty size", '[ "$(tput lines) $(tput cols)" = "$(stty size)" ] && echo tput-size-ok', 0, ["tput-size-ok"], ()),
+    ("tput: escape sequences",
+     "for c in 'setaf 1' 'setaf 9' 'setab 4' 'setab 12' 'cup 2 3' bold sgr0 el civis cnorm smcup rmcup clear; do tput $c | od -An -c; done",
+     0, ["033   [   3   1   m", "033   [   9   1   m", "033   [   4   4   m", "033   [   1   0   4   m",
+         "033   [   3   ;   4   H", "033   [   1   m", "033   [   m", "033   [   K", "033   [   ?   2   5   l",
+         "033   [   ?   2   5   h", "033   [   ?   1   0   4   9   h", "033   [   ?   1   0   4   9   l",
+         "033   [   H 033   [   2   J"], ()),
+    ("tput: errors", "tput setaf 16; echo a$?; tput nosuch; echo b$?; tput cup 1; echo c$?", 0, ["a2", "b4", "c2"], ()),
     ("sh: alive after tests", "echo still-alive", 0, ["still-alive"], ()),
     # Runs last before the reboot, so the high-water marks cover the whole suite; 48 KiB keeps
     # a quarter of the 64 KiB stacks as margin.
@@ -575,8 +777,8 @@ class Guest:
             time.sleep(0.2)
         return False
 
-    def first_text_row(self):
-        """Pixels of the first text row of the display, from a screendump."""
+    def screendump(self):
+        """The display as (width, height, RGB bytes), from a QEMU screendump."""
         path = os.path.join(self.directory, "screen.ppm")
         if os.path.exists(path):
             os.remove(path)
@@ -595,9 +797,17 @@ class Guest:
                 width, height = int(fields[1]), int(fields[2])
                 pixels = fields[4]
                 if len(pixels) >= width * height * 3:
-                    # bzdisplayd: 8-pixel top margin, 16-pixel lines.
-                    return pixels[8 * width * 3:24 * width * 3]
+                    return width, height, pixels[:width * height * 3]
         return None
+
+    def first_text_row(self):
+        """Pixels of the first text row of the display, from a screendump."""
+        screen = self.screendump()
+        if screen is None:
+            return None
+        width, _, pixels = screen
+        # bzdisplayd: 8-pixel top margin, 16-pixel lines.
+        return pixels[TEXT_TOP * width * 3:(TEXT_TOP + LINE_HEIGHT) * width * 3]
 
     def stop(self):
         self.process.terminate()
@@ -626,6 +836,8 @@ def press_keys(guest, keys):
 
 
 def run_case(guest, command, expected_status, expected_output, options):
+    if callable(command):
+        return command(guest)
     guest.mark()
     screen_before = None
     control = {"interrupt": "ctrl-c", "suspend": "ctrl-z", "end-of-file": "ctrl-d"}

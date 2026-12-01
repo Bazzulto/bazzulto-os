@@ -52,6 +52,14 @@ Ctrl-D in cooked mode hands over what was typed without a newline; on an empty l
 The **echo pipe** exists because the terminal on screen is drawn by `bzdisplayd`, not by the kernel.
 `sys_read` (`kernel/src/systemcalls/io.rs`) checks whether the reader's fd 1 is the write end of a pipe; if so it registers that pipe with `tty_set_echo_sink` for the duration of the read, so echoed characters reach the display.
 
+## Display keys
+
+`bzdisplayd` keeps the terminal's scrollback but does not read the keyboard, so the TTY passes it the keys it needs (`tty.rs` "Display keys"):
+
+- The virtio keyboard driver (`keyboard_virtio.rs` `handle_key_event`) hands Shift-PgUp and Shift-PgDn to `tty_receive_display_key` and returns: they never enter the line buffer, so the foreground program never sees them.
+- `tty_receive_char` notes every other input byte, keyboard or serial, as `DISPLAY_KEY_OTHER` (several bytes in a row count once, so an arrow key's `ESC [ A` is one note).
+- Up to 16 notes wait in `TtyState::display_keys`; later ones are dropped. `tty_take_display_keys` hands them out, through the Bazzulto ioctl `BZ_TIOCGDISPLAYKEYS`, only to a process holding `CAP_DISPLAY` ([syscall ABI spec](../../../docs/specs/syscall-abi.md), "Bazzulto ioctl requests").
+
 ## Job control hooks
 
 The terminal belongs to one process group, set with `tcsetpgrp` (`TIOCSPGRP` in `sys_ioctl`, `kernel/src/systemcalls/terminal.rs`).
@@ -91,7 +99,7 @@ Each pair is two ring buffers: master writes go to `master_to_slave`, slave writ
 
 | File | Role |
 |---|---|
-| `tty.rs` | Line discipline, cooked/raw mode, termios, window size, echo sink, foreground signals. |
+| `tty.rs` | Line discipline, cooked/raw mode, termios, window size, echo sink, display keys, foreground signals. |
 | `pty.rs` | PTY pair table, `PtyMasterInode`, `PtySlaveInode`. |
 | `console.rs` | Framebuffer text console with an 8x8 font and ANSI subset; panic screen. |
 | `uart.rs` | PL011 transmit (`putc`, `puts`, `put_hex`), base address, and the receive interrupt (`enable_receive_interrupt`, `receive_interrupt`). |

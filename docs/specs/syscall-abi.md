@@ -290,6 +290,18 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 178 | `RENAMEAT2` | `sys_rename` (flags in x4) | yes |
 | 179 | `EPOLL_PWAIT` | `sys_epoll_wait` (signal mask in x4, x5) | yes |
 
+## Bazzulto ioctl requests
+
+`ioctl` (slot 60) takes Linux request numbers for the terminal (`TIOCGWINSZ`, `TIOCSPGRP`, ...). Bazzulto adds two of its own in the ioctl group `'B'` (0x42), encoded like Linux `_IOR('B', n, type)`: `(2 << 30) | (sizeof(type) << 16) | ('B' << 8) | n`. Both are in `kernel/src/systemcalls/terminal.rs` `sys_ioctl`; `bzdisplayd` is their only user.
+
+| Request | Value | On | Argument | Returns |
+|---|---|---|---|---|
+| `BZ_PIPE_OLDEST_WRITE` | `0x80104201` | a pipe read end | `u64[2]` written: number and unread byte count of the oldest write still in the pipe, `[u64::MAX, 0]` when empty | 0; `ENOTTY` on another kind of descriptor; `EBADF` |
+| `BZ_TIOCGDISPLAYKEYS` | `0x80104202` | the terminal (`/dev/tty`) | `u8[16]` written: waiting display keys, oldest first (1 Shift-PgUp, 2 Shift-PgDn, 3 any other key) | how many keys; `EPERM` without `CAP_DISPLAY`; `ENOTTY` |
+
+- Write numbers come from one counter shared by every pipe (`kernel/src/fs/pipe.rs` `WRITE_SEQUENCE`), so the numbers of two pipes compare: the lower one was written first. A pipe numbers its last 32 unread writes separately; beyond that, new writes join the newest record.
+- Display keys are explained in `kernel/src/drivers/README.md` and the bzdisplayd README ("Scrollback").
+
 ## Limitations
 
 - Limitation: the header comment of `kernel/src/systemcalls/mod.rs` still says "x8 = syscall number"; the number is the SVC immediate (above). This spec and `numbers` are the reference.

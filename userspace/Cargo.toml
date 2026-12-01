@@ -15,6 +15,7 @@ members = [
     "system/permissiond",
     "system/bzpermctl",
     "system/bzinit-tests",
+    "system/bzdisplayd-tests",
 
     # User programs — shell and POSIX utilities
     "programs/sh",

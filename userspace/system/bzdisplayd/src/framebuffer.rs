@@ -6,18 +6,20 @@
 //!
 //! # Pixel format
 //!
-//! The Limine framebuffer is always 32 bpp.  The actual channel order varies
-//! by platform (BGRX on most x86/AArch64 UEFI; RGBX on some).  The surface
-//! reads the mask fields from the syscall response and packs pixels correctly
-//! regardless of channel order.
+//! Nothing about the pixel is assumed: bits per pixel (16, 24 or 32) and
+//! the size and position of each channel come from the kernel, which
+//! passes on what Limine reported. `PixelFormat` (`pixel_format.rs`)
+//! checks them and packs colors; an unsupported layout makes `open` fail
+//! with `FramebufferError::UnsupportedFormat` and a reason.
 //!
 //! # Stride
 //!
-//! `stride` (bytes per row) may be greater than `width × 4` due to hardware
-//! alignment requirements.  Always compute row offsets as `y × stride`, not
-//! `y × width × 4`.
+//! `stride` (bytes per row) may be greater than `width × bytes per pixel`
+//! due to hardware alignment requirements.  Always compute row offsets as
+//! `y × stride`.
 
 use bazzulto_system::raw;
+use crate::pixel_format::{Channel, PixelFormat};
 
 // ---------------------------------------------------------------------------
 // FramebufferSurface
@@ -25,16 +27,13 @@ use bazzulto_system::raw;
 
 /// Userspace representation of the boot-time framebuffer.
 pub struct FramebufferSurface {
-    /// Pointer to the first pixel of the framebuffer (user virtual address).
-    base:   *mut u32,
+    /// First byte of the framebuffer (user virtual address).
+    base:   *mut u8,
     pub width:  u32,
     pub height: u32,
-    /// Row stride in u32 units (stride_bytes / 4).
-    stride_words: u32,
-    /// Bit shift for each channel within a 32-bit pixel word.
-    red_shift:   u32,
-    green_shift: u32,
-    blue_shift:  u32,
+    /// Bytes from one row to the next.
+    stride_bytes: usize,
+    format: PixelFormat,
 }
 
 // SAFETY: The framebuffer mapping belongs to this process for its lifetime.
@@ -48,6 +47,8 @@ pub enum FramebufferError {
     NotAvailable,
     /// The kernel could not map the framebuffer into this process.
     MappingFailed,
+    /// The pixel layout is one bzdisplayd cannot draw on; the reason.
+    UnsupportedFormat(&'static str),
 }
 
 impl FramebufferSurface {
@@ -57,6 +58,7 @@ impl FramebufferSurface {
     pub fn open() -> Result<FramebufferSurface, FramebufferError> {
         // out[0] = mapped_va, [1]=width, [2]=height, [3]=stride_bytes,
         // [4]=bpp, [5]=red_info, [6]=green_info, [7]=blue_info
+        // (each *_info: mask size in bits 15:8, shift in bits 7:0).
         let mut descriptor = [0u64; 8];
 
         let result = raw::raw_framebuffer_map(descriptor.as_mut_ptr());
@@ -68,23 +70,19 @@ impl FramebufferSurface {
             });
         }
 
-        let mapped_va    = descriptor[0] as *mut u32;
-        let width        = descriptor[1] as u32;
-        let height       = descriptor[2] as u32;
-        let stride_bytes = descriptor[3] as u32;
-        // descriptor[4] = bpp (always 32 in practice)
-        let red_shift   = (descriptor[5] & 0xFF) as u32;
-        let green_shift = (descriptor[6] & 0xFF) as u32;
-        let blue_shift  = (descriptor[7] & 0xFF) as u32;
+        let format = PixelFormat::new(
+            descriptor[4] as u32,
+            Channel::from_descriptor(descriptor[5]),
+            Channel::from_descriptor(descriptor[6]),
+            Channel::from_descriptor(descriptor[7]),
+        ).map_err(FramebufferError::UnsupportedFormat)?;
 
         Ok(FramebufferSurface {
-            base: mapped_va,
-            width,
-            height,
-            stride_words: stride_bytes / 4,
-            red_shift,
-            green_shift,
-            blue_shift,
+            base: descriptor[0] as *mut u8,
+            width: descriptor[1] as u32,
+            height: descriptor[2] as u32,
+            stride_bytes: descriptor[3] as usize,
+            format,
         })
     }
 
@@ -92,18 +90,31 @@ impl FramebufferSurface {
     // Pixel primitives
     // -----------------------------------------------------------------------
 
-    /// Write a single pixel at `(x, y)`.
-    ///
-    /// Out-of-bounds coordinates are silently ignored.
-    #[inline]
-    pub fn draw_pixel(&mut self, x: u32, y: u32, r: u8, g: u8, b: u8) {
-        if x >= self.width || y >= self.height {
-            return;
-        }
-        let word = self.pack(r, g, b);
+    /// Byte offset of pixel `(x, y)`.
+    #[inline(always)]
+    fn offset(&self, x: u32, y: u32) -> usize {
+        y as usize * self.stride_bytes + x as usize * self.format.bytes_per_pixel
+    }
+
+    /// Store a packed pixel at a byte offset, little-endian, with one
+    /// access of the pixel's own width where it has one.
+    #[inline(always)]
+    fn store(&mut self, offset: usize, pixel: u32) {
+        // SAFETY: callers only pass offsets of pixels inside width x height,
+        // which lie inside the mapping. The framebuffer is page aligned and
+        // the stride is a multiple of the pixel size, so 16- and 32-bit
+        // pixels are naturally aligned.
         unsafe {
-            let pixel_ptr = self.base.add((y * self.stride_words + x) as usize);
-            core::ptr::write_volatile(pixel_ptr, word);
+            let address = self.base.add(offset);
+            match self.format.bytes_per_pixel {
+                4 => core::ptr::write_volatile(address as *mut u32, pixel),
+                2 => core::ptr::write_volatile(address as *mut u16, pixel as u16),
+                _ => {
+                    for index in 0..self.format.bytes_per_pixel {
+                        core::ptr::write_volatile(address.add(index), (pixel >> (8 * index)) as u8);
+                    }
+                }
+            }
         }
     }
 
@@ -113,14 +124,11 @@ impl FramebufferSurface {
     pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, r: u8, g: u8, b: u8) {
         let x_end = (x + w).min(self.width);
         let y_end = (y + h).min(self.height);
-        let word  = self.pack(r, g, b);
+        let pixel = self.format.pack(r, g, b);
 
         for row in y..y_end {
             for col in x..x_end {
-                unsafe {
-                    let pixel_ptr = self.base.add((row * self.stride_words + col) as usize);
-                    core::ptr::write_volatile(pixel_ptr, word);
-                }
+                self.store(self.offset(col, row), pixel);
             }
         }
     }
@@ -151,11 +159,8 @@ impl FramebufferSurface {
                 }
                 let coverage = bitmap[(row * bm_width + col) as usize];
                 let (r, g, b) = blend(coverage, fg_r, fg_g, fg_b, bg_r, bg_g, bg_b);
-                let word = self.pack(r, g, b);
-                unsafe {
-                    let pixel_ptr = self.base.add((dst_y * self.stride_words + dst_x) as usize);
-                    core::ptr::write_volatile(pixel_ptr, word);
-                }
+                let pixel = self.format.pack(r, g, b);
+                self.store(self.offset(dst_x, dst_y), pixel);
             }
         }
     }
@@ -165,17 +170,18 @@ impl FramebufferSurface {
     /// Pixels outside the band are left alone.
     ///
     /// Uses a row-by-row copy rather than a flat memmove to respect the stride
-    /// (which may differ from width × 4 due to hardware alignment).
+    /// (which may differ from width × bytes per pixel due to hardware alignment).
     pub fn scroll_up(&mut self, top: u32, band_height: u32, pixels: u32) {
         let band_height = band_height.min(self.height.saturating_sub(top));
         let kept = band_height.saturating_sub(pixels);
+        let row_bytes = self.width as usize * self.format.bytes_per_pixel;
         for dst_row in top..top + kept {
-            let src_offset = ((dst_row + pixels) * self.stride_words) as usize;
-            let dst_offset = (dst_row * self.stride_words) as usize;
+            let src_offset = self.offset(0, dst_row + pixels);
+            let dst_offset = self.offset(0, dst_row);
             unsafe {
                 // SAFETY: both rows lie inside the band, within the mapping, and
                 // never overlap because dst is always above src.
-                core::ptr::copy_nonoverlapping(self.base.add(src_offset), self.base.add(dst_offset), self.width as usize);
+                core::ptr::copy_nonoverlapping(self.base.add(src_offset), self.base.add(dst_offset), row_bytes);
             }
         }
         self.fill_rect(0, top + kept, self.width, band_height - kept, 0, 0, 0);
@@ -184,17 +190,6 @@ impl FramebufferSurface {
     /// Clear the entire framebuffer to black.
     pub fn clear(&mut self) {
         self.fill_rect(0, 0, self.width, self.height, 0, 0, 0);
-    }
-
-    // -----------------------------------------------------------------------
-    // Internal helpers
-    // -----------------------------------------------------------------------
-
-    #[inline(always)]
-    fn pack(&self, r: u8, g: u8, b: u8) -> u32 {
-        ((r as u32) << self.red_shift)
-            | ((g as u32) << self.green_shift)
-            | ((b as u32) << self.blue_shift)
     }
 }
 

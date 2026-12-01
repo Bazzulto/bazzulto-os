@@ -133,6 +133,10 @@ struct TtyState {
     /// (IRQs disabled, same execution context). Cleared before the caller's fd
     /// table lock is released, so the pipe buffer cannot be freed beneath us.
     echo_pipe_buffer: *mut crate::fs::pipe::PipeBuffer,
+    /// Keys meant for the display server, not for programs, oldest first
+    /// (see "Display keys" below).
+    display_keys: [u8; DISPLAY_KEY_CAPACITY],
+    display_key_count: usize,
 }
 
 impl TtyState {
@@ -144,6 +148,8 @@ impl TtyState {
             line_buffer_length: 0,
             line_ready: false,
             echo_pipe_buffer: core::ptr::null_mut(),
+            display_keys: [0; DISPLAY_KEY_CAPACITY],
+            display_key_count: 0,
         }
     }
 }
@@ -405,6 +411,7 @@ pub unsafe fn tty_clear_echo_sink() {
 /// Must be called from an IRQ handler with IRQs masked at EL1.
 pub unsafe fn tty_receive_char(byte: u8) {
     let state = &mut *TTY.0.get();
+    record_display_key(state, DISPLAY_KEY_OTHER);
     match state.mode {
         TtyMode::Raw => {
             // Raw mode: put byte directly in buffer, no editing or signals;
@@ -421,6 +428,63 @@ pub unsafe fn tty_receive_char(byte: u8) {
     }
     // A reader or poller waiting for input on the terminal looks again.
     TTY_READINESS.changed(crate::fs::poll::POLLIN);
+}
+
+// ---------------------------------------------------------------------------
+// Display keys — keys the display server acts on itself
+// ---------------------------------------------------------------------------
+//
+// bzdisplayd keeps the terminal's scrollback, but it does not read the
+// keyboard: every key goes to this line discipline. So the keyboard driver
+// hands Shift-PgUp and Shift-PgDn here instead of to `tty_receive_char`
+// (they never reach the foreground program), and every byte that does go to
+// programs is noted as "another key", which takes the view back to the
+// bottom. bzdisplayd collects the notes with the Bazzulto ioctl
+// `BZ_TIOCGDISPLAYKEYS` (`systemcalls/terminal.rs`), which only a process
+// holding `CAP_DISPLAY` may make.
+
+/// How many display keys wait for bzdisplayd; later ones are dropped.
+const DISPLAY_KEY_CAPACITY: usize = 16;
+/// Shift-PgUp: show the page of scrollback above.
+pub const DISPLAY_KEY_PAGE_UP: u8 = 1;
+/// Shift-PgDn: show the page below.
+pub const DISPLAY_KEY_PAGE_DOWN: u8 = 2;
+/// Any other key: back to the bottom.
+pub const DISPLAY_KEY_OTHER: u8 = 3;
+
+fn record_display_key(state: &mut TtyState, key: u8) {
+    // An escape sequence is several bytes for one key: one note is enough.
+    let count = state.display_key_count;
+    if key == DISPLAY_KEY_OTHER && count > 0 && state.display_keys[count - 1] == key {
+        return;
+    }
+    if count < DISPLAY_KEY_CAPACITY {
+        state.display_keys[count] = key;
+        state.display_key_count += 1;
+    }
+}
+
+/// A key for the display server (`DISPLAY_KEY_PAGE_UP` or `_DOWN`), from
+/// the keyboard driver in IRQ context.
+///
+/// # Safety
+/// Must be called with IRQs masked at EL1.
+pub unsafe fn tty_receive_display_key(key: u8) {
+    record_display_key(&mut *TTY.0.get(), key);
+}
+
+/// Move the waiting display keys, oldest first, into `destination`;
+/// returns how many. Keys that do not fit stay for the next call.
+///
+/// # Safety
+/// Must be called with IRQs disabled.
+pub unsafe fn tty_take_display_keys(destination: &mut [u8]) -> usize {
+    let state = &mut *TTY.0.get();
+    let taken = destination.len().min(state.display_key_count);
+    destination[..taken].copy_from_slice(&state.display_keys[..taken]);
+    state.display_keys.copy_within(taken..state.display_key_count, 0);
+    state.display_key_count -= taken;
+    taken
 }
 
 /// `poll` events of the terminal: readable once `read` would return at

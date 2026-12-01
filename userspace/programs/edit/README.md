@@ -95,7 +95,7 @@ with `cksum` and `stat`.
 
 - A save is only as atomic as the file system's `rename` (one transaction
   on Btrfs, `BtrfsVolume::rename`).
-- Display problems seen in the editor come from `bzdisplayd`: there is no
-  scrollback (bz-8si).
+- The editor draws on the alternate screen, which has no scrollback:
+  Shift-PgUp does nothing while it runs (`bzdisplayd` README).
 - Control bytes (below `0x20`, and `0x7f`) are shown as `?` (`render`); non-ASCII text is treated as bytes,
   so the cursor moves one byte at a time inside UTF-8 characters.
