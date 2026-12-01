@@ -11,6 +11,7 @@ use crate::{check, raw};
 /// A signal. Stability: stable.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Signal {
     /// Hangup (1).
     Hup = 1,

@@ -51,6 +51,7 @@ BSL 1.0 is frozen (bz-xj2). The policy is RFC 0001 section 3.8, adopted as writt
   - adding a public field to a struct, or a variant to an enum, that is not `#[non_exhaustive]`;
   - changing documented behaviour. The documentation is part of the contract: what an item's docs promise, it keeps.
   Adding functions, methods, types, modules or trait implementations that cannot clash is a minor change.
+- **Items that may grow** are `#[non_exhaustive]`, so adding a variant or a field to them is a minor change: a `match` on them needs a `_` arm and they cannot be built with a struct literal outside the BSL. Enums: `EntryKind`, `DriveType`, `Signal`, `SpecialFolder`, `SpecialFile`, `FontError`, `ClockId`. Structs: `DirectoryEntry`, `MountInfo`, `Metadata`, `CpuTimes`, `DateTimeLocal`, `GlyphBitmap`. Closed by definition, so exhaustive: `SeekFrom` (POSIX whence), console `Color` (the 16 ANSI colors), `FontWeight`, `FontStyle`, and the value types `Point`, `Size`, `Rect`, `Color`/`ColorF` (Display), `TimeSpec`, `SystemTime`, `Duration`.
 - **Retiring an item**: a `stable` item that should go is marked `#[deprecated]` with its replacement in the note during 1.x, and removed only in 2.0.
 - **`libbsl.so`**: any break bumps the soname major (`libbsl.so.1` to `libbsl.so.2`), together with the BSL major. `libc.so` follows the same rule.
 - **System calls**: numbers are never renumbered or reused; a syscall marked `[STABLE]` keeps its behaviour within a major version. New behaviour needs a new number or a new flag.

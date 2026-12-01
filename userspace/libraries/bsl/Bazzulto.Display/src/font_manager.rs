@@ -150,6 +150,7 @@ struct GlyphKey {
 }
 
 /// Rasterized glyph — alpha-coverage bitmap plus layout metrics.
+#[non_exhaustive]
 pub struct GlyphBitmap {
     /// Coverage values, one byte per pixel (0 = transparent, 255 = fully opaque).
     pub coverage:      Vec<u8>,
@@ -425,6 +426,7 @@ impl FontManager {
 
 /// Why a font could not be loaded. Stability: stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FontError {
     /// No font file found in any search directory under any layout.
     NotFound,

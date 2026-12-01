@@ -844,6 +844,7 @@ fn dt_push_u16_3(s: &mut alloc::string::String, v: u16) {
 /// Clocks for [`clock_gettime`]. Stability: stable.
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ClockId {
     /// Wall clock (CLOCK_REALTIME).
     Realtime  = 0,
@@ -911,6 +912,7 @@ pub fn nanosleep(duration: &TimeSpec) -> Result<(), i32> {
 ///
 /// Stability: stable.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DateTimeLocal {
     /// The underlying UTC time.
     pub utc:          DateTime,

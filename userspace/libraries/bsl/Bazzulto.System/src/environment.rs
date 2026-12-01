@@ -39,6 +39,7 @@ use crate::name_bytes::{decode_name_bytes, encode_name_text};
 ///
 /// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SpecialFolder {
     /// `/system` — system root (binaries, libraries, config, fonts).
     SystemRoot,
@@ -96,6 +97,7 @@ impl SpecialFolder {
 ///
 /// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SpecialFile {
     /// `/system/config/passwd` — user database (name, uid, gid, shell).
     Passwd,

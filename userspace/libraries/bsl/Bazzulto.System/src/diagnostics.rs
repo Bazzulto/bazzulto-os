@@ -42,6 +42,7 @@ impl Stopwatch {
 ///
 /// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CpuTimes {
     /// Time spent running user code.
     pub user: Duration,

@@ -7,6 +7,7 @@ use crate::records::MountInfo;
 ///
 /// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DriveType {
     /// Unknown filesystem type.
     Unknown,
