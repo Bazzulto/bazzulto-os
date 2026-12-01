@@ -190,6 +190,66 @@ impl<'a> Parser<'a> {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Read lines until they form a complete command list, then parse it.
+///
+/// §2.10.1: the shell reads a whole command before it runs any of it, and a
+/// command may span lines: an open quote, `${`, `$(` or `((`, a
+/// backslash-newline, an unfinished `if`/`while`/... or a trailing `&&`.
+/// Here-document bodies are lines too. The text read so far is tokenized
+/// again after each line, so one rule covers every case: if the lexer says
+/// "unterminated" (`lexer::is_unterminated`) or the parser says `NeedMore`,
+/// read one more line.
+///
+/// `read_line(continuation)` returns the next line without its newline, or
+/// `None` at the end of the input; `continuation` is true for every line
+/// after the first, when an interactive shell prompts with PS2.
+///
+/// Returns `Ok(None)` at the end of the input before any line, and
+/// `Err(message)` for a syntax error, including the end of the input in
+/// the middle of a command.
+pub fn read_complete_list(read_line: &mut dyn FnMut(bool) -> Option<String>) -> Result<Option<CompoundList>, &'static str> {
+    let mut text = String::new();
+    // Why the text read so far is not complete yet.
+    let mut incomplete = "";
+    loop {
+        let line = match read_line(!text.is_empty()) {
+            Some(line) => line,
+            None if text.is_empty() => return Ok(None),
+            None => return Err(incomplete),
+        };
+        text.push_str(&line);
+        text.push('\n');
+
+        // Here-document bodies the lexer reads become part of the text, so
+        // that the next pass finds them in place instead of asking again.
+        let mut bodies = String::new();
+        let tokens = {
+            let mut next_line = || {
+                let line = read_line(true)?;
+                bodies.push_str(&line);
+                bodies.push('\n');
+                Some(line)
+            };
+            crate::lexer::tokenize_with_reader(&text, &mut next_line)
+        };
+        text.push_str(&bodies);
+
+        let tokens = match tokens {
+            Ok(tokens) => tokens,
+            Err(message) if crate::lexer::is_unterminated(message) => {
+                incomplete = message;
+                continue;
+            }
+            Err(message) => return Err(message),
+        };
+        match parse_compound_list(&tokens) {
+            Ok(list) => return Ok(Some(list)),
+            Err(ParseError::NeedMore) => incomplete = ParseError::NeedMore.message(),
+            Err(error) => return Err(error.message()),
+        }
+    }
+}
+
 /// Parse a flat token list into a `CompoundList` (a sequence of `AndOrItem`s).
 ///
 /// Returns `Err(ParseError::NeedMore)` when the input ends inside a compound
@@ -272,8 +332,14 @@ fn parse_list(parser: &mut Parser, ctx: ListContext) -> Result<CompoundList, Par
             break;
         }
 
-        // Parse one pipeline (or compound command).
+        // Parse one pipeline (or compound command). A token that cannot
+        // start a command here (`fi` or `)` at the top level) consumes
+        // nothing: without this check the loop would never end.
+        let start = parser.index;
         let (pipeline, separator) = parse_and_or(parser, ctx)?;
+        if parser.index == start {
+            return Err(ParseError::Syntax("unexpected token"));
+        }
 
         list.push(AndOrItem { pipeline, separator: separator.clone() });
 
@@ -305,6 +371,12 @@ fn parse_and_or(parser: &mut Parser, _ctx: ListContext) -> Result<(Pipeline, Sep
         }
         _ => Separator::End,
     };
+    // §2.9.3: `&&` and `||` may be followed by newlines; the command after
+    // them may come in a later line.
+    if matches!(separator, Separator::And | Separator::Or) {
+        parser.skip_newlines();
+        if parser.is_at_end() { return Err(ParseError::NeedMore); }
+    }
 
     Ok((pipeline, separator))
 }
@@ -329,6 +401,7 @@ fn parse_pipeline(parser: &mut Parser) -> Result<Pipeline, ParseError> {
     while matches!(parser.peek(), Some(Token::Pipe)) {
         parser.advance(); // consume `|`
         parser.skip_newlines(); // §2.9.2: newlines allowed after `|`
+        if parser.is_at_end() { return Err(ParseError::NeedMore); }
         commands.push(parse_simple_or_compound(parser)?);
     }
 

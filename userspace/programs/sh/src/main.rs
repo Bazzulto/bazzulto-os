@@ -10,6 +10,7 @@
 //   builtins.rs — §2.14 Special Built-In Utilities, §2.15 Regular Built-Ins
 //   vars.rs     — §2.5 Parameters and Variables (VarStore, special params)
 //   printf.rs, test_expression.rs — logic of the `printf` and `test` built-ins
+//   traps.rs    — §2.14 trap table rules (listing, subshell reset)
 
 #![no_std]
 #![no_main]
@@ -23,6 +24,7 @@ mod lexer;
 mod parser;
 mod printf;
 mod test_expression;
+mod traps;
 pub(crate) mod vars;
 
 use alloc::string::{String, ToString};
@@ -49,25 +51,20 @@ pub(crate) fn write_err(s: &str) {
     write_fd(2, s);
 }
 
-/// Exit the shell with the given status code.
-///
-/// Called by the expander for `${var:?}` errors (§2.6.2) and any path that
-/// must terminate the process. Separated from `write_err` so the test harness
-/// can substitute a panic without pulling in `bazzulto_system::raw` directly.
-pub(crate) fn exit_on_error(code: i32) -> ! {
-    raw::raw_exit(code)
-}
-
-/// An expansion error (§2.8.1): a non-interactive shell exits with status 1;
-/// the interactive one marks the command as failed and keeps running.
+/// An expansion error (§2.8.1: `${x:?}`, `set -u`, division by zero): a
+/// non-interactive shell exits with status 1, through `exit_shell` so that
+/// its EXIT trap runs; the interactive one marks the command as failed and
+/// keeps running. The host tests replace this function with a panic.
 pub(crate) fn expansion_error(state: &mut ShellState) {
     if !state.is_interactive {
-        exit_on_error(1);
+        exit_shell(state, 1);
     }
     state.expansion_failed = true;
 }
 
-/// Exit the shell, running the `trap ... EXIT` action first.
+/// Exit the shell, running the `trap ... EXIT` action first. Every way a
+/// shell or subshell ends goes through here (`exit`, end of input, `set -e`,
+/// an expansion error, the end of a subshell), except death by a signal.
 pub(crate) fn exit_shell(state: &mut ShellState, code: i32) -> ! {
     if let Some(position) = state.traps.iter().position(|(signal, _)| *signal == 0) {
         let (_, action) = state.traps.remove(position);
@@ -233,6 +230,10 @@ pub(crate) struct ShellState {
     /// Background and stopped jobs that have not been reported finished yet.
     pub jobs: Vec<Job>,
 
+    /// Processes that write the rest of a large here-document given to
+    /// `exec <<EOF`, not yet reaped (`executor::reap_heredoc_helpers`).
+    pub heredoc_helpers: Vec<i32>,
+
     /// Non-zero while running a command whose failure `set -e` ignores:
     /// a condition of if/while/until, a non-final part of an AND-OR list or
     /// a negated pipeline (§2.8.1 errexit).
@@ -382,6 +383,7 @@ impl ShellState {
             functions: Vec::new(),
             traps: Vec::new(),
             jobs: Vec::new(),
+            heredoc_helpers: Vec::new(),
             errexit_suppressed: 0,
             job_control: false,
             exec_in_place: false,
@@ -390,15 +392,23 @@ impl ShellState {
         }
     }
 
-    /// Called in a forked child that keeps running shell code (§2.12): traps
-    /// are not inherited and the parent's jobs are not this process's children.
+    /// Called in a forked child that keeps running shell code (§2.12).
+    ///
+    /// Traps: the caught ones go back to the default action and the ignored
+    /// ones stay (`traps::reset_for_subshell`).
+    ///
+    /// Jobs: the parent's jobs are not this process's children, so it can
+    /// neither wait for them nor collect their status. They stay in the table
+    /// marked `inherited`, so that `jobs`, `jobs -p` and `kill %n` in a
+    /// subshell still see them, as bash does: `kill $(jobs -p)` kills the
+    /// shell's background jobs. POSIX leaves `jobs` in a subshell unspecified.
     pub fn enter_subshell(&mut self) {
-        for (signal, action) in core::mem::take(&mut self.traps) {
-            if signal > 0 && !action.is_empty() {
+        for signal in traps::reset_for_subshell(&mut self.traps) {
+            if signal > 0 {
                 set_signal_disposition(signal, SignalDisposition::Default, self.is_interactive);
             }
         }
-        self.jobs.clear();
+        for job in &mut self.jobs { job.inherited = true; }
         self.job_control = false;
     }
 
@@ -420,6 +430,9 @@ pub(crate) struct Job {
     pub pid: i32,
     pub command: String,
     pub stopped: bool,
+    /// A job of the parent shell, seen from a subshell (`enter_subshell`):
+    /// listed and signalled, never waited for.
+    pub inherited: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -446,8 +459,15 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
             args.get(2).map(|commands| alloc::vec!["eval".to_string(), commands.clone()])
         }
         Some(script) => {
+            // POSIX sh, command_file operand: a name without a slash is read
+            // from the current directory first; PATH is searched (by `.`)
+            // only when it is not there. `$0` is the operand.
             state.positional_params = args[2..].to_vec();
-            Some(alloc::vec![".".to_string(), script.to_string()])
+            state.shell_name = script.to_string();
+            let fd = raw::raw_open(c_path(script).as_ptr(), 0, 0);
+            if fd >= 0 { raw::raw_close(fd as i32); }
+            let path = if !script.contains('/') && fd >= 0 { alloc::format!("./{}", script) } else { script.to_string() };
+            Some(alloc::vec![".".to_string(), path])
         }
         None => None,
     };
@@ -466,25 +486,32 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
 // Main REPL loop
 // ---------------------------------------------------------------------------
 
-/// Read one full line from fd. Strips the trailing '\n'.
-/// Returns None on EOF.
-///
-/// For non-interactive use (fd != 0 or piped scripts).
-fn read_line(fd: i32) -> Option<String> {
-    let mut result = String::new();
+/// read(2)'s error when a signal handler interrupted it (negated errno).
+const EINTR: i64 = -4;
+
+/// Read one full line from fd, without the trailing '\n'; None at the end
+/// of the input. For scripts and non-interactive input. One byte at a time,
+/// so that the rest of the input stays in the file for the commands the
+/// shell runs. A trapped signal that interrupts the read has its action run
+/// at once (§2.14: as soon as the shell is between commands), then the read
+/// goes on.
+pub(crate) fn read_line(fd: i32, state: &mut ShellState) -> Option<String> {
+    let mut bytes: Vec<u8> = Vec::new();
     let mut buf = [0u8; 1];
     loop {
         let n = raw::raw_read(fd, buf.as_mut_ptr(), 1);
+        if n == EINTR {
+            run_pending_traps(state);
+            continue;
+        }
         if n <= 0 {
-            if result.is_empty() { return None; }
-            return Some(result);
+            if bytes.is_empty() { return None; }
+            break;
         }
-        let byte = buf[0];
-        if byte == b'\n' { return Some(result); }
-        if let Ok(ch) = core::str::from_utf8(&buf[..1]) {
-            result.push_str(ch);
-        }
+        if buf[0] == b'\n' { break; }
+        bytes.push(buf[0]);
     }
+    Some(decode_name_bytes(&bytes))
 }
 
 // ---------------------------------------------------------------------------
@@ -535,11 +562,15 @@ fn tty_restore_mode(termios: &Termios) {
     tcsetattr(0, termios);
 }
 
-/// Read a byte from stdin. Returns None on EOF/error.
+/// Read a byte from stdin (the rest of an escape sequence). Returns None on
+/// EOF/error; a signal does not end the sequence.
 fn read_byte() -> Option<u8> {
     let mut buf = [0u8; 1];
-    let n = raw::raw_read(0, buf.as_mut_ptr(), 1);
-    if n <= 0 { None } else { Some(buf[0]) }
+    loop {
+        let n = raw::raw_read(0, buf.as_mut_ptr(), 1);
+        if n == EINTR { continue; }
+        return if n <= 0 { None } else { Some(buf[0]) };
+    }
 }
 
 /// Write raw bytes to stderr (the terminal output fd).
@@ -608,14 +639,14 @@ fn format_usize(mut value: usize) -> String {
 ///   - Enter (submit line)
 ///
 /// Returns None on EOF, Some(line) on Enter.
-fn read_line_interactive(prompt: &str, history: &[String], state: &ShellState) -> Option<String> {
+fn read_line_interactive(prompt: &str, history: &[String], state: &mut ShellState) -> Option<String> {
     let mut line: Vec<u8> = Vec::new();
     let mut cursor: usize = 0; // byte offset into `line`
 
     // Enter raw mode so we get bytes one at a time without echo.
     let saved_termios = tty_enter_raw_mode();
 
-    let result = read_line_inner(&mut line, &mut cursor, prompt, history, state);
+    let result = read_line_inner(&mut line, &mut cursor, prompt, history, state, &saved_termios);
 
     // Restore cooked mode before returning.
     tty_restore_mode(&saved_termios);
@@ -623,12 +654,37 @@ fn read_line_interactive(prompt: &str, history: &[String], state: &ShellState) -
     result
 }
 
+/// The next key byte while the shell waits for a line. A trapped signal
+/// interrupts the read (EINTR); its action runs right away, not after the
+/// line is entered: the shell is between commands (§2.14). The action runs
+/// in the terminal mode commands expect, on a fresh row, and the prompt and
+/// the line typed so far are drawn again after it.
+fn read_key(state: &mut ShellState, prompt: &str, line: &[u8], cursor: usize, saved_termios: &Termios) -> Option<u8> {
+    let mut buf = [0u8; 1];
+    loop {
+        let n = raw::raw_read(0, buf.as_mut_ptr(), 1);
+        if n == EINTR {
+            if PENDING_TRAPS.load(Ordering::Relaxed) != 0 {
+                tty_restore_mode(saved_termios);
+                term_write(b"\n");
+                run_pending_traps(state);
+                tty_enter_raw_mode();
+                term_write(b"\x1b[39m");
+                redraw_line(prompt, line, cursor);
+            }
+            continue;
+        }
+        return if n <= 0 { None } else { Some(buf[0]) };
+    }
+}
+
 fn read_line_inner(
     line: &mut Vec<u8>,
     pos: &mut usize,
     prompt: &str,
     history: &[String],
-    state: &ShellState,
+    state: &mut ShellState,
+    saved_termios: &Termios,
 ) -> Option<String> {
     // `history.len()` stands for the line being typed, kept in `unsent_line`
     // while an older entry is shown.
@@ -636,7 +692,7 @@ fn read_line_inner(
     let mut unsent_line: Vec<u8> = Vec::new();
 
     loop {
-        let byte = match read_byte() {
+        let byte = match read_key(state, prompt, line, *pos, saved_termios) {
             Some(b) => b,
             None => {
                 if line.is_empty() { return None; }
@@ -660,7 +716,8 @@ fn read_line_inner(
                 }
             }
 
-            // Ctrl+C — cancel line.
+            // Ctrl+C — cancel line, and a command that spans lines (the
+            // INTERRUPTED flag tells `read_command_line`).
             // Move cursor to end, erase trailing text, then print ^C and newline.
             0x03 => {
                 let remaining = line.len() - *pos;
@@ -668,6 +725,7 @@ fn read_line_inner(
                     cursor_forward(remaining);
                 }
                 term_write(b"\x1b[K\n");
+                mark_interrupted();
                 return Some(String::new());
             }
 
@@ -841,6 +899,13 @@ fn complete_word(line: &mut Vec<u8>, cursor: &mut usize, prompt: &str, state: &S
         Some(slash) => (&word[..=slash], &word[slash + 1..]),
         None => ("", word.as_str()),
     };
+    // `~/dir/` is listed as `$HOME/dir/` (§2.6.1 tilde expansion); the line
+    // keeps the `~` as typed.
+    let listed_directory = if directory.starts_with('~') {
+        expand::expand_tilde(directory, state)
+    } else {
+        String::from(directory)
+    };
 
     let mut candidates: Vec<String> = Vec::new();
     if is_command {
@@ -851,9 +916,9 @@ fn complete_word(line: &mut Vec<u8>, cursor: &mut usize, prompt: &str, state: &S
                 .into_iter().filter(|name| name.starts_with(prefix)));
         }
     } else {
-        for name in list_directory(if directory.is_empty() { "." } else { directory }).unwrap_or_default() {
+        for name in list_directory(if listed_directory.is_empty() { "." } else { &listed_directory }).unwrap_or_default() {
             if !name.starts_with(prefix) || (name.starts_with('.') && !prefix.starts_with('.')) { continue; }
-            let is_directory = list_directory(&alloc::format!("{}{}", directory, name)).is_some();
+            let is_directory = list_directory(&alloc::format!("{}{}", listed_directory, name)).is_some();
             candidates.push(if is_directory { name + "/" } else { name });
         }
     }
@@ -1033,109 +1098,31 @@ fn shell_main(state: &mut ShellState) {
         state.job_control = raw::raw_tcsetpgrp(0, state.shell_pid as i32) == 0;
     }
 
-    // Accumulated token buffer for multi-line compound commands.
-    let mut pending_tokens: Vec<lexer::Token> = Vec::new();
-    // Whether we are inside a multi-line compound command (awaiting completion).
-    let mut in_continuation = false;
-
     loop {
-        // Prompt: PS2 when continuing a compound command, PS1 otherwise.
-        let prompt = if in_continuation {
-            state.vars.get("PS2").unwrap_or("> ").to_string()
-        } else {
-            state.vars.get("PS1").unwrap_or("$ ").to_string()
+        let result = {
+            let mut read = |continuation: bool| read_command_line(state, &mut history, continuation);
+            parser::read_complete_list(&mut read)
         };
-        run_pending_traps(state);
-        // The prompt and the line being edited go to stderr, which
-        // bzdisplayd draws in red unless the writer picks a color. They are
-        // the shell's own interface, not error output: SGR 39 (the
-        // terminal's default foreground) keeps them white, and SGR 0 once
-        // the line is read gives the commands' stderr its red back. A
-        // separate write, so the prompt still starts a `[stderr]` line on
-        // the serial console.
-        if state.is_interactive {
-            write_err("\x1b[39m");
-        }
-        builtins::report_finished_jobs(state);
-        write_err(&prompt);
-
-        let line = if state.is_interactive {
-            let line = read_line_interactive(&prompt, &history, state);
-            write_err("\x1b[m");
-            match line {
-                Some(l) => {
-                    remember_line(&l, &mut history, state);
-                    l
+        let list = match result {
+            // Ctrl-C while the command was being typed (a here-document
+            // body can end on it): run nothing.
+            Ok(Some(_)) if interrupted() => {
+                state.last_exit_status = 128 + SIGINT;
+                continue;
+            }
+            Ok(Some(list)) => list,
+            Ok(None) => break, // EOF
+            Err(message) => {
+                // Ctrl-C at the PS2 prompt abandons the command silently.
+                if !interrupted() {
+                    write_err("sh: syntax error: ");
+                    write_err(message);
+                    write_err("\n");
                 }
-                None => break, // EOF
-            }
-        } else {
-            match read_line(0) {
-                Some(l) => l,
-                None => break, // EOF
-            }
-        };
-
-        // Skip empty lines and comment lines (only when not in a continuation).
-        if !in_continuation {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-        }
-
-        // §2.3: Tokenize the new line and append to the pending buffer.
-        // Append a newline token so the parser sees line boundaries.
-        // §2.7.4: here-document bodies are the lines that follow, read with PS2.
-        let ps2 = state.vars.get("PS2").unwrap_or("> ").to_string();
-        let mut next_line = || {
-            write_err(&ps2);
-            read_line(0)
-        };
-        let new_tokens = match lexer::tokenize_with_reader(&line, &mut next_line) {
-            Ok(t) => t,
-            Err(e) => {
-                write_err("sh: ");
-                write_err(e);
-                write_err("\n");
-                state.last_exit_status = 2;
-                pending_tokens.clear();
-                in_continuation = false;
+                state.last_exit_status = if interrupted() { 128 + SIGINT } else { 2 };
                 if state.is_interactive { continue; } else { break; }
             }
         };
-
-        if new_tokens.is_empty() && !in_continuation {
-            continue;
-        }
-
-        pending_tokens.extend(new_tokens);
-        // Add a newline token as line terminator for the parser.
-        pending_tokens.push(lexer::Token::Newline);
-
-        // Try to parse the accumulated token buffer.
-        let list = match parser::parse_compound_list(&pending_tokens) {
-            Ok(l) => l,
-            Err(parser::ParseError::NeedMore) => {
-                // The compound command is not yet complete — read more lines.
-                in_continuation = true;
-                continue;
-            }
-            Err(e) => {
-                write_err("sh: syntax error: ");
-                write_err(e.message());
-                write_err("\n");
-                state.last_exit_status = 2;
-                pending_tokens.clear();
-                in_continuation = false;
-                if state.is_interactive { continue; } else { break; }
-            }
-        };
-
-        // Successfully parsed — reset continuation state.
-        pending_tokens.clear();
-        in_continuation = false;
-
         if list.is_empty() {
             continue;
         }
@@ -1147,6 +1134,48 @@ fn shell_main(state: &mut ShellState) {
             state.last_exit_status = 128 + SIGINT;
         }
     }
+}
+
+/// One line for `parser::read_complete_list`: the first line of a command
+/// after PS1, the lines that continue it (open quotes, unfinished compound
+/// commands, here-document bodies) after PS2. Pending traps run and finished
+/// jobs are reported before PS1 only. None at the end of the input, and for
+/// a continuation line after Ctrl-C, which abandons the command.
+fn read_command_line(state: &mut ShellState, history: &mut Vec<String>, continuation: bool) -> Option<String> {
+    if continuation && interrupted() { return None; }
+    if !continuation {
+        INTERRUPTED.store(false, Ordering::Relaxed);
+        run_pending_traps(state);
+    }
+    let prompt = String::from(if continuation {
+        state.vars.get("PS2").unwrap_or("> ")
+    } else {
+        state.vars.get("PS1").unwrap_or("$ ")
+    });
+    // The prompt and the line being edited go to stderr, which
+    // bzdisplayd draws in red unless the writer picks a color. They are
+    // the shell's own interface, not error output: SGR 39 (the
+    // terminal's default foreground) keeps them white, and SGR 0 once
+    // the line is read gives the commands' stderr its red back. A
+    // separate write, so the prompt still starts a `[stderr]` line on
+    // the serial console.
+    if state.is_interactive {
+        write_err("\x1b[39m");
+    }
+    if !continuation {
+        builtins::report_finished_jobs(state);
+    }
+    write_err(&prompt);
+
+    if !state.is_interactive {
+        return read_line(0, state);
+    }
+    let line = read_line_interactive(&prompt, history, state);
+    write_err("\x1b[m");
+    if let Some(line) = &line {
+        remember_line(line, history, state);
+    }
+    line
 }
 
 // ---------------------------------------------------------------------------

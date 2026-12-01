@@ -3,7 +3,7 @@
 Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
 `docs/debts/` son históricos y este archivo manda cuando se contradicen.
 
-**Actualizado:** 2026-11-28
+**Actualizado:** 2026-12-01
 
 ---
 
@@ -154,21 +154,7 @@ pasar sus buffers al heap.
 
 ## 6. Shell (`sh`)
 
-- Un pipeline en segundo plano (`a | b &`) aparece en `jobs` como Running
-  aunque una etapa esté detenida, hasta que se detiene el proceso que lo
-  dirige. Los comandos de una sustitución `$(...)` ignoran Ctrl-Z.
-- Las acciones de `trap` corren después del comando en curso y antes de cada
-  prompt, no mientras el shell espera una línea. `EXIT` no corre en la salida
-  por error de `${x:?}`. Los subshells pierden los traps.
-- `((` debe cerrar con `))` en la misma línea.
-- `sh script` sin barra en el nombre falla (`.` solo busca en `PATH`); usar
-  `sh ./script`.
-- Una cadena entre comillas no puede ocupar varias líneas en el prompt
-  interactivo.
-- Un here-document grande sobre un `exec <<EOF` permanente deja un proceso
-  auxiliar sin recoger.
-- El autocompletado no expande `~`.
-- `printf` no tiene `%b`.
+Sin pendientes.
 
 ---
 

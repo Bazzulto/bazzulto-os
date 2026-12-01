@@ -12,7 +12,11 @@
 //   %x / %X  Unsigned hexadecimal integer (lower / upper case).
 //   %s        String.
 //   %b        String with backslash-escape expansion (POSIX extension).
-//             Supports \\ \a \b \f \n \r \t \v \0ddd \c (stop printing).
+//             Supports \\ \a \b \f \n \r \t \v \0ddd \ddd \xHH \c (stop printing).
+//
+// The format takes the same escapes, with \ddd (one to three octal digits
+// in all) and without \c. \xHH (one or two hex digits) is a bash and GNU
+// extension. The sh built-in follows the same rules (sh/src/printf.rs).
 //   %c        First byte of argument string.
 //   %%        Literal '%'.
 //
@@ -64,6 +68,12 @@ fn process_escape(bytes: &[u8], pos: usize, allow_c: bool) -> (u32, usize) {
         b'r'  => (b'\r' as u32, 1),
         b't'  => (b'\t' as u32, 1),
         b'v'  => (0x0B, 1),
+        // \xHH — one or two hex digits (bash and GNU extension, not POSIX).
+        b'x' if bytes.get(pos + 1).is_some_and(u8::is_ascii_hexdigit) => {
+            let digits = bytes[pos + 1..].iter().take(2).take_while(|byte| byte.is_ascii_hexdigit()).count();
+            let text = core::str::from_utf8(&bytes[pos + 1..pos + 1 + digits]).unwrap_or("0");
+            (u32::from_str_radix(text, 16).unwrap_or(0), 1 + digits)
+        }
         b'c'  => {
             if allow_c { (0x100, 1) } // '\c' stop sentinel
             else       { (0x101, 0) } // unknown in format string context

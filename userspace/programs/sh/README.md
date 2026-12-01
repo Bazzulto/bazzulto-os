@@ -6,7 +6,10 @@ Bazzulto Standard Library (BSL, `Bazzulto.System`). It follows POSIX.1-2024
 expansion, field splitting, globbing, redirections, pipelines, AND-OR lists,
 `if`/`for`/`while`/`until`/`case`, functions, traps and job control
 (`jobs`, `fg`, `bg`, Ctrl-C, Ctrl-Z). It runs interactively (line editing,
-history, Tab completion), as `sh -c 'commands'` or as `sh script [args]`.
+history, Tab completion, which expands a leading `~/`), as
+`sh -c 'commands'` or as `sh script [args]`. A `script` without a slash is
+read from the current directory first and searched in `PATH` only when it
+is not there (POSIX `sh` command_file); `$0` is the script name.
 It does not implement aliases, `getopts`, `command`, `type`, `ulimit`,
 `umask`, `fc`, `hash` or `set -o vi`/`emacs`; those names are not in
 `builtins.rs` `BUILTIN_NAMES`.
@@ -22,10 +25,11 @@ for how `bzinit` ends up starting this program. Terms are defined in the
    `bazzulto_system::init_with_args_envp`, builds the `ShellState`, and either
    runs `-c`/a script through the `eval` and `.` built-ins or enters the
    interactive loop.
-2. `src/main.rs` `shell_main`: the read-eval loop. It reads a line, calls
-   `lexer::tokenize_with_reader`, then `parser::parse_compound_list`, then
-   `executor::execute_compound_list`. A `ParseError::NeedMore` makes it print
-   `PS2` and read another line.
+2. `src/main.rs` `shell_main`: the read-eval loop. It calls
+   `parser::read_complete_list`, which reads lines (`read_command_line`:
+   PS1 for the first, PS2 for the rest) until they form a complete command,
+   then `executor::execute_compound_list`. Scripts (`.`, `sh script`) use
+   the same reader.
 3. `src/executor.rs` `execute_command`: one command. It expands the words
    (`expand::expand_word`), then picks, in POSIX order, a special built-in, a
    function, a regular built-in or an external program
@@ -38,7 +42,8 @@ for how `bzinit` ends up starting this program. Terms are defined in the
 
 ```mermaid
 flowchart LR
-    A["shell_main<br/>(main.rs)"] --> B["lexer::tokenize_with_reader"]
+    A["shell_main<br/>(main.rs)"] --> R["parser::read_complete_list"]
+    R --> B["lexer::tokenize_with_reader"]
     B -->|"Vec&lt;Token&gt;"| C["parser::parse_compound_list"]
     C -->|"CompoundList"| D["executor::execute_compound_list"]
     D --> E["execute_pipeline_sync /<br/>execute_pipeline_async"]
@@ -47,6 +52,29 @@ flowchart LR
     G --> H["expand::expand_word"]
     G --> I["builtins::try_builtin"]
     G --> J["fork_and_exec_expanded"]
+```
+
+**Reading a complete command** (`parser.rs` `read_complete_list`). POSIX
+§2.10.1: the shell reads a whole command before it runs any of it, and a
+command may span lines. After each line the reader tokenizes and parses
+all the text read so far. If the lexer reports an "unterminated" error
+(`lexer::is_unterminated`: an open quote, `${`, `$(`, backquote, `((` or a
+backslash-newline at the end) or the parser returns `ParseError::NeedMore`
+(an unfinished `if`, `while`, ..., or a trailing `|`, `&&`, `||`), it reads
+another line with PS2. Here-document bodies read on the way are appended
+to the text, so the next pass finds them in place. At the end of the input
+in the middle of a command it reports a syntax error. Ctrl-C at the PS2
+prompt abandons the command (`read_command_line` returns `None`).
+
+```mermaid
+flowchart TD
+    L["read a line, append it to the text"] --> T["tokenize the whole text"]
+    T -->|"unterminated quote, ${, $(, ((, backslash-newline"| L
+    T --> P["parse_compound_list"]
+    P -->|"NeedMore"| L
+    P -->|"Ok"| X["run the list"]
+    T -->|"other error"| E["syntax error"]
+    P -->|"Syntax"| E
 ```
 
 **Lexer** (`src/lexer.rs`). `tokenize_with_reader` turns one line into
@@ -73,6 +101,13 @@ For example, `echo "$HOME"/'*'` reaches the expander as the word
 markers. `lexer.rs` `strip_quote_markers` removes them where the original
 text is wanted (the `jobs` listing, for example).
 
+**`${...}` is one word.** Outside quotes the lexer counts the `${` it has
+opened (`parameter_depth`); until the matching `}`, blanks and operator
+characters belong to the word, so `${r% *}` is not split at the space
+(§2.3 rule 5). Quotes inside still become markers. `expand.rs`
+`find_close_brace` skips marker regions, so `${x:-'}'}` ends at the right
+brace.
+
 **Parser** (`src/parser.rs`). A recursive-descent parser builds a
 `CompoundList`: a `Vec<AndOrItem>`, each holding a `Pipeline` (a list of
 `SimpleCommand`s) and the `Separator` that follows it (`;`, `&`, `&&`, `||`).
@@ -89,7 +124,11 @@ The cost is that compound bodies are re-parsed from words each time they run.
 order: tilde, parameter (`${x:-y}`, `${x#pat}`, ...), command substitution,
 arithmetic, field splitting on `IFS`, pathname expansion (globbing), quote
 removal. Internally it produces `Piece`s tagged `quoted` or not, so splitting
-and globbing skip quoted text. `expand_word_nosplit` is the variant for
+and globbing skip quoted text. A parameter's value is an unquoted piece
+(so `${x}` is split like `$x`), and the word of `${x:-word}` is expanded
+only when it is used, keeping its own quoting (`expand_param_op`); a
+pattern word (`%`, `#`) matches its quoted characters literally.
+`expand_word_nosplit` is the variant for
 assignment values and redirection targets. Command substitution calls back
 into the executor through `ShellState::command_sub_fn`
 (`executor::command_substitution`), which avoids a module cycle.
@@ -140,7 +179,19 @@ sequenceDiagram
   ESC[m` (`reset_terminal_screen`): a full-screen program killed with
   SIGKILL cannot leave the alternate screen or raw mode itself.
 - A multi-stage pipeline in the foreground is one job: `fork_pipeline` forks
-  one process that leads the group and runs `run_pipeline` inside it.
+  one process that leads the group and runs `run_pipeline` inside it. A job
+  is stopped when any of its processes is (§2.11), and the shell only
+  watches the leader, so the leader waits for its stages with `WUNTRACED`
+  and stops itself when one stops (`wait_stage`). `fg` and `bg` continue
+  the whole group, leader included.
+- A command substitution is not a job: its processes stay in the shell's
+  group and inherit the shell's ignored SIGTSTP, so Ctrl-Z during
+  `echo $(sleep 5)` does nothing, as in dash. Stopping it could not help:
+  the shell is blocked reading its output and could not show a prompt.
+- A subshell keeps the parent's job table with every job marked
+  `inherited` (`ShellState::enter_subshell`): `jobs`, `jobs -p` and
+  `kill %n` see them, so `kill $(jobs -p)` works as in bash, but `wait`,
+  `fg` and `bg` ignore them, because they are not the subshell's children.
 - Background jobs (`&`) always get their own group, even without job control,
   so Ctrl-C at the prompt does not reach them.
 - `builtins.rs` `builtin_fg`, `builtin_bg`, `builtin_jobs`, `builtin_wait` and
@@ -153,6 +204,34 @@ sequenceDiagram
 The kernel side of this contract (terminal ownership, SIGTTIN, stops acted on
 the way back to user mode) is described in the root `CLAUDE.md` under
 "Contracts that are easy to break".
+
+## Traps
+
+`trap action condition...` (`builtins.rs` `builtin_trap`) stores the action
+in `ShellState::traps` and installs `on_trapped_signal`, which only sets a
+bit in `PENDING_TRAPS`. `run_pending_traps` runs the actions later, when the
+shell is between commands, as POSIX §2.14 asks:
+
+- after each command of a list (`execute_compound_list`), never in the
+  middle of a foreground command: the shell keeps waiting for it;
+- before each PS1 prompt;
+- while the shell waits for a line: the signal interrupts the read with
+  EINTR, and `read_key` (interactive) or `read_line` (scripts) runs the
+  action at once, then redraws the prompt and the line typed so far;
+- `wait` returns `128 + N` when a trapped signal arrives (§2.11), and the
+  action runs after it.
+
+The EXIT action runs in `exit_shell`, which every exit path takes: `exit`,
+the end of the input, `set -e`, an expansion error (`${x:?}`, `set -u`,
+division by zero) in a non-interactive shell, and the end of a subshell.
+
+A subshell (§2.12) resets the caught traps to the default action, EXIT
+included, and keeps the ignored ones (`traps::reset_for_subshell`). One
+exception, from §2.14: a command substitution that is lexically a single
+`trap` command keeps the parent's table, so `saved=$(trap)` lists the
+parent's traps and `eval "$saved"` restores them
+(`traps::is_lone_trap_command`). The listing quotes each action for reinput
+(`traps::listing`).
 
 ## Who calls it, and what it calls
 
@@ -215,17 +294,13 @@ End-to-end cases are in `tests/run_qemu.py` `CASES`, run by `make test`.
 | `src/executor.rs` | Lists, pipelines, compound commands, functions, redirections, fork and exec, job control helpers. |
 | `src/builtins.rs` | Special and regular built-ins (`cd`, `set`, `trap`, `read`, `jobs`, `fg`, ...). |
 | `src/vars.rs` | `VarStore` (exported/readonly flags, `local` scopes), special parameters (`expand_special`), `build_envp`. |
-| `src/printf.rs` | Formatting for the `printf` built-in. |
+| `src/printf.rs` | Formatting for the `printf` built-in, including `%b` and the `\xHH` / octal escapes (the same rules as `/system/bin/printf`). |
+| `src/traps.rs` | The trap table rules: signal names, the `trap` listing, the subshell reset, the `$(trap)` exception. |
 | `src/test_expression.rs` | Expression evaluator for `test` / `[`. |
 | `build.rs` | Links with `userspace/bsl.ld` so `PT_LOAD` segments are 4 KiB aligned, as the kernel ELF loader requires. |
 
 ## Limitations
 
-- Interactive gaps: quoted strings cannot span lines at the prompt, a script
-  in the current directory needs `./`, completion does not expand `~`, the
-  `printf` built-in lacks `%b`, trap actions run at the wrong time, `EXIT` is
-  not run on `${x:?}`, subshells lose traps, and `((` must close on the same
-  line (bz-673).
 - `>|` behaves like `>`: there is no `noclobber` option.
 - The kernel's `exec` drops arguments beyond 64 entries of 255 bytes, so
   very long command lines are cut (bz-6v8).

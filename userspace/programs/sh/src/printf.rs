@@ -1,8 +1,16 @@
 // sh/printf.rs — formatting for the `printf` built-in
 //
-// Spec: POSIX.1-2024 `printf` utility. Conversions: %s %c %d %i %u %o %x %X
-// %f %e %E %g %G %%, with the flags `-`, `0`, `+`, space and `#`, a width and
-// a precision (either may be `*`). Escapes: \\ \a \b \f \n \r \t \v \0NNN \NNN.
+// Spec: POSIX.1-2024 `printf` utility. Conversions: %s %b %c %d %i %u %o %x
+// %X %f %e %E %g %G %%, with the flags `-`, `0`, `+`, space and `#`, a width
+// and a precision (either may be `*`).
+//
+// Escapes, in the format and in a `%b` argument: \\ \a \b \f \n \r \t \v,
+// and \xHH (one or two hex digits; bash and coreutils, not POSIX). Octal:
+// the format takes \NNN, one to three digits in all, so `\0101` is `\010`
+// then `1`; a `%b` argument takes \0NNN, a zero and up to three more digits,
+// as POSIX specifies, and also \NNN starting with 1-7 (bash, coreutils).
+// `\c` in a `%b` argument ends all output. The same rules as
+// /system/bin/printf (coreutils/src/bin/printf.rs).
 
 extern crate alloc;
 
@@ -21,37 +29,57 @@ pub fn format_output(format_text: &str, arguments: &[String]) -> (Vec<u8>, bool)
     let mut failed = false;
     loop {
         let remaining_before = arguments.len();
-        format_once(format_text.as_bytes(), &mut arguments, &mut output, &mut failed);
-        if arguments.len() == 0 || arguments.len() == remaining_before { break; }
+        let stopped = format_once(format_text.as_bytes(), &mut arguments, &mut output, &mut failed);
+        if stopped || arguments.len() == 0 || arguments.len() == remaining_before { break; }
     }
     (output, failed)
 }
 
+/// One pass over the format. Returns true if `\c` in a `%b` argument ended
+/// the output.
 fn format_once(
     format_bytes: &[u8],
     arguments: &mut core::slice::Iter<String>,
     output: &mut Vec<u8>,
     failed: &mut bool,
-) {
+) -> bool {
     let mut index = 0usize;
     while index < format_bytes.len() {
         match format_bytes[index] {
-            b'\\' => index += push_escape(&format_bytes[index + 1..], output) + 1,
+            b'\\' => {
+                // `\c` is not an escape of the format, so this never stops.
+                index += push_escape(&format_bytes[index + 1..], output, EscapeContext::Format).unwrap_or(0) + 1;
+            }
             b'%' if format_bytes.get(index + 1) == Some(&b'%') => {
                 output.push(b'%');
                 index += 2;
             }
-            b'%' => index += push_conversion(&format_bytes[index..], arguments, output, failed),
+            b'%' => match push_conversion(&format_bytes[index..], arguments, output, failed) {
+                Some(length) => index += length,
+                None => return true,
+            },
             byte => {
                 output.push(byte);
                 index += 1;
             }
         }
     }
+    false
 }
 
-/// Handle the escape after a backslash; returns the bytes consumed after it.
-fn push_escape(rest: &[u8], output: &mut Vec<u8>) -> usize {
+/// Where a backslash escape is read; the octal forms and `\c` differ.
+#[derive(Clone, Copy, PartialEq)]
+enum EscapeContext {
+    /// The format operand.
+    Format,
+    /// The argument of a `%b` conversion.
+    Argument,
+}
+
+/// Handle the escape after a backslash; returns the bytes consumed after it,
+/// or None for `\c` in a `%b` argument (end all output). An unknown escape
+/// writes the backslash and consumes nothing, so the next byte stays text.
+fn push_escape(rest: &[u8], output: &mut Vec<u8>, context: EscapeContext) -> Option<usize> {
     let simple = match rest.first() {
         Some(b'\\') => b'\\',
         Some(b'a') => 0x07,
@@ -61,25 +89,48 @@ fn push_escape(rest: &[u8], output: &mut Vec<u8>) -> usize {
         Some(b'r') => b'\r',
         Some(b't') => b'\t',
         Some(b'v') => 0x0B,
+        Some(b'c') if context == EscapeContext::Argument => return None,
+        Some(b'x') if rest.get(1).is_some_and(u8::is_ascii_hexdigit) => {
+            let digits = rest[1..].iter().take(2).take_while(|byte| byte.is_ascii_hexdigit()).count();
+            let text = core::str::from_utf8(&rest[1..1 + digits]).unwrap_or("0");
+            output.push(u8::from_str_radix(text, 16).unwrap_or(0));
+            return Some(1 + digits);
+        }
         Some(b'0'..=b'7') => {
-            // `\0NNN` allows three digits after the zero, `\NNN` three in all.
-            let maximum_digits = if rest[0] == b'0' { 4 } else { 3 };
-            let mut value = 0u32;
-            let mut consumed = 0usize;
-            while consumed < maximum_digits && matches!(rest.get(consumed), Some(b'0'..=b'7')) {
-                value = value * 8 + (rest[consumed] - b'0') as u32;
-                consumed += 1;
-            }
+            // A `%b` argument: `\0` plus up to three digits. Otherwise up to
+            // three digits in all.
+            let (skipped, maximum_digits) = if context == EscapeContext::Argument && rest[0] == b'0' { (1, 3) } else { (0, 3) };
+            let digits = rest[skipped..].iter().take(maximum_digits).take_while(|byte| (b'0'..=b'7').contains(*byte)).count();
+            let value = rest[skipped..skipped + digits].iter().fold(0u32, |value, digit| value * 8 + (digit - b'0') as u32);
             output.push(value as u8);
-            return consumed;
+            return Some(skipped + digits);
         }
         _ => {
             output.push(b'\\');
-            return 0;
+            return Some(0);
         }
     };
     output.push(simple);
-    1
+    Some(1)
+}
+
+/// A `%b` argument with its escapes expanded, and whether `\c` ended it.
+fn expand_argument_escapes(argument: &str) -> (Vec<u8>, bool) {
+    let bytes = argument.as_bytes();
+    let mut expanded: Vec<u8> = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] != b'\\' {
+            expanded.push(bytes[index]);
+            index += 1;
+            continue;
+        }
+        match push_escape(&bytes[index + 1..], &mut expanded, EscapeContext::Argument) {
+            Some(consumed) => index += 1 + consumed,
+            None => return (expanded, true),
+        }
+    }
+    (expanded, false)
 }
 
 struct Specification {
@@ -92,13 +143,14 @@ struct Specification {
     precision: Option<usize>,
 }
 
-/// Handle one `%...` conversion at the start of `text`; returns its length.
+/// Handle one `%...` conversion at the start of `text`; returns its length,
+/// or None when `\c` in a `%b` argument ends all output.
 fn push_conversion(
     text: &[u8],
     arguments: &mut core::slice::Iter<String>,
     output: &mut Vec<u8>,
     failed: &mut bool,
-) -> usize {
+) -> Option<usize> {
     let mut specification = Specification {
         left_align: false, zero_pad: false, plus_sign: false, space_sign: false,
         alternate: false, width: 0, precision: None,
@@ -140,7 +192,7 @@ fn push_conversion(
         None => {
             output.extend_from_slice(text);
             *failed = true;
-            return text.len();
+            return Some(text.len());
         }
     };
     index += 1;
@@ -154,6 +206,18 @@ fn push_conversion(
         }
         parse_integer(argument).unwrap_or_else(|| { *failed = true; 0 })
     };
+
+    // §printf %b: the argument with its escapes expanded, as bytes (`\xff`
+    // is not UTF-8), padded and truncated like %s.
+    if conversion == b'b' {
+        let (mut expanded, stop) = expand_argument_escapes(argument);
+        if let Some(precision) = specification.precision { expanded.truncate(precision); }
+        let padding = specification.width.saturating_sub(expanded.len());
+        if !specification.left_align { output.resize(output.len() + padding, b' '); }
+        output.extend_from_slice(&expanded);
+        if specification.left_align { output.resize(output.len() + padding, b' '); }
+        return if stop { None } else { Some(index) };
+    }
 
     let (sign, body): (&str, String) = match conversion {
         b's' => {
@@ -214,7 +278,7 @@ fn push_conversion(
         _ => {
             output.extend_from_slice(&text[..index]);
             *failed = true;
-            return index;
+            return Some(index);
         }
     };
 
@@ -233,7 +297,7 @@ fn push_conversion(
         output.extend_from_slice(sign.as_bytes());
         output.extend_from_slice(body.as_bytes());
     }
-    index
+    Some(index)
 }
 
 fn is_integer_conversion(conversion: u8) -> bool {

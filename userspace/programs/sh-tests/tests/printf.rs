@@ -34,7 +34,8 @@ fn run(format: &str, arguments: &[&str]) -> String {
 fn plain_text_and_escapes() {
     assert_eq!(run("hello\\n", &[]), "hello\n");
     assert_eq!(run("a\\tb\\\\c\\r", &[]), "a\tb\\c\r");
-    assert_eq!(run("\\0101\\102", &[]), "AB");
+    // The format takes one to three octal digits in all, a leading 0 included.
+    assert_eq!(run("\\101\\0101\\7", &[]), "A\u{8}1\u{7}");
     assert_eq!(run("100%%", &[]), "100%");
 }
 
@@ -82,4 +83,38 @@ fn invalid_number_is_reported() {
     let (output, failed) = printf::format_output("%d", &["abc".to_string()]);
     assert_eq!(output, b"0");
     assert!(failed);
+}
+
+fn run_bytes(format: &str, arguments: &[&str]) -> Vec<u8> {
+    let arguments: Vec<String> = arguments.iter().map(|argument| argument.to_string()).collect();
+    printf::format_output(format, &arguments).0
+}
+
+#[test]
+fn hex_escapes_in_the_format_and_in_b_arguments() {
+    assert_eq!(run_bytes("\\x41\\x4a\\xff\\x7", &[]), b"AJ\xff\x07");
+    assert_eq!(run_bytes("%b", &["\\x41\\xFFz"]), b"A\xffz");
+    // No hex digit: not an escape.
+    assert_eq!(run("\\xg", &[]), "\\xg");
+    assert_eq!(run("\\x414", &[]), "A4");
+}
+
+#[test]
+fn b_expands_escapes_in_the_argument() {
+    assert_eq!(run("[%b]", &["a\\tb\\n"]), "[a\tb\n]");
+    // %b octal: \0 and up to three more digits; \NNN without the zero too.
+    assert_eq!(run("%b", &["\\0101\\101\\0"]), "AA\0");
+    assert_eq!(run("%b", &["\\01012"]), "A2");
+    assert_eq!(run("%5b|%-4b|%.2b", &["ab", "c", "xyz"]), "   ab|c   |xy");
+    // An unknown escape keeps its backslash.
+    assert_eq!(run("%b", &["\\q"]), "\\q");
+}
+
+#[test]
+fn backslash_c_in_b_ends_all_output() {
+    assert_eq!(run("%b-%s\\n", &["one\\ctwo", "x"]), "one");
+    // The format is not reused after \c.
+    assert_eq!(run("%b\\n", &["a", "b\\c", "c"]), "a\nb");
+    // In the format itself \c is not an escape.
+    assert_eq!(run("a\\cb", &[]), "a\\cb");
 }
