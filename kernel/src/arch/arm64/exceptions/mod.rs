@@ -478,10 +478,18 @@ pub extern "C" fn exception_handler_irq_el0(frame: *mut ExceptionFrame) {
     // Preempt on every tick taken at EL0: a process that never blocks must not
     // keep the CPU, and the scheduler's tick work (sleep wake-ups, SIGALRM)
     // runs in schedule(). EL0 holds no kernel lock, so switching here is safe.
-    if crate::platform::qemu_virt::timer::current_tick() != tick_before {
+    let ticked = crate::platform::qemu_virt::timer::current_tick() != tick_before;
+    if ticked {
         // A busy CPU never reaches the idle loop, so a due Btrfs commit also
-        // runs here, in the interrupted process's context (EL0 holds no lock).
+        // runs here, in the interrupted process's context. EL0 holds no lock
+        // and the interrupt has been completed (EOI), so this is a context
+        // that can sleep: the commit's disk I/O blocks this process like a
+        // system call would.
         crate::fs::btrfs::commit_due_volumes();
+    }
+    // A disk completion that woke a task also switches, so the task that
+    // waits for the disk does not wait for the next tick as well.
+    if crate::scheduler::take_reschedule_request() || ticked {
         unsafe { crate::scheduler::with_scheduler(|scheduler| scheduler.schedule()) };
     }
     // A process that never makes a system call (a busy loop) must still

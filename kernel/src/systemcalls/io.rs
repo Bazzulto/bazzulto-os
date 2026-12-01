@@ -319,10 +319,12 @@ pub(super) unsafe fn sys_openat(dirfd: i32, name_ptr: *const u8, flags: i32, mod
                             if access_mode == 1 || access_mode == 2 { a |= crate::fs::ACCESS_WRITE; }
                             a
                         };
+                        // Outside the scheduler lock: stat() may sleep on the disk.
+                        let inode_stat = inode.stat();
                         let denied = crate::scheduler::with_scheduler(|scheduler| {
                             match scheduler.current_process() {
                                 Some(p) => crate::fs::vfs_check_access(
-                                    &inode.stat(), p.euid, p.egid,
+                                    &inode_stat, p.euid, p.egid,
                                     &p.supplemental_groups, p.ngroups, access_needed,
                                 ).is_err(),
                                 None => false,
@@ -382,10 +384,12 @@ pub(super) unsafe fn sys_openat(dirfd: i32, name_ptr: *const u8, flags: i32, mod
                             if access_mode == 1 || access_mode == 2 { a |= crate::fs::ACCESS_WRITE; }
                             a
                         };
+                        // Outside the scheduler lock: stat() may sleep on the disk.
+                        let inode_stat = inode.stat();
                         let denied = crate::scheduler::with_scheduler(|scheduler| {
                             match scheduler.current_process() {
                                 Some(p) => crate::fs::vfs_check_access(
-                                    &inode.stat(), p.euid, p.egid,
+                                    &inode_stat, p.euid, p.egid,
                                     &p.supplemental_groups, p.ngroups, access_needed,
                                 ).is_err(),
                                 None => false,
@@ -614,10 +618,12 @@ pub(super) unsafe fn sys_unlink(dirfd: i32, name_ptr: *const u8) -> i64 {
     // DAC: POSIX unlink(2) requires write+execute on the parent directory.
     match crate::fs::vfs_resolve_parent(name) {
         Ok((parent, file_name)) => {
+            // Outside the scheduler lock: stat() may sleep on the disk.
+            let parent_stat = parent.stat();
             let denied = crate::scheduler::with_scheduler(|scheduler| {
                 match scheduler.current_process() {
                     Some(p) => crate::fs::vfs_check_access(
-                        &parent.stat(), p.euid, p.egid,
+                        &parent_stat, p.euid, p.egid,
                         &p.supplemental_groups, p.ngroups,
                         crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EXECUTE,
                     ).is_err(),
@@ -670,10 +676,13 @@ pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
         return EFAULT;
     }
 
-    // Retrieve stat from the fd table entry.
-    let inode_stat = crate::scheduler::with_scheduler(|scheduler| {
-        let process = scheduler.current_process()?;
-        let table = process.file_descriptor_table.lock();
+    // Retrieve stat from the fd table entry, outside the scheduler lock:
+    // stat() may sleep on the disk.
+    let fd_table = crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process().map(|process| alloc::sync::Arc::clone(&process.file_descriptor_table))
+    });
+    let inode_stat = fd_table.and_then(|fd_table| {
+        let table = fd_table.lock();
         match table.get(fd as usize) {
             Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. }) => {
                 Some((inode.stat(), super::device_number(&**inode), inode.times()))

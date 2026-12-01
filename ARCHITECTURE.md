@@ -55,7 +55,7 @@ Each folder below has its own README with a "Start reading here" list.
 | [`systemcalls`](kernel/src/systemcalls/README.md) | `dispatch` and one file per syscall family (I/O, VFS, process, signals, threads, BPM). |
 | [`vdso`](kernel/src/vdso/README.md) | The user-visible syscall trampoline page and its frozen ABI (`abi_verify.rs`). |
 | [`loader`](kernel/src/loader/README.md) | ELF loading, `PT_INTERP` (dynamic linker), initial stack, `spawn_from_vfs`. |
-| [`sync`](kernel/src/sync/README.md) | Ticket spinlock. |
+| [`sync`](kernel/src/sync/README.md) | Ticket spinlock; sleeping mutex for state held across disk I/O. |
 | [`smp`](kernel/src/smp/README.md) | Per-CPU data and secondary-core entry (`ap_entry`). |
 | [`fs`](kernel/src/fs/README.md) | VFS and mount table, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, epoll. |
 | [`drivers`](kernel/src/drivers/README.md) | PL011 UART, framebuffer console, TTY, PTY, input. |

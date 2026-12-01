@@ -932,7 +932,7 @@ pub extern "C" fn kernel_main() -> ! {
             scheduler::schedule_next();
             // Nothing else wants the CPU: a due Btrfs commit runs here.
             fs::btrfs::commit_due_volumes();
-            core::arch::asm!("wfe", options(nomem, nostack));
+            scheduler::idle_wait_for_interrupt();
         }
     }
 }

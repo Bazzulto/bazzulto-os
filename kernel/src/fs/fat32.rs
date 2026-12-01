@@ -10,7 +10,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use alloc::vec;
 use alloc::sync::Arc;
-use crate::sync::SpinLock;
+use crate::sync::Mutex;
 use crate::hal::disk::BlockDevice;
 
 // ---------------------------------------------------------------------------
@@ -136,7 +136,7 @@ fn is_lfn(entry: &Fat32DirEntry) -> bool {
 /// All mutable state for a single FAT32 volume.
 ///
 /// Multiple volumes can exist simultaneously — one per partition.
-/// Each `Fat32DirInode` and `Fat32FileInode` holds an `Arc<SpinLock<Fat32Volume>>`
+/// Each `Fat32DirInode` and `Fat32FileInode` holds an `Arc<Mutex<Fat32Volume>>`
 /// so operations on one volume never touch another.
 pub struct Fat32Volume {
     /// Block device backing this volume (used for all sector I/O).
@@ -717,18 +717,18 @@ fn strip_disk_prefix(path: &str) -> &str {
 /// table parser.  All subsequent sector reads and writes will be offset by
 /// `start_lba` relative to the block device.
 ///
-/// Returns `Some(Arc<SpinLock<Fat32Volume>>)` on success, `None` if the
+/// Returns `Some(Arc<Mutex<Fat32Volume>>)` on success, `None` if the
 /// partition is not a valid FAT32 volume or the disk cannot be read.
 ///
 /// Multiple partitions on the same or different disks can each produce an
-/// independent `Arc<SpinLock<Fat32Volume>>` — there is no global state.
+/// independent `Arc<Mutex<Fat32Volume>>` — there is no global state.
 pub fn fat32_init_partition(
     disk:      Arc<dyn BlockDevice>,
     start_lba: u64,
-) -> Option<Arc<SpinLock<Fat32Volume>>> {
+) -> Option<Arc<Mutex<Fat32Volume>>> {
     let mut vol = Fat32Volume::new(disk, start_lba);
     if fat32_init_inner(&mut vol) {
-        Some(Arc::new(SpinLock::new(vol)))
+        Some(Arc::new(Mutex::new(vol)))
     } else {
         None
     }
@@ -1276,7 +1276,7 @@ fn list_dir(state: &mut Fat32Volume, dir_cluster: u32) -> Vec<(alloc::string::St
 //   Fat32DirInode  — represents a FAT32 directory (holds its first cluster).
 //   Fat32FileInode — represents a FAT32 regular file (holds metadata).
 //
-// Both types hold an Arc<SpinLock<Fat32Volume>> for per-volume isolation.
+// Both types hold an Arc<Mutex<Fat32Volume>> for per-volume isolation.
 // Multiple FAT32 partitions can be mounted simultaneously without sharing state.
 // ---------------------------------------------------------------------------
 
@@ -1295,14 +1295,14 @@ pub struct Fat32DirInode {
     /// First cluster of this directory (root_cluster for "/").
     dir_cluster: u32,
     /// Reference to the volume that owns this directory.
-    volume: Arc<SpinLock<Fat32Volume>>,
+    volume: Arc<Mutex<Fat32Volume>>,
 }
 
 unsafe impl Send for Fat32DirInode {}
 unsafe impl Sync for Fat32DirInode {}
 
 impl Fat32DirInode {
-    fn new(dir_cluster: u32, volume: Arc<SpinLock<Fat32Volume>>) -> Arc<dyn Inode> {
+    fn new(dir_cluster: u32, volume: Arc<Mutex<Fat32Volume>>) -> Arc<dyn Inode> {
         Arc::new(Self {
             inode_number: alloc_inode_number(),
             dir_cluster,
@@ -1654,10 +1654,10 @@ impl Inode for Fat32DirInode {
 /// manages position in `FileDescriptor::InoFile { position }`.
 ///
 /// `first_cluster` and `file_size` are stored inside the volume-level
-/// `SpinLock<Fat32Volume>`, but we cache the values here for fast `stat()`
+/// `Mutex<Fat32Volume>`, but we cache the values here for fast `stat()`
 /// calls.  The cached values are updated after every write through the
 /// `write_at` path.  Because `write_at` takes `&self` (required by the
-/// `Inode` trait), we use interior mutability via a `SpinLock<FileInodeState>`
+/// `Inode` trait), we use interior mutability via a `Mutex<FileInodeState>`
 /// for the two mutable fields.
 pub struct Fat32FileInode {
     inode_number:   u64,
@@ -1665,9 +1665,9 @@ pub struct Fat32FileInode {
     dir_cluster:     u32,
     dir_entry_index: u32,
     /// Per-inode mutable state: first_cluster and file_size.
-    mutable: SpinLock<Fat32FileMutable>,
+    mutable: Mutex<Fat32FileMutable>,
     /// Reference to the volume that owns this file.
-    volume: Arc<SpinLock<Fat32Volume>>,
+    volume: Arc<Mutex<Fat32Volume>>,
 }
 
 struct Fat32FileMutable {
@@ -1686,13 +1686,13 @@ impl Fat32FileInode {
         file_size: u32,
         dir_cluster: u32,
         dir_entry_index: u32,
-        volume: Arc<SpinLock<Fat32Volume>>,
+        volume: Arc<Mutex<Fat32Volume>>,
     ) -> Arc<dyn Inode> {
         Arc::new(Self {
             inode_number: alloc_inode_number(),
             dir_cluster,
             dir_entry_index,
-            mutable: SpinLock::new(Fat32FileMutable { first_cluster, file_size }),
+            mutable: Mutex::new(Fat32FileMutable { first_cluster, file_size }),
             volume,
         })
     }
@@ -1934,7 +1934,7 @@ impl Inode for Fat32FileInode {
 /// Return the volume label for a mounted FAT32 volume.
 ///
 /// The label is the 11-byte space-padded value from BPB bytes 43–53.
-pub fn fat32_volume_label(volume: &SpinLock<Fat32Volume>) -> [u8; 11] {
+pub fn fat32_volume_label(volume: &Mutex<Fat32Volume>) -> [u8; 11] {
     volume.lock().volume_label
 }
 
@@ -1943,7 +1943,7 @@ pub fn fat32_volume_label(volume: &SpinLock<Fat32Volume>) -> [u8; 11] {
 /// Displayed as `XXXX-XXXX` (upper 16 bits, lower 16 bits in hex).
 /// Used by `sys_mount` and `main.rs` to identify the root partition via
 /// `root=UUID=XXXX-XXXX` in the Limine kernel cmdline.
-pub fn fat32_volume_uuid(volume: &SpinLock<Fat32Volume>) -> u32 {
+pub fn fat32_volume_uuid(volume: &Mutex<Fat32Volume>) -> u32 {
     volume.lock().volume_id
 }
 
@@ -1951,7 +1951,7 @@ pub fn fat32_volume_uuid(volume: &SpinLock<Fat32Volume>) -> u32 {
 ///
 /// Returns `None` if the volume was not successfully initialised.
 /// Mount the returned inode at the desired path via `vfs_mount`.
-pub fn fat32_root_inode(volume: Arc<SpinLock<Fat32Volume>>) -> Option<Arc<dyn Inode>> {
+pub fn fat32_root_inode(volume: Arc<Mutex<Fat32Volume>>) -> Option<Arc<dyn Inode>> {
     let root_cluster = {
         let state = volume.lock();
         if state.ready { Some(state.root_cluster) } else { None }

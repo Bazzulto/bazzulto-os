@@ -366,7 +366,20 @@ impl BtrfsVolume {
             );
             let nodes_written = self.dirty_nodes.iter()
                 .all(|(&logical, node)| self.write_bytes(logical, node));
-            if nodes_written && write::commit_superblock(
+            // Write barriers, as Linux btrfs does (`write_all_supers` waits
+            // for the tree blocks and flushes before and after the super):
+            //   1. the flush after the nodes (and the data blocks
+            //      `store_piece` wrote earlier) makes them durable before
+            //      any superblock can point to them; a device with a write
+            //      cache may otherwise persist the superblock first, and a
+            //      power cut would leave it naming nodes that never reached
+            //      the disk;
+            //   2. the flush after the superblock (at the end of `commit`)
+            //      makes the commit itself durable before `commit` returns
+            //      (fsync's promise).
+            // A device without a volatile cache has no flush (`flush` is
+            // then a no-op that succeeds).
+            if nodes_written && self.disk.flush() && write::commit_superblock(
                 &*self.disk, self.partition_start_lba, &self.superblock,
                 new_root_tree, 0, self.generation + 1, bytes_used,
             ) {
@@ -399,7 +412,10 @@ impl BtrfsVolume {
             self.allocator.set_used(logical, size, false);
         }
         self.commit_due_tick.store(u64::MAX, Ordering::Relaxed);
-        Ok(())
+        // The superblock is written, so the in-memory state above is the
+        // committed one whatever happens here; a failed flush only means
+        // the device cannot promise it survives a power cut.
+        if self.disk.flush() { Ok(()) } else { Err(FsError::IoError) }
     }
 
     /// A new root-tree leaf whose FS tree `ROOT_ITEM` points at the current

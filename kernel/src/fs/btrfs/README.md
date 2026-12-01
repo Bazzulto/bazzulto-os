@@ -13,7 +13,7 @@ Background: [`ARCHITECTURE.md`](../../../../ARCHITECTURE.md), [`docs/glossary.md
 1. `kernel/src/fs/btrfs/mod.rs` `btrfs_mount`: reads the superblock, builds the chunk map, finds the FS tree root and returns the root directory inode. This is the whole mount sequence in 70 lines.
 2. `kernel/src/fs/btrfs/ops.rs` `BtrfsVolume::read_file`: how a read finds bytes (the read path below).
 3. `kernel/src/fs/btrfs/tree.rs` `BtrfsVolume::apply`: the only way anything is changed (the write path below), and `BtrfsVolume::commit`: the only way changes reach the disk.
-4. `kernel/src/fs/btrfs/mod.rs` struct `BtrfsVolume`: the in-memory state of a mounted volume, shared by every inode behind `Arc<SpinLock<BtrfsVolume>>`.
+4. `kernel/src/fs/btrfs/mod.rs` struct `BtrfsVolume`: the in-memory state of a mounted volume, shared by every inode behind `Arc<Mutex<BtrfsVolume>>` (a sleeping lock, see [Contracts](#contracts)).
 
 ## On-disk structures
 
@@ -91,8 +91,11 @@ sequenceDiagram
     Tree->>Tree: update_node: rewrite every node on the path at a new address, into dirty_nodes
     Tree->>Tree: end_operation: settle allocations and frees
     Note over Tree,Commit: later: fsync, sync, shutdown or the commit= timer
-    Commit->>Disk: new root-tree leaf, every dirty node, then commit_superblock
+    Commit->>Disk: new root-tree leaf and every dirty node
+    Commit->>Disk: flush (write barrier)
+    Commit->>Disk: commit_superblock
     Commit->>Commit: release freed_by_commit
+    Commit->>Disk: flush
 ```
 
 Step by step:
@@ -101,8 +104,10 @@ Step by step:
 2. `update_tree` sorts the changes by key; when two name the same key, the later one wins.
 3. `update_node` descends from the FS tree root. Each node it touches is read, marked with `free_after_commit`, rebuilt with the changes applied, and given a newly allocated address (`write_node`), where it waits in `dirty_nodes`. A leaf that overflows is split by `write_leaves`; the parent grows by `write_internal_nodes`; when the root splits, the tree gains a level. `fs_tree_root` then names the new root: from here on every read sees the change.
 4. `end_operation` settles the blocks (below).
-5. `commit` (from `fsync`, `fdatasync`, `syncfs`, `sync`, machine power-off or reboot, or the `commit=` timer) rewrites the root-tree leaf so the FS tree `ROOT_ITEM` points to the current root, writes every dirty node, then `write::commit_superblock` writes the superblock with the new root-tree address and `generation + 1`.
+5. `commit` (from `fsync`, `fdatasync`, `syncfs`, `sync`, machine power-off or reboot, or the `commit=` timer) rewrites the root-tree leaf so the FS tree `ROOT_ITEM` points to the current root, writes every dirty node, flushes the disk's write cache (`BlockDevice::flush`), then `write::commit_superblock` writes the superblock with the new root-tree address and `generation + 1`, and a second flush makes it durable before `commit` returns.
 6. Only after the superblock is written are the blocks the previous commit used returned to the allocator.
+
+Why two flushes (a write barrier, as in Linux btrfs `write_all_supers`): a disk with a volatile write cache may write cached sectors in any order. Without the first flush, the new superblock could reach the platter before the nodes it names, and a power cut in between would leave a superblock that points at garbage. The second flush is `fsync`'s promise: the commit survives a power cut once `commit` returns. On virtio-blk the flush is `VIRTIO_BLK_T_FLUSH`, sent only when the device offered `VIRTIO_BLK_F_FLUSH`; a device that did not has no cache to flush (QEMU then writes through), and `flush` succeeds at once.
 
 Why copy-on-write: until the superblock write in step 5 finishes, the superblock on disk still points to the previous commit's tree, and nothing that tree uses has been overwritten. A power cut at any point loses the operations applied since the last commit, never the volume.
 
@@ -123,8 +128,8 @@ A failed operation releases everything it allocated (`abort`); the in-memory tre
 
 - `fsync`, `fdatasync` and `syncfs` on any file of the volume: `BtrfsInode::fsync` commits the whole volume, because a Btrfs transaction is volume-wide.
 - `sync(2)` and the `sync` command, and `machine_poweroff` / `machine_reboot`: `vfs_sync_all` calls `fsync` on every mount root.
-- The `commit=N` mount option (seconds, default 5; Linux defaults to 30): the first change after a commit sets `commit_due_tick` to now + N. `commit_due_volumes` compares it with the current tick on every timer tick taken at EL0 and on every pass of the idle loop, so the timer fires whether the CPU is busy with user code or idle, and always in a context that holds no kernel lock.
-- Mount options come from the kernel command line, `rootflags=commit=N` (Linux's name for the root file system's options), and apply to both volumes the kernel mounts, `/` and `/home/user`.
+- The `commit=N` mount option (seconds, default 5; Linux defaults to 30): the first change after a commit sets `commit_due_tick` to now + N. `commit_due_volumes` compares it with the current tick on every timer tick taken at EL0 and on every pass of the idle loop, so the timer fires whether the CPU is busy with user code or idle, and always in a context that holds no kernel lock. It takes the volume with `try_lock`: a volume some task holds is skipped and committed on a later tick. At the EL0 tick the commit's disk I/O sleeps (it runs as the interrupted process); in the idle loop, which cannot sleep, it is polled.
+- Mount options come from the kernel command line, `rootflags=commit=N` (Linux's name for the root file system's options), and apply to both volumes the kernel mounts, `/` and `/home/user`. `mount_options.rs` `commit_interval_seconds` parses them: the last `commit=` wins; 0, an empty value, a non-number or a value above `u32::MAX` mean the default. It is pure text processing, tested on the host by `userspace/libraries/bsl/bsl-tests/tests/kernel_pure.rs`.
 - `/proc/btrfs` shows, per volume, the label, `commit=`, the number of commits since mount, and `dirty=1` while changes wait for a commit.
 
 ## Free space exists only in memory
@@ -140,13 +145,13 @@ Consequence: Linux `btrfs check` would see an extent tree that does not match th
 - `kernel_main` (`kernel/src/main.rs`) calls `btrfs_probe`, `btrfs_label` and `btrfs_mount` (with the `rootflags=` options), then `vfs_mount`. A partition is mounted once: a second instance on the same partition would commit its own in-memory tree over the first.
 - The idle loops (`kernel_main`, `smp`) and `exception_handler_irq_el0` call `commit_due_volumes`; `sys_sync`, `sys_machine_poweroff` and `sys_machine_reboot` reach `BtrfsInode::fsync` through `vfs_sync_all`; procfs calls `proc_status` for `/proc/btrfs`.
 - After that, all access comes through the `Inode` methods of `BtrfsInode` (from `sys_read`, `sys_write`, `sys_open`, `sys_rename`, ...).
-- The driver calls `hal::disk::BlockDevice::read_sectors` / `write_sectors` and `platform::qemu_virt::rtc::wall_clock_now` for timestamps.
+- The driver calls `hal::disk::BlockDevice::read_sectors` / `write_sectors` / `flush` and `platform::qemu_virt::rtc::wall_clock_now` for timestamps.
 
 ## Contracts
 
 - **Every change goes through `BtrfsVolume::apply`, and reaches the disk only through `BtrfsVolume::commit`.** Never call `write_node` or `write_bytes` on a live block. Code that fails before calling `apply` must call `BtrfsVolume::abort` to release its allocations.
 - **Blocks are freed with `free_after_commit`, never directly.** A block freed early could be reused while the committed tree still points at it.
-- **The volume lock is held for the whole operation and the whole commit, including disk I/O.** `BtrfsInode` methods take `self.volume.lock()`; do not call back into the VFS while holding it, and never block (sleep) while holding it: the idle loop and the timer tick take it to commit.
+- **The volume lock is a sleeping `sync::Mutex`, held for the whole operation and the whole commit, including disk I/O.** Disk I/O sleeps (the task blocks until the virtio-blk completion interrupt), so a spinlock here would let a second task spin forever on one CPU; with the mutex it sleeps, and the lock is handed to waiters in arrival order. Readers wait too, so a reader never sees a half-written tree: until `commit` finishes, `dirty_nodes` is the truth and nobody reads those nodes from disk. `BtrfsInode` methods take `self.volume.lock()`; do not call back into the VFS while holding it, and never call them inside `with_scheduler` (the lock may sleep). The idle loop and the timer tick only `try_lock` it.
 - **One `BtrfsVolume` per partition.** Uncommitted changes live in that instance; a second mount of the same partition would commit over them.
 - **The root tree must be a single leaf.** `commit` and `scan_used_space` refuse anything else (`FsError::NotSupported`).
 - **Leaf item offsets.** `build_leaf` and `get_item_data` measure an item's data offset from byte 0 of the node; `tools/mkfs_btrfs` uses the same convention. Keep the two in step.
@@ -155,7 +160,8 @@ Consequence: Linux `btrfs check` would see an extent tree that does not match th
 
 | File | Role |
 |---|---|
-| `mod.rs` | `BtrfsVolume`, `BtrfsInode` (the `Inode` impl), `btrfs_probe`, `btrfs_mount` (mount options), `btrfs_label`, the volume list behind `commit_due_volumes` and `/proc/btrfs`. |
+| `mod.rs` | `BtrfsVolume`, `BtrfsInode` (the `Inode` impl), `btrfs_probe`, `btrfs_mount`, `btrfs_label`, the volume list behind `commit_due_volumes` and `/proc/btrfs`. |
+| `mount_options.rs` | `commit_interval_seconds`: parses `rootflags=` (host-tested). |
 | `superblock.rs` | `read_superblock` (magic, CRC32C), `probe_btrfs_magic`. |
 | `chunk.rs` | `ChunkMap`, `parse_sys_chunk_array`, `load_chunk_tree`. |
 | `btree.rs` | Raw node accessors (`get_item_data`, `get_keyptr`) and the mount-time `search_slot` / `search_first_ge`. |
@@ -168,8 +174,7 @@ Consequence: Linux `btrfs check` would see an extent tree that does not match th
 ## Limitations
 
 - Limitation: a file unlinked while open stays readable through its descriptors as an orphan (orphan item), and is freed by the first transaction after its last close, or at mount (`delete_closed_orphans`).
-- Limitation: disk I/O (data blocks, and the whole commit) happens with the volume spinlock held, so other processes spin meanwhile.
-- Limitation: no cache flush (`VIRTIO_BLK_T_FLUSH`) is sent between the dirty nodes and the superblock. The driver waits for each write to complete before issuing the next, which orders them for QEMU; a device with a volatile write cache could still reorder them on a power cut.
+- Limitation: one lock serialises every operation on a volume, so a reader sleeps while another task writes data or commits (bz-67n).
 - Limitation: every read and write lists all extents of the file, which is linear in the extent count (`ops.rs` `extents`).
 - Limitation: tree node checksums are not verified when a node is read (`btree::read_node`).
 - Not implemented: compression, multiple devices, subvolumes, the extent tree, and the superblock mirrors (only the primary copy at 64 KiB is read).

@@ -11,7 +11,7 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 
 ## Start reading here
 
-1. `kernel/src/hal/disk.rs` trait `BlockDevice`: the contract a disk offers: `read_sectors`, `write_sectors`, `sector_count`, in 512-byte sectors.
+1. `kernel/src/hal/disk.rs` trait `BlockDevice`: the contract a disk offers: `read_sectors`, `write_sectors`, `flush`, `sector_count`, in 512-byte sectors.
 2. `kernel/src/hal/disk.rs` `init`: called from `kernel_main`; brings up every virtio-blk device and registers one `VirtioBlkDevice` per disk.
 3. `kernel/src/hal/disk.rs` `get_disk` and `disk_count`: how `kernel_main`, `fs::partition::enumerate_partitions` and `sys_mount` find the disks.
 
@@ -43,7 +43,8 @@ Used from outside this folder:
 ## Contracts
 
 - **512-byte sectors, absolute LBA.** `BlockDevice` addresses the whole disk. A file system adds its partition's start LBA itself (`partition_start_lba` in Btrfs, `start_lba` in FAT32 and the BAFS adapter).
-- **Synchronous I/O.** `read_sectors` returns when the data is in the buffer; the virtio-blk driver waits for the completion interrupt with `WFI`.
+- **Synchronous calls, sleeping waits.** `read_sectors` returns when the data is in the buffer, but the calling task sleeps meanwhile: the virtio-blk driver blocks it until the completion interrupt and other tasks run. The idle task (boot, idle loop) and code under the scheduler lock cannot sleep; for them the driver polls. So never call these with a `SpinLock` held that another task could need; use `sync::Mutex`.
+- **`flush` is a write barrier.** `write_sectors` succeeding means the device accepted the data, which may sit in a volatile write cache and reach the medium in any order. `flush` returns once every earlier write is durable; Btrfs calls it before and after the superblock. The default (and a device without such a cache) does nothing and succeeds.
 - **Single core, IRQs masked.** The disk registry is an `UnsafeCell<Vec<...>>`; `register_disk` and `init` run once at boot.
 
 ## Files

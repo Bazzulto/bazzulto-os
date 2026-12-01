@@ -98,10 +98,12 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
 
     // DAC execute permission check (POSIX.1-2017 exec(2)).
     if let Some(ref inode) = vfs_inode {
+        // Outside the scheduler lock: stat() may sleep on the disk.
+        let inode_stat = inode.stat();
         let denied = crate::scheduler::with_scheduler(|scheduler| {
             match scheduler.current_process() {
                 Some(p) => crate::fs::vfs_check_access(
-                    &inode.stat(), p.euid, p.egid,
+                    &inode_stat, p.euid, p.egid,
                     &p.supplemental_groups, p.ngroups,
                     crate::fs::ACCESS_EXECUTE,
                 ).is_err(),
@@ -519,10 +521,12 @@ pub(super) unsafe fn sys_exec(
     // DAC execute permission check (POSIX.1-2017 exec(2)).
     // The caller must have execute permission on the binary.
     if let Some(ref inode) = vfs_inode {
+        // Outside the scheduler lock: stat() may sleep on the disk.
+        let inode_stat = inode.stat();
         let denied = crate::scheduler::with_scheduler(|scheduler| {
             match scheduler.current_process() {
                 Some(p) => crate::fs::vfs_check_access(
-                    &inode.stat(), p.euid, p.egid,
+                    &inode_stat, p.euid, p.egid,
                     &p.supplemental_groups, p.ngroups,
                     crate::fs::ACCESS_EXECUTE,
                 ).is_err(),
