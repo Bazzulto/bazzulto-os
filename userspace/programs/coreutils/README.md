@@ -39,7 +39,7 @@ for how the shell that runs these tools is started. Terms are defined in the
 | Archives and raw data | `tar` (ustar format), `dd` |
 | Scripting | `echo`, `printf`, `test` (also installed as `[`), `expr`, `seq`, `xargs`, `true`, `false`, `yes`, `sleep`, `env`, `time`, `which` |
 | Processes and system | `ps`, `kill`, `uptime`, `uname`, `hostname`, `date`, `reboot`, `shutdown` |
-| Users | `id`, `whoami`, `su` (its password hash is `../accounts/src/password.rs`, compiled in with `#[path]`; `passwd`, `useradd` and `groups` are in [`../accounts`](../accounts/README.md)) |
+| Users | `id`, `whoami`, `su` (its password hash is `../accounts/src/password.rs`, compiled in with `#[path]`; it reads the password from `/dev/tty` with `password_prompt::read_passwords`, like `passwd`; `passwd`, `useradd` and `groups` are in [`../accounts`](../accounts/README.md)) |
 | Test programs | `hello`, `readhome` (installed in `/data/test`, not `/system/bin`; they exercise the Binary Permission Model) |
 
 `echo`, `printf`, `test`, `pwd` and `kill` also exist as shell built-ins. The
@@ -58,6 +58,7 @@ shell runs its built-in unless the command is given by path
 | `directory_entries`, `base_name`, `join_path`, `current_directory`, `canonical_path` | Directories and path names. |
 | `apply_mode` | Octal and symbolic (`u+x,go-w`) mode operands for `chmod` and `find`. |
 | `IdentityDatabase` | User and group names from the passwd and group files, for `ls -l`, `id`, `chown`, `stat`, `find`, `tar`, `whoami`. |
+| `password_prompt::read_passwords` (`src/password_prompt.rs`) | Ask for passwords on `/dev/tty` with echo off, restoring the terminal mode on every exit path and terminating signal. Used by `su` and by `passwd` (accounts crate). |
 | `find_in_path`, `all_in_path`, `run_command`, `MAXIMUM_EXEC_ARGUMENTS` | Finding and running programs, for `xargs`, `find -exec`, `time`, `env`, `which`. |
 | `is_terminal` | Whether a descriptor is a terminal. |
 

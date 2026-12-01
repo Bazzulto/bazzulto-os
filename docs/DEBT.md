@@ -137,9 +137,10 @@ pasar sus buffers al heap.
 ## 4. Servicios (`bzinit`)
 
 - No existen `bzlogd` (`bzinit` escribe los eventos en
-  `/data/logs/bazzulto.log` y cada servicio su salida en
-  `/data/logs/<servicio>.log`, rotado solo al arrancar el servicio),
-  `bztimed`, `bztty` (terminales virtuales) ni health checks.
+  `/data/logs/bazzulto.log` y, leyendo una tubería por servicio, la salida
+  de cada uno en `/data/logs/<servicio>.log`, que rota en cuanto pasaría
+  `log_max_bytes`), `bztimed`, `bztty` (terminales virtuales) ni health
+  checks.
 
 ---
 

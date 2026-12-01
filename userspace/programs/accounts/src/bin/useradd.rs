@@ -13,14 +13,23 @@
 // shell (default /system/bin/sh), -g names an existing primary group
 // instead of a new one, -G adds the user to existing groups.
 //
-// Order, so that a failure or a crash halfway never leaves a user that
-// half exists: everything is checked first; then the home directory is
+// All or nothing. Everything is checked first; then the home directory is
 // created (an existing path is refused, nothing written yet); then group,
-// shadow and passwd are replaced, passwd last, because a user exists for
-// `su` and `id` only once its passwd line does.
+// shadow and passwd are replaced, each with replace_file, which leaves a
+// file either wholly old or wholly new. If a step fails, the steps already
+// done are undone in reverse order: the files already replaced get their
+// text from before back (through replace_file again), and the new home is
+// removed. So a failed useradd leaves the system as it found it, and says
+// so ("user 'x' not added"); if an undo step fails too, the message names
+// what is left.
+//
+// passwd is replaced last, because a user exists for `su` and `id` only
+// once its passwd line does: a crash (no undo runs) between two steps
+// leaves at most a group, a shadow line and a home that no user owns, never
+// a user without a shadow entry.
 //
 // Exit status (as Linux useradd(8)): 0 added, 1 not root or a file could
-// not be written, 2 usage, 3 invalid name, shell or home, 5 the account
+// not be written (nothing added), 2 usage, 3 invalid name, shell or home, 5 the account
 // files are busy, 6 unknown group, 9 name already in use, 12 the home
 // directory could not be created.
 
@@ -75,7 +84,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
     };
     let passwd = read(SpecialFile::Passwd);
     let shadow = read(SpecialFile::Shadow);
-    let mut group = read(SpecialFile::Group);
+    let original_group = read(SpecialFile::Group);
+    let mut group = original_group.clone();
 
     if find_user(&passwd, name).is_some() {
         lock.fail(TOOL, &format!("user '{}' already exists", name), 9);
@@ -116,14 +126,26 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
     }
 
     let updates = [
-        (SpecialFile::Group, group),
-        (SpecialFile::Shadow, append_line(&shadow, &format!("{}:!:0:0:99999:7:::", name))),
-        (SpecialFile::Passwd, append_line(&passwd, &format!("{}:x:{}:{}:{}:{}:{}", name, id, primary_group_id, name, home, shell))),
+        (SpecialFile::Group, group, original_group),
+        (SpecialFile::Shadow, append_line(&shadow, &format!("{}:!:0:0:99999:7:::", name)), shadow.clone()),
+        (SpecialFile::Passwd, append_line(&passwd, &format!("{}:x:{}:{}:{}:{}:{}", name, id, primary_group_id, name, home, shell)), passwd.clone()),
     ];
-    for (file, text) in updates.iter() {
-        if let Err(error) = replace_file(&lock, account_file_path(*file), text) {
-            lock.fail(TOOL, &format!("{}: {}", account_file_path(*file), strerror(error)), 1);
+    for (done, (file, text, _)) in updates.iter().enumerate() {
+        let path = account_file_path(*file);
+        let Err(error) = replace_file(&lock, path, text) else { continue };
+        // Undo, newest first: the files already replaced, then the home.
+        let mut message = format!("{}: {}", path, strerror(error));
+        for (file, _, original) in updates[..done].iter().rev() {
+            let path = account_file_path(*file);
+            if let Err(error) = replace_file(&lock, path, original) {
+                message.push_str(&format!("; could not restore {}: {}", path, strerror(error)));
+            }
         }
+        let removed = raw::raw_rmdir(home_c.as_ptr());
+        if removed < 0 {
+            message.push_str(&format!("; could not remove {}: {}", home, strerror(removed)));
+        }
+        lock.fail(TOOL, &format!("{}; user '{}' not added", message, name), 1);
     }
     lock.release();
     raw::raw_exit(0)
