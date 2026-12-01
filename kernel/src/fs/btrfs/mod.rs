@@ -17,6 +17,7 @@
 pub mod btree;
 pub mod chunk;
 pub mod crc32c;
+mod mount_options;
 pub mod ondisk;
 mod ops;
 pub mod superblock;
@@ -36,7 +37,7 @@ use crate::fs::inode::{
     DirEntry, FileTime, FsError, Inode, InodeStat, InodeType,
 };
 use crate::hal::disk::BlockDevice;
-use crate::sync::SpinLock;
+use crate::sync::{Mutex, SpinLock};
 
 use self::chunk::ChunkMap;
 use self::ondisk::*;
@@ -53,7 +54,9 @@ const MODE_SOCKET: u32 = 0o140000;
 
 /// All mutable state for a mounted Btrfs volume.
 ///
-/// Shared across all `BtrfsInode` instances via `Arc<SpinLock<…>>`.
+/// Shared across all `BtrfsInode` instances via `Arc<Mutex<…>>`: a
+/// sleeping lock, because operations and commits do disk I/O while they
+/// hold it, and disk I/O sleeps.
 pub struct BtrfsVolume {
     disk: Arc<dyn BlockDevice>,
     partition_start_lba: u64,
@@ -121,7 +124,7 @@ impl BtrfsVolume {
 /// A VFS inode backed by a Btrfs FS tree object.
 pub struct BtrfsInode {
     btrfs_objectid: u64,
-    volume: Arc<SpinLock<BtrfsVolume>>,
+    volume: Arc<Mutex<BtrfsVolume>>,
     /// Keeps the object alive after its last name is removed (orphan).
     _handle: Arc<()>,
 }
@@ -132,7 +135,7 @@ unsafe impl Sync for BtrfsInode {}
 impl BtrfsInode {
     /// `state` is the locked `volume`, so the object cannot be deleted
     /// between finding it and registering the new inode.
-    fn new(btrfs_objectid: u64, volume: Arc<SpinLock<BtrfsVolume>>, state: &mut BtrfsVolume) -> Arc<dyn Inode> {
+    fn new(btrfs_objectid: u64, volume: Arc<Mutex<BtrfsVolume>>, state: &mut BtrfsVolume) -> Arc<dyn Inode> {
         Arc::new(BtrfsInode {
             btrfs_objectid,
             _handle: state.handle(btrfs_objectid),
@@ -310,40 +313,39 @@ pub fn btrfs_probe(disk: &Arc<dyn BlockDevice>, partition_start_lba: u64) -> boo
     superblock::probe_btrfs_magic(&**disk, partition_start_lba)
 }
 
-/// `commit=` when the mount options do not give it, in seconds. Linux uses
-/// 30; a shorter window loses less on a power cut, and the commit is cheap.
-const DEFAULT_COMMIT_INTERVAL_SECONDS: u64 = 5;
+/// A mounted volume, with its `commit_due_tick` readable without the lock.
+type VolumeEntry = (Arc<AtomicU64>, Arc<Mutex<BtrfsVolume>>);
 
-/// Every mounted volume, with its `commit_due_tick`, for the `commit=` timer
-/// and for sync. Volumes are never unmounted.
-static VOLUMES: SpinLock<Vec<(Arc<AtomicU64>, Arc<SpinLock<BtrfsVolume>>)>> = SpinLock::new(Vec::new());
-
-/// The `commit=N` value of a comma-separated mount option string (the
-/// kernel command line's `rootflags=`), in seconds. 0, a missing value or
-/// a bad one mean the default, as on Linux. Other options are ignored.
-fn commit_interval_seconds(options: &str) -> u64 {
-    options.split(',')
-        .filter_map(|option| option.strip_prefix("commit="))
-        .last()
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|&seconds| seconds > 0)
-        .unwrap_or(DEFAULT_COMMIT_INTERVAL_SECONDS)
-}
+/// Every mounted volume, for the `commit=` timer and `/proc/btrfs`.
+/// Volumes are never unmounted. A `SpinLock` is enough: it is held only to
+/// copy the list, never across a volume lock or disk I/O.
+static VOLUMES: SpinLock<Vec<VolumeEntry>> = SpinLock::new(Vec::new());
 
 /// Commit every volume whose oldest uncommitted change is `commit=`
 /// seconds old.
 ///
 /// Called on every timer tick taken at EL0 (a CPU busy with user code) and
-/// on every pass of the idle loop (an idle CPU). Neither holds a kernel
-/// lock, and the kernel is never preempted at EL1, so no one on this CPU can
-/// hold the volume lock: taking it and doing disk I/O there is as safe as in
-/// a system call. The check costs one atomic load per volume.
+/// on every pass of the idle loop (an idle CPU); neither holds a kernel
+/// lock. The check costs one atomic load per volume.
+///
+/// The volume is taken with `try_lock`: a volume that some task holds is
+/// busy anyway, and the commit runs on a later tick. The idle loop cannot
+/// sleep, so there `try_lock` is the only option; at the EL0 tick it keeps
+/// the interrupted process, which did not ask for the commit, from queueing
+/// behind another task's operation. Once the lock is taken, the commit's
+/// disk I/O sleeps at the EL0 tick (that is process context) and is polled
+/// in the idle loop (`virtio_blk` picks the wait mode).
 pub fn commit_due_volumes() {
     let now = crate::platform::qemu_virt::timer::current_tick();
-    for (due_tick, volume) in VOLUMES.lock().iter() {
-        if now >= due_tick.load(Ordering::Relaxed) {
+    // Collected without allocating when nothing is due (the common case).
+    let due: Vec<Arc<Mutex<BtrfsVolume>>> = VOLUMES.lock().iter()
+        .filter(|(due_tick, _)| now >= due_tick.load(Ordering::Relaxed))
+        .map(|(_, volume)| Arc::clone(volume))
+        .collect();
+    for volume in due {
+        if let Some(mut volume) = volume.try_lock() {
             // A failure re-arms the timer; the data stays in memory.
-            let _ = volume.lock().commit();
+            let _ = volume.commit();
         }
     }
 }
@@ -352,7 +354,9 @@ pub fn commit_due_volumes() {
 /// superblock commits since mount, and whether changes wait for a commit.
 pub fn proc_status() -> String {
     let mut text = String::new();
-    for (_, volume) in VOLUMES.lock().iter() {
+    // A copy of the list: never sleep on a volume while holding `VOLUMES`.
+    let volumes = VOLUMES.lock().clone();
+    for (_, volume) in volumes {
         let volume = volume.lock();
         let end = volume.superblock.label.iter().position(|&b| b == 0).unwrap_or(BTRFS_LABEL_SIZE);
         let label = core::str::from_utf8(&volume.superblock.label[..end]).unwrap_or("?");
@@ -438,7 +442,7 @@ pub fn btrfs_mount(
         uncommitted: BTreeMap::new(),
         freed_by_commit: Vec::new(),
         dirty_nodes: BTreeMap::new(),
-        commit_interval_ticks: commit_interval_seconds(options) * 1000
+        commit_interval_ticks: mount_options::commit_interval_seconds(options) * 1000
             / crate::platform::qemu_virt::timer::TICK_INTERVAL_MS,
         commit_due_tick: Arc::new(AtomicU64::new(u64::MAX)),
         commits: 0,
@@ -449,7 +453,7 @@ pub fn btrfs_mount(
     let _ = volume.delete_closed_orphans();
 
     let due_tick = Arc::clone(&volume.commit_due_tick);
-    let shared = Arc::new(SpinLock::new(volume));
+    let shared = Arc::new(Mutex::new(volume));
     VOLUMES.lock().push((due_tick, Arc::clone(&shared)));
     let mut state = shared.lock();
     let root = BtrfsInode::new(BTRFS_FIRST_FREE_OBJECTID, Arc::clone(&shared), &mut state);

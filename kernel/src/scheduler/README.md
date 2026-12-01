@@ -20,7 +20,7 @@ stateDiagram-v2
     [*] --> Ready: fork / clone / spawn / make_ready
     Ready --> Running: schedule_on_core picks it (activate_incoming)
     Running --> Ready: timer tick at EL0, yield
-    Running --> Blocked: block_current (pipe, socket, terminal read ...)
+    Running --> Blocked: block_current (pipe, socket ...), block_current_uninterruptible (disk, sync::Mutex)
     Running --> Waiting: sys_wait, no child changed yet
     Running --> Sleeping: nanosleep, poll timeout, futex wait
     Running --> Stopped: stop_current (SIGSTOP, SIGTSTP, SIGTTIN, SIGTTOU)
@@ -42,11 +42,11 @@ stateDiagram-v2
 | `Stopped` | Job-control stop, until `SIGCONT` or `SIGKILL`. | No |
 | `Zombie { exit_code }` | Exited; the slot keeps the exit code for the parent. | No |
 
-The idle process (`Pid::IDLE`, slot 0) is the boot context of each CPU: `kernel_main` ends in a loop of `schedule_next` and `wfe`. It is never put in a run queue; the scheduler falls back to it when every queue is empty.
+The idle process (`Pid::IDLE`, slot 0) is the boot context of each CPU: `kernel_main` ends in a loop of `schedule_next`, `fs::btrfs::commit_due_volumes` and `idle_wait_for_interrupt`. The last one waits with `WFI` and then takes the pending interrupt explicitly: `context_switch` does not save PSTATE, so the idle loop may resume with IRQs masked by the task that blocked, and it must still take the disk completion interrupt that wakes that task. It is never put in a run queue; the scheduler falls back to it when every queue is empty.
 
 ## How a switch happens
 
-1. A timer interrupt taken at EL0 (`exception_handler_irq_el0`) or a blocking system call calls `Scheduler::schedule` or `Scheduler::schedule_no_requeue` (the second does not re-queue the current process, for blocking, stopping and exit).
+1. A timer interrupt taken at EL0 (`exception_handler_irq_el0`), an interrupt that woke a task and called `request_reschedule` (the virtio-blk completion), or a blocking system call calls `Scheduler::schedule` or `Scheduler::schedule_no_requeue` (the second does not re-queue the current process, for blocking, stopping and exit).
 2. `RunQueue::pop` takes the first PID of the highest non-empty priority level. There are `PRIORITY_LEVELS = 40` levels, one per nice value from -20 to 19, each a FIFO; the bitmap `non_empty_mask` finds the first non-empty level with `trailing_zeros`.
 3. `save_outgoing_tls` reads `TPIDR_EL0` into the outgoing process; `activate_incoming` marks the new one `Running` and loads its page table into `TTBR0_EL1` (or clears it for the idle process).
 4. The scheduler lock is released, `context_switch` (in `process/context_switch.S`) saves `x19`-`x30` and `SP` of the old process and loads those of the new one, and `ret` continues in the new process's kernel stack. When the old process is chosen again, `context_switch` returns to it and the lock is taken again.
@@ -69,6 +69,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 - **`TPIDR_EL0` is saved on every switch-out**, because user code sets it without a system call.
 - **Stops happen on the way back to EL0.** A sender only marks the signal pending (`send_signal_to`); the target stops itself in `deliver_pending_signals` through `stop_current`. `SIGCONT` and `SIGKILL` resume a stopped process.
 - **Blocking calls return `EINTR` on a signal.** `send_signal_to` moves a `Blocked`, `Sleeping` or `Waiting` target to `Ready`; the system call must then see `Process::has_actionable_signal` and return `EINTR`.
+- **Except uninterruptible waits.** A disk request (`virtio_blk`) and a `sync::Mutex` wait use `block_current_uninterruptible`: a signal still wakes the task, which finds its condition false and blocks again, and only `end_uninterruptible_wait` ends the wait (Linux D state). Why: the task owns a lock or a disk request in flight that nobody else could finish; each such wait lasts at most a few disk operations. `Process::in_uninterruptible_wait` marks it, and `exit_group` sleeps one tick at a time until no other thread of the group is in such a wait before it retires them, so no sleeping lock is left taken by a dead thread.
 - **Orphans go to `bzinit`.** `exit_group` reparents children to `init_pid` so their zombies can be reaped.
 
 ## Files

@@ -139,6 +139,10 @@ The kernel maps them as Device-nGnRnE memory in `memory_init`.
 **musl.**
 A small C standard library. Bazzulto keeps it as an unmodified submodule and applies an overlay from `userspace/libraries/libc/patches/musl/`; see [`userspace/libraries/libc/`](../userspace/libraries/libc/README.md).
 
+**Mutex (sleeping lock).**
+A lock whose waiters sleep in the scheduler instead of spinning, so its owner may itself sleep (wait for the disk) while holding it.
+The kernel's `Mutex` in [`kernel/src/sync/mutex.rs`](../kernel/src/sync/mutex.rs).
+
 **PID 1 (init).**
 The first user process, `bzinit`, started by the kernel; it starts all services and adopts orphaned processes.
 See `set_init_pid` in [`kernel/src/scheduler/mod.rs`](../kernel/src/scheduler/mod.rs) and [`userspace/system/bzinit/`](../userspace/system/bzinit/README.md).
@@ -195,6 +199,9 @@ The TTY is the kernel terminal fed by the virtio keyboard: it handles line editi
 A PTY is a master/slave pair that lets a program act as a terminal for another.
 See [`kernel/src/drivers/tty.rs`](../kernel/src/drivers/tty.rs) and [`kernel/src/drivers/pty.rs`](../kernel/src/drivers/pty.rs).
 
+**Uninterruptible wait (D state).**
+A kernel wait that a signal does not end: the task wakes, sees its condition still false and sleeps again. Bazzulto uses it for disk requests and `sync::Mutex`; Linux shows such tasks in state `D`.
+
 **UEFI / edk2.**
 UEFI is the firmware interface that loads the bootloader; edk2 is the open-source implementation QEMU runs (`edk2-aarch64-code.fd`, set by `UEFI_FW` in the [`Makefile`](../Makefile)).
 
@@ -217,3 +224,6 @@ Bazzulto uses virtio-blk (disks) and virtio-keyboard; see [`kernel/src/platform/
 **Wait status.**
 The integer `wait` returns: exit code in bits 15:8, or the killing signal in bits 6:0, as POSIX encodes it.
 See `sys_wait` in [`kernel/src/systemcalls/process.rs`](../kernel/src/systemcalls/process.rs).
+
+**Write barrier (cache flush).**
+A request that returns only when every earlier write is on durable storage, so writes before it cannot reach the disk after writes issued later. virtio-blk's `VIRTIO_BLK_T_FLUSH`; Btrfs issues one before and after the superblock.

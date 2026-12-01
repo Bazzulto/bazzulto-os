@@ -13,8 +13,11 @@ use core::cell::UnsafeCell;
 
 /// Abstract interface for a block (sector-addressable) storage device.
 ///
-/// All methods are `&self` — implementations use interior mutability
-/// (single-core kernel with IRQs disabled).
+/// All methods are `&self` — implementations use interior mutability.
+/// Every call returns only when the operation is complete, but the caller
+/// may sleep meanwhile: a task blocks until the device's completion
+/// interrupt and other tasks run. So never call these with a `SpinLock`
+/// held that another task could need; hold a `sync::Mutex` instead.
 ///
 /// Reference: Linux `include/linux/blkdev.h` `struct block_device`.
 pub trait BlockDevice: Send + Sync {
@@ -27,8 +30,17 @@ pub trait BlockDevice: Send + Sync {
     /// Write `count` 512-byte sectors starting at `lba` from `buf`.
     ///
     /// `buf` must be at least `count * 512` bytes.
-    /// Returns `true` on success.
+    /// Returns `true` on success. Success means the device accepted the
+    /// data, not that it survives a power cut: a device with a volatile
+    /// write cache may still hold it there, and may write cached sectors
+    /// in any order.
     fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> bool;
+
+    /// Make every write completed before this call durable. A file system
+    /// calls it between writes whose order matters (a write barrier).
+    /// Returns `true` on success; a device without a volatile write cache
+    /// has nothing to do and returns `true`.
+    fn flush(&self) -> bool { true }
 
     /// Total device capacity in 512-byte sectors.
     fn sector_count(&self) -> u64;
@@ -47,8 +59,8 @@ pub trait BlockDevice: Send + Sync {
 /// `BlockDevice` implementation backed by one QEMU virt virtio-blk instance.
 ///
 /// `index` identifies which physical device (0 = diska, 1 = diskb, …).
-/// All I/O is delegated to `platform::qemu_virt::virtio_blk`.
-/// Safety: single-core kernel with IRQs disabled at call sites.
+/// All I/O is delegated to `platform::qemu_virt::virtio_blk`, which
+/// serialises requests per disk with a sleeping lock.
 pub struct VirtioBlkDevice {
     index: usize,
 }
@@ -63,6 +75,10 @@ impl BlockDevice for VirtioBlkDevice {
 
     fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> bool {
         unsafe { crate::platform::qemu_virt::virtio_blk::disk_write_sectors(self.index, lba, count, buf) }
+    }
+
+    fn flush(&self) -> bool {
+        unsafe { crate::platform::qemu_virt::virtio_blk::disk_flush(self.index) }
     }
 
     fn sector_count(&self) -> u64 {

@@ -138,35 +138,30 @@ pub unsafe fn handle_page_fault(fault_address: u64, iss: u32, is_data_abort: boo
             // The page is filled through the HHDM, so it needs no user write
             // permission to be populated.
             let page_flags = virtual_memory::user_page_flags(protection);
+            let Some((new_phys, dst_ptr)) = with_physical_allocator(|phys_alloc| {
+                let new_phys = phys_alloc.alloc()?;
+                Some((new_phys, new_phys.to_virtual(phys_alloc.hhdm_offset()).as_ptr::<u8>()))
+            }) else {
+                return false; // OOM
+            };
+
+            // Zero-fill: the whole page for anonymous memory, the part past
+            // the end of the file for a file mapping.
+            core::ptr::write_bytes(dst_ptr, 0, 4096);
+            if let crate::process::MmapBacking::File { ref inode, file_offset } = backing {
+                // Fill from the backing file, at the page's offset in it.
+                // Outside the allocator closure: the read may sleep on the
+                // disk while other tasks use the allocator.
+                let page_file_offset = file_offset + (page_va - region_base);
+                let buf = core::slice::from_raw_parts_mut(dst_ptr, 4096);
+                let _ = inode.read_at(page_file_offset, buf);
+                // File-backed MAP_PRIVATE pages are mapped CoW (read-only
+                // initially); the write-fault handler will copy on first write.
+                // We map with PAGE_FLAGS_USER_DATA for simplicity here;
+                // proper CoW flagging is a post-v1.0 refinement.
+            }
+
             return with_kernel_page_table(|_kernel_pt, phys_alloc| -> bool {
-                let new_phys = match phys_alloc.alloc() {
-                    Some(p) => p,
-                    None => return false, // OOM
-                };
-                let hhdm = phys_alloc.hhdm_offset();
-                let dst_ptr = new_phys.to_virtual(hhdm).as_ptr::<u8>();
-
-                match backing {
-                    crate::process::MmapBacking::Anonymous => {
-                        // Zero-fill the new page.
-                        core::ptr::write_bytes(dst_ptr, 0, 4096);
-                    }
-                    crate::process::MmapBacking::File { ref inode, file_offset } => {
-                        // Fill from the backing file.
-                        // Page-aligned offset within the file.
-                        let page_file_offset = file_offset
-                            + (page_va - region_base);
-                        // Zero first (handles EOF / short read).
-                        core::ptr::write_bytes(dst_ptr, 0, 4096);
-                        let buf = core::slice::from_raw_parts_mut(dst_ptr, 4096);
-                        let _ = inode.read_at(page_file_offset, buf);
-                        // File-backed MAP_PRIVATE pages are mapped CoW (read-only
-                        // initially); the write-fault handler will copy on first write.
-                        // We map with PAGE_FLAGS_USER_DATA for simplicity here;
-                        // proper CoW flagging is a post-v1.0 refinement.
-                    }
-                }
-
                 // Map into the process's TTBR0 table, unless the page is
                 // already there (another thread of the address space faulted
                 // on it first): overwriting it would lose its data and leak

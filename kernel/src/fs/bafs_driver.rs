@@ -14,7 +14,7 @@
 //
 // Once the adapter satisfies `bafs::BlockDevice`, a
 // `BafsVolume<KernelBlockDeviceAdapter>` can be mounted and shared across
-// inodes via `Arc<SpinLock<…>>`.
+// inodes via `Arc<Mutex<…>>`.
 //
 // Each VFS inode on a BAFS volume is represented by a `BafsVolumeInode` which
 // holds:
@@ -50,7 +50,7 @@ use crate::fs::inode::{
     alloc_inode_number, DirEntry, FsError, Inode, InodeStat, InodeType,
 };
 use crate::hal::disk::BlockDevice as KernelBlockDevice;
-use crate::sync::SpinLock;
+use crate::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // KernelBlockDeviceAdapter — forward kernel I/O to the BAFS trait
@@ -144,7 +144,7 @@ fn map_error(error: BafsError) -> FsError {
 /// A kernel VFS inode that delegates all operations to a shared `BafsVolume`.
 ///
 /// Multiple `BafsVolumeInode` instances share the same
-/// `Arc<SpinLock<KernelBafsVolume>>`.  The spinlock serialises all VFS
+/// `Arc<Mutex<KernelBafsVolume>>`.  The mutex serialises all VFS
 /// operations on that volume.  This matches the locking pattern used by
 /// `fat32.rs`.
 pub struct BafsVolumeInode {
@@ -155,7 +155,7 @@ pub struct BafsVolumeInode {
     /// represents.
     bafs_inode_number: u64,
     /// Shared reference to the mounted BAFS volume.
-    volume: Arc<SpinLock<KernelBafsVolume>>,
+    volume: Arc<Mutex<KernelBafsVolume>>,
 }
 
 unsafe impl Send for BafsVolumeInode {}
@@ -164,7 +164,7 @@ unsafe impl Sync for BafsVolumeInode {}
 impl BafsVolumeInode {
     fn new(
         bafs_inode_number: u64,
-        volume: Arc<SpinLock<KernelBafsVolume>>,
+        volume: Arc<Mutex<KernelBafsVolume>>,
     ) -> Arc<dyn Inode> {
         Arc::new(BafsVolumeInode {
             vfs_inode_number: alloc_inode_number(),
@@ -313,6 +313,6 @@ pub fn bafs_mount_partition(
     let adapter = KernelBlockDeviceAdapter { inner: device, partition_start_lba: start_lba };
     let volume = bafs::volume::bafs_mount(adapter).ok()?;
     let root_inode_number = volume.superblock.root_inode_number;
-    let shared = Arc::new(SpinLock::new(volume));
+    let shared = Arc::new(Mutex::new(volume));
     Some(BafsVolumeInode::new(root_inode_number, shared))
 }

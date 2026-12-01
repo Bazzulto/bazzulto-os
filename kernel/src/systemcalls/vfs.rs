@@ -304,10 +304,12 @@ pub(super) unsafe fn sys_mkdir(dirfd: i32, path_ptr: *const u8, mode: u32) -> i6
 
     // DAC: POSIX mkdir(2) requires write+execute on the parent directory.
     {
+        // Outside the scheduler lock: stat() may sleep on the disk.
+        let parent_stat = parent.stat();
         let denied = crate::scheduler::with_scheduler(|scheduler| {
             match scheduler.current_process() {
                 Some(p) => crate::fs::vfs_check_access(
-                    &parent.stat(), p.euid, p.egid,
+                    &parent_stat, p.euid, p.egid,
                     &p.supplemental_groups, p.ngroups,
                     crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EXECUTE,
                 ).is_err(),
@@ -350,10 +352,12 @@ pub(super) unsafe fn sys_rmdir(dirfd: i32, path_ptr: *const u8) -> i64 {
 
     // DAC: POSIX rmdir(2) requires write+execute on the parent directory.
     {
+        // Outside the scheduler lock: stat() may sleep on the disk.
+        let parent_stat = parent.stat();
         let denied = crate::scheduler::with_scheduler(|scheduler| {
             match scheduler.current_process() {
                 Some(p) => crate::fs::vfs_check_access(
-                    &parent.stat(), p.euid, p.egid,
+                    &parent_stat, p.euid, p.egid,
                     &p.supplemental_groups, p.ngroups,
                     crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EXECUTE,
                 ).is_err(),

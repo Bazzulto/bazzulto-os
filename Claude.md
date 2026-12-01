@@ -135,6 +135,7 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   which includes stop signals; `dispatch` restarts the call (ELR back to the
   SVC, x0 restored) when the process was only stopped and continued. A new
   blocking call must check it too, or the process cannot stop there.
+  Exception: the uninterruptible disk and `sync::Mutex` waits below.
 - **Btrfs writes are transactions**: every change goes through
   `BtrfsVolume::apply` (`fs/btrfs/tree.rs`), which rewrites the path to each
   touched leaf at new addresses in memory (`dirty_nodes`; reads see it).
@@ -142,10 +143,19 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   syncfs, sync, power-off/reboot and every `commit=N` seconds
   (`rootflags=commit=N` on the kernel command line, default 5). Blocks
   are freed with `free_after_commit`, never directly: one the last commit
-  still uses is released only after the next commit. Never block while
-  holding the volume lock (the idle loop and the EL0 tick commit under it),
-  and mount a partition once. Free space exists only in memory, rebuilt at
-  mount.
+  still uses is released only after the next commit. The volume lock is a
+  sleeping `sync::Mutex` held across disk I/O; the commit flushes the disk
+  cache (`BlockDevice::flush`, `VIRTIO_BLK_T_FLUSH`) after the nodes and
+  after the superblock. The idle loop and the EL0 tick commit with
+  `try_lock` only. Mount a partition once. Free space exists only in
+  memory, rebuilt at mount.
+- **Disk I/O sleeps**: a task waiting for a virtio-blk request blocks until
+  the completion interrupt wakes it; the idle task (boot, idle loop) and
+  code under the scheduler lock poll instead. So never do file system I/O
+  inside `with_scheduler` (take `stat()` before it) or with a `SpinLock`
+  held that another task could need: use `sync::Mutex`. Disk and mutex
+  waits are uninterruptible (Linux D state): a signal does not end them,
+  and `exit_group` waits for such threads instead of retiring them.
 - **New files belong to their creator**: after `create`/`mkdir` call
   `give_to_current_process`; check the parent directory with
   `current_process_may` first.

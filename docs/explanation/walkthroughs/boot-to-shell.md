@@ -164,7 +164,7 @@ Where: [`kernel/src/scheduler/mod.rs`](../../../kernel/src/scheduler/mod.rs) `sc
 What happens:
 `scheduler_init` constructs the global `Scheduler` and creates the idle process, `Pid::IDLE` (index 0).
 Every CPU starts "running" the idle process.
-The idle process has no user address space; when nothing else is ready, the CPU waits in `wfe`.
+The idle process has no user address space; when nothing else is ready, the CPU waits in `WFI` (`scheduler::idle_wait_for_interrupt`) and then takes the pending interrupt.
 
 ## Step 9: Phase 4b, virtio devices
 
@@ -259,7 +259,7 @@ Where: `kernel_main` ("4f"); [`kernel/src/scheduler/mod.rs`](../../../kernel/src
 
 What happens:
 `kernel_main` never returns.
-It loops on `schedule_next()` followed by `wfe`.
+It loops on `schedule_next()`, `fs::btrfs::commit_due_volumes()` and `scheduler::idle_wait_for_interrupt()`.
 `schedule_on_core` picks `bzinit`, the only ready process, and calls `context_switch`.
 `context_switch` restores the saved registers of `bzinit` and returns to its saved link register, which is `process_entry_trampoline_el0`.
 The trampoline loads ELR_EL1, SPSR_EL1, SP_EL0 and `x0`-`x30` from the `ExceptionFrame` built in step 12 and executes `eret`.

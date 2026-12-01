@@ -981,6 +981,26 @@ impl Scheduler {
     pub unsafe fn exit_group(&mut self, exit_code: i32) -> ! {
         let pid = self.address_space_owner(self.current_pid());
 
+        // A thread of the group sleeping in an uninterruptible wait may own
+        // a sleeping lock (a Btrfs volume) or have a disk request in flight;
+        // retiring it now would leave that lock taken forever. Wait, one
+        // tick at a time, until no such thread remains: each wait ends
+        // within one disk operation. Linux likewise lets a thread in D state
+        // finish before the group exit completes.
+        let me = self.current_pid();
+        while self.pool.slots.iter().any(|slot| matches!(slot,
+            ProcessSlot::Occupied(process)
+                if process.pid != me
+                    && process.address_space_owner.unwrap_or(process.pid) == pid
+                    && process.in_uninterruptible_wait))
+        {
+            let wake_at_tick = crate::platform::qemu_virt::timer::current_tick() + 1;
+            if let Some(process) = self.pool.get_mut(me) {
+                process.state = ProcessState::Sleeping { wake_at_tick };
+            }
+            self.schedule();
+        }
+
         // Clean up BPM permissiond registration if this is the permissiond process.
         crate::permission::ipc_channel::unregister_permissiond(pid);
 
@@ -1243,6 +1263,37 @@ impl Scheduler {
             process.state = ProcessState::Blocked;
         }
         self.schedule_no_requeue();
+    }
+
+    /// Block the current task in an uninterruptible wait (a `sync::Mutex`
+    /// or a disk request) and schedule away.
+    ///
+    /// The state is the ordinary `Blocked`, so a signal still wakes the task;
+    /// the caller re-checks its condition and blocks again, which is what
+    /// makes the wait uninterruptible. The difference is
+    /// `in_uninterruptible_wait`, which keeps `exit_group` from retiring the
+    /// task while it may own a lock or a disk request. The caller clears it
+    /// with `end_uninterruptible_wait` once its condition holds.
+    ///
+    /// # Safety
+    /// Must be called with IRQs disabled.
+    pub unsafe fn block_current_uninterruptible(&mut self) {
+        if let Some(process) = self.current_process_mut() {
+            process.in_uninterruptible_wait = true;
+        }
+        self.block_current();
+    }
+
+    /// The current task left its uninterruptible wait (see above).
+    pub fn end_uninterruptible_wait(&mut self) {
+        if let Some(process) = self.current_process_mut() {
+            process.in_uninterruptible_wait = false;
+        }
+    }
+
+    /// True if `pid` names a task that exists and has not exited.
+    pub fn is_live_task(&self, pid: Pid) -> bool {
+        self.pool.get(pid).is_some_and(|process| !matches!(process.state, ProcessState::Zombie { .. }))
     }
 
     /// Unblock a process that was previously blocked.
@@ -1738,6 +1789,22 @@ pub(crate) fn scheduler_lock_is_held() -> bool {
     SCHEDULER_RAW_LOCK.load(Ordering::Acquire)
 }
 
+/// Set by an interrupt handler that made a task ready (the virtio-blk
+/// completion), so the IRQ return path to EL0 switches at once instead of
+/// waiting up to one tick: a task waiting for the disk then issues its next
+/// request while the interrupted process keeps the rest of its time.
+static RESCHEDULE_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask the EL0 IRQ return path to call `schedule` (see `RESCHEDULE_REQUESTED`).
+pub fn request_reschedule() {
+    RESCHEDULE_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+/// Consume a pending `request_reschedule`.
+pub fn take_reschedule_request() -> bool {
+    RESCHEDULE_REQUESTED.swap(false, Ordering::Relaxed)
+}
+
 /// Release the scheduler spinlock.
 ///
 /// `store(false, Release)` maps to a store-release (STLR) on AArch64,
@@ -1821,4 +1888,33 @@ pub unsafe fn schedule_next() {
     // schedule_on_core() releases and reacquires the lock around context_switch().
     // On return here the lock is held again; release it now.
     scheduler_raw_lock_release();
+}
+
+/// The idle loop's wait: sleep until an interrupt, then take it.
+///
+/// `context_switch` does not save PSTATE, so the idle loop resumes with
+/// whatever DAIF.I the task that switched to it had: masked, when that task
+/// blocked in a system call. The idle loop must still take interrupts, or a
+/// task blocked on the disk is never woken by the completion interrupt. So:
+///
+///   1. `WFI` with IRQs masked. A pending interrupt wakes WFI even when
+///      PSTATE.I masks it (ARM DDI 0487, "Wait for Interrupt", WFI wake-up
+///      events; Linux's arm64 `cpu_do_idle` relies on the same rule), so an
+///      interrupt that arrived before this point is not slept through.
+///   2. Unmask, `ISB` so the pending interrupt is taken here, at a known
+///      point (the handler may make a task ready), then mask again for the
+///      next `schedule_next`, which runs with IRQs masked.
+///
+/// # Safety
+/// Must be called from the idle loop, without the scheduler lock held.
+pub unsafe fn idle_wait_for_interrupt() {
+    core::arch::asm!(
+        "msr daifset, #2",
+        "wfi",
+        "msr daifclr, #2",
+        "isb",
+        "msr daifset, #2",
+        // Not `nomem`: the interrupt handler writes memory the loop reads.
+        options(nostack),
+    );
 }

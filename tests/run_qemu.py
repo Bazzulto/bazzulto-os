@@ -81,6 +81,7 @@ CASES = [
     ("btrfs: write cache, fsync, sync, commit= timer", "/data/test/test_sync", 0, ["PASS test_sync"], ("yes",)),
     ("libc: *at calls with a directory fd, access modes", "/data/test/test_atcalls", 0, ["PASS test_atcalls"], ("yes",)),
     ("btrfs: commit= mount option", "cat /proc/btrfs", 0, ["BAZZULTO commit=5 ", "BZZUTHOME commit=5 "], ()),
+    ("btrfs: another process runs during a long disk write", "/data/test/test_diskwait", 0, ["PASS test_diskwait"], ("yes",)),
     ("btrfs: sync command commits", "sync; echo cached > /home/user/sc; grep -c 'BZZUTHOME.*dirty=1' /proc/btrfs; sync; grep -c 'BZZUTHOME.*dirty=0' /proc/btrfs; cat /home/user/sc; rm /home/user/sc", 0, ["1", "1", "cached"], ()),
     ("libc: signals interrupt IPC waits", "/data/test/test_ipcintr", 0, ["PASS test_ipcintr"], ("yes",)),
     ("libc: fp state",        "/data/test/test_fpstate", 0, ["PASS test_fpstate"], ("yes",)),

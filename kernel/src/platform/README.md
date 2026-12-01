@@ -14,7 +14,7 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 1. `kernel/src/platform/qemu_virt/mod.rs` `platform_init`: the bring-up order. It is called once from `kernel_main` with the HHDM offset and the Device Tree Blob address from Limine.
 2. `kernel/src/platform/qemu_virt/mod.rs` `irq_dispatch`: what happens on every interrupt: acknowledge, route by INTID, end of interrupt.
 3. `kernel/src/platform/qemu_virt/gicv2.rs` struct `GicV2`: the interrupt controller QEMU `virt` gives by default; `init`, `enable_interrupt`, `acknowledge`, `end_of_interrupt`.
-4. `kernel/src/platform/qemu_virt/virtio_blk.rs` `disk_read_sectors`: a complete device driver: one request, a three-descriptor chain, wait for the interrupt.
+4. `kernel/src/platform/qemu_virt/virtio_blk.rs` `disk_read_sectors`: a complete device driver: one request, a three-descriptor chain, sleep until the interrupt (`blk_do_request`, `disk_irq_handler`).
 
 ## Memory map
 
@@ -79,7 +79,29 @@ Disks and the keyboard come later: `kernel_main` calls `hal::disk::init` and `ha
 ## Contracts
 
 - **Do not send EOI for INTID 1023.** `irq_dispatch` already skips it.
-- **Interrupt handlers run with IRQs masked** and must not block or touch user memory.
+- **Interrupt handlers run with IRQs masked** and must not block or touch user memory. A handler may wake a task (`Scheduler::unblock` under `with_scheduler`, as `disk_irq_handler` does) and then call `scheduler::request_reschedule`, so the EL0 return path switches to it at once.
+
+## How a disk request waits
+
+```mermaid
+sequenceDiagram
+    participant T as task (system call)
+    participant B as virtio_blk blk_do_request
+    participant S as Scheduler
+    participant D as device (QEMU)
+    participant H as disk_irq_handler
+    T->>B: disk_write_sectors (DEVICE_LOCKS[disk] held)
+    B->>D: descriptor chain, QUEUE_NOTIFY
+    B->>S: under the lock: not complete, waiter = me, block_current_uninterruptible
+    S->>S: other tasks run, or the idle loop
+    D->>H: completion interrupt
+    H->>S: unblock(waiter), request_reschedule
+    S->>B: task runs again, used ring advanced: done
+```
+
+One request is in flight per disk, because the descriptor chain and the 4 KiB DMA bounce page belong to the disk; `DEVICE_LOCKS` (a `sync::Mutex` per disk) serialises requests, and a request moves up to 8 sectors (one bounce page). The check of the used ring and the decision to block happen under the scheduler lock with IRQs masked, and the handler reads `waiter` under the same lock, so a completion is never missed. The wait is uninterruptible: a signal wakes the task, it finds the request still in flight and blocks again, because the bounce page cannot be given back before the device returns it. The idle task and code under the scheduler lock poll the used ring with `WFI` instead (`WaitMode::Poll`).
+
+At initialisation the driver accepts feature bit 9, `VIRTIO_BLK_F_FLUSH` (virtio 1.1 §5.2.3), when offered, and `disk_flush` then sends `VIRTIO_BLK_T_FLUSH` (type 4, §5.2.6). QEMU offers it with its default write-back cache and writes through for a driver that does not accept it (`virtio_blk_set_status` in `hw/block/virtio-blk.c`); the boot log shows `flush` or `no flush` per disk.
 - **Every MMIO address must cite** the device tree facts above or `hw/arm/virt.c`. Every register write names the register and the spec section (GIC: IHI 0048B and IHI 0069; timer: ARM ARM DDI 0487 D11; PL031: DDI 0224B; virtio: virtio 1.1 §4.2 and §5).
 - **Virtio uses the legacy (version 1) MMIO transport.** Register offsets in `virtio_blk.rs` and `keyboard_virtio.rs` follow that layout.
 - **Timer registers are banked per core.** Each core arms its own (`ap_timer_arm_this_core`).
@@ -105,4 +127,4 @@ Disks and the keyboard come later: `kernel_main` calls `hal::disk::init` and `ha
 - Limitation: the virtio-mmio base is a constant; it is not read from the DTB.
 - Limitation: `platform_get` has no caller; the recorded `DetectedPlatform` is not used after boot.
 - Limitation: GICv3 secondary cores are not initialised (`ap_gic_cpu_interface_init` only logs a message).
-- Limitation: disk I/O is synchronous; one request is in flight per disk.
+- Limitation: one request is in flight per disk (no request queue), and each is at most one 4 KiB bounce page.

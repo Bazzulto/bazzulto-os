@@ -9,3 +9,8 @@ edition = "2021"
 [[test]]
 name = "pure"
 path = "tests/pure.rs"
+
+# Pure kernel code (the Btrfs mount option parser), included the same way.
+[[test]]
+name = "kernel_pure"
+path = "tests/kernel_pure.rs"

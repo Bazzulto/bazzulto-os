@@ -875,6 +875,13 @@ pub struct Process {
     /// For a thread: the thread-group leader, whose page table and memory map
     /// it runs on. `None` for a process that owns its address space.
     pub address_space_owner: Option<Pid>,
+    /// True while the task sleeps in an uninterruptible kernel wait: for a
+    /// `sync::Mutex` or for a disk request (`virtio_blk`). Like Linux's
+    /// D state, signals do not end such a wait; the task only leaves it
+    /// once it owns what it waited for. `exit_group` does not retire a
+    /// thread in this state, because it may hold a sleeping lock or have a
+    /// disk request in flight that nobody else could finish.
+    pub in_uninterruptible_wait: bool,
 
     // --- Capabilities ---
     /// Process capability bitmask.
@@ -1054,6 +1061,7 @@ impl Process {
             tls_base: 0,
             is_thread: false,
             address_space_owner: None,
+            in_uninterruptible_wait: false,
             capabilities: 0,
             sys_time_ticks: 0,
             // bzinit (PID 1) boots with full trust — it distributes narrower

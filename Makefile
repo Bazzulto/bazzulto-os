@@ -108,6 +108,7 @@ DISK_FILES := \
 	tests/libc/test_bpmnotty:/data/test/test_bpmnotty \
 	tests/libc/test_special:/data/test/test_special \
 	tests/libc/test_sync:/data/test/test_sync \
+	tests/libc/test_diskwait:/data/test/test_diskwait \
 	tests/libc/test_atcalls:/data/test/test_atcalls \
 	tests/dynlink/test_dynamic:/data/test/test_dynamic \
 	tests/dynlink/test_dynprocess:/data/test/test_dynprocess \
