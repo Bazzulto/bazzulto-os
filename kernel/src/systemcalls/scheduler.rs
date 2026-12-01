@@ -71,7 +71,7 @@ pub fn terminal_read_check() -> i64 {
 ///
 /// Reference: POSIX.1-2017 tcsetpgrp(3).
 pub(super) unsafe fn set_terminal_foreground_pgid(pgid: u32) -> i64 {
-    crate::scheduler::with_scheduler(|scheduler| {
+    let result = crate::scheduler::with_scheduler(|scheduler| {
         let session_id = match scheduler.current_process() {
             Some(process) => process.sid,
             None => return ESRCH,
@@ -82,7 +82,14 @@ pub(super) unsafe fn set_terminal_foreground_pgid(pgid: u32) -> i64 {
         TERMINAL_SESSION_ID.store(session_id, Ordering::Relaxed);
         TERMINAL_FOREGROUND_PGID.store(pgid, Ordering::Relaxed);
         0
-    })
+    });
+    // A Ctrl-C typed while the old group had no process goes to this one
+    // (drivers/tty.rs, "Signal delivery"). Outside `with_scheduler`: the
+    // delivery takes the scheduler lock itself.
+    if result == 0 {
+        crate::drivers::tty::tty_foreground_changed();
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------

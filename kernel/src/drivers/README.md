@@ -64,6 +64,7 @@ The **display pipe** exists because the terminal on screen is drawn by `bzdispla
 The terminal belongs to one process group, set with `tcsetpgrp` (`TIOCSPGRP` in `sys_ioctl`, `kernel/src/systemcalls/terminal.rs`).
 
 - `deliver_signal_to_foreground` sends Ctrl-C / Ctrl-Z / Ctrl-\ signals to `terminal_foreground_pgid()` with `Scheduler::send_signal_to_group`. Nothing is sent before a group has been set.
+- A signal key that finds no live process in the foreground group is held, and sent by `tty_foreground_changed` to the next group made the foreground (`set_terminal_foreground_pgid`, from `tcsetpgrp`). The group is empty between a job's exit and its shell's `tcsetpgrp`; system calls run with IRQs masked, so a key typed while the job exits is taken exactly in that gap, when the shell returns from `waitpid`. Without the hold, `while true; do id; done` ignored Ctrl-C about one time in twenty. Regression case: `jobs: ctrl-c with an empty foreground group` (`tests/libc/test_emptyfg.c`).
 - `tty_read_bytes` first calls `terminal_read_check`. A process of the terminal's session that is not in the foreground group gets `SIGTTIN` for its group and the read returns `EINTR`; if it ignores or blocks `SIGTTIN`, the read returns `EIO` (POSIX.1-2017 §11.1.4).
 - While waiting, the read returns `EINTR` as soon as `Process::has_actionable_signal()` is true, so Ctrl-Z can stop a process blocked in a read.
 

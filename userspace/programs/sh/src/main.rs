@@ -410,6 +410,16 @@ impl ShellState {
                 set_signal_disposition(signal, SignalDisposition::Default, self.is_interactive);
             }
         }
+        // The interactive shell ignores SIGQUIT and SIGTERM itself
+        // (`set_signal_disposition`); what it runs gets the default action
+        // back, unless a trap ignores them.
+        if self.is_interactive {
+            for signal in [SIGQUIT, SIGTERM] {
+                if !self.traps.iter().any(|(trapped, action)| *trapped == signal && action.is_empty()) {
+                    set_signal_disposition(signal, SignalDisposition::Default, false);
+                }
+            }
+        }
         for job in &mut self.jobs { job.inherited = true; }
         self.job_control = false;
     }
@@ -584,69 +594,109 @@ fn term_write(bytes: &[u8]) {
 /// columns, x pixels, y pixels.
 const TIOCGWINSZ: u64 = 0x5413;
 
-/// The terminal's width in columns (the grid bzdisplayd published), or 80,
-/// the kernel's default, when the terminal does not say.
-fn terminal_columns() -> usize {
+/// The terminal's size as (rows, columns): the grid bzdisplayd published,
+/// or 25 by 80, the kernel's default, when the terminal does not say.
+fn terminal_size() -> (usize, usize) {
     let mut size = [0u16; 4];
-    if raw::raw_ioctl(0, TIOCGWINSZ, size.as_mut_ptr() as u64) == 0 && size[1] > 0 {
-        size[1] as usize
+    if raw::raw_ioctl(0, TIOCGWINSZ, size.as_mut_ptr() as u64) == 0 && size[0] > 0 && size[1] > 0 {
+        (size[0] as usize, size[1] as usize)
     } else {
-        80
+        (25, 80)
     }
 }
 
 /// The edited line on screen: where the terminal's cursor is, so that the
 /// editor can move it anywhere on a line that wraps over several rows
 /// (`line_layout.rs`). Positions are cell offsets from the first cell of
-/// the prompt; byte `i` of the line is at `prompt_width + i`.
+/// the prompt; byte `i` of the line is at `prompt_width + i`, and an
+/// offset's row of the line is `offset / columns`.
 ///
 /// Invariant: the terminal's cursor is at offset `cursor`, never in a
 /// deferred wrap (`show` writes a newline when the text ends at the right
-/// margin). Every write of the line goes through `show`, every move
-/// through `move_to`.
+/// margin). Every write of the line goes through `show` or `paint_window`,
+/// every move through `move_to`.
 struct LineView {
+    /// The prompt's cells, to paint it again (`paint_window`).
+    prompt: Vec<char>,
     prompt_width: usize,
+    rows: usize,
     columns: usize,
     cursor: usize,
+    /// The row of the line on the screen's top row, known once the line
+    /// has been taller than the screen (`line_layout.rs`, "A line taller
+    /// than the screen"); `None` while all of it fits.
+    top: Option<usize>,
 }
 
 impl LineView {
     /// The view of a line about to be typed after `prompt`, which was just
-    /// written on a fresh row.
+    /// written at the left margin of a row.
     fn after_prompt(prompt: &str) -> LineView {
-        let mut view = LineView { prompt_width: 0, columns: terminal_columns(), cursor: 0 };
+        let (rows, columns) = terminal_size();
+        let mut view = LineView { prompt: Vec::new(), prompt_width: 0, rows, columns, cursor: 0, top: None };
         view.prompt_written(prompt);
         view
     }
 
     /// The prompt is on screen and the cursor right after it.
     fn prompt_written(&mut self, prompt: &str) {
-        self.prompt_width = line_layout::prompt_width(prompt);
+        self.prompt = line_layout::prompt_cells(prompt);
+        self.prompt_width = self.prompt.len();
         self.cursor = self.prompt_width;
+        self.top = None;
         if line_layout::ends_in_deferred_wrap(self.cursor, self.columns) {
             term_write(b"\r\n");
         }
     }
 
-    /// Move the cursor before byte `index` of the line.
-    fn move_to(&mut self, index: usize) {
+    /// Move the cursor before byte `index` of the line. A row of a tall
+    /// line that is off the screen is brought in first (`paint_window`).
+    fn move_to(&mut self, line: &[u8], index: usize) {
         let offset = self.prompt_width + index;
+        let row = offset / self.columns;
+        if let Some(top) = self.top {
+            if row < top || row >= top + self.rows {
+                self.paint_window(line, line_layout::window_top(top, row, self.rows));
+            }
+        }
         term_write(&line_layout::motion(self.cursor, offset, self.columns));
         self.cursor = offset;
+    }
+
+    /// Clear the screen and paint the rows `top..top + rows` of the prompt
+    /// and the line on it; the cursor goes to the first of them. Only the
+    /// prompt's characters are painted, not its colors.
+    fn paint_window(&mut self, line: &[u8], top: usize) {
+        let first = top * self.columns;
+        let end = (self.prompt_width + line.len()).min(first + self.rows * self.columns);
+        let mut text = String::from("\x1b[2J");
+        for offset in first..end {
+            text.push(match offset.checked_sub(self.prompt_width) {
+                Some(index) => line[index] as char,
+                None => self.prompt[offset],
+            });
+        }
+        // The last cell drawn may leave the cursor in the deferred wrap:
+        // ESC[H ends it, on the screen's first cell.
+        text.push_str("\x1b[H");
+        term_write(text.as_bytes());
+        self.top = Some(top);
+        self.cursor = first;
     }
 
     /// Draw the line from byte `from` to its end, erase what an older,
     /// longer line left after it (`ESC[J`, every row below too), and put
     /// the cursor before byte `position`.
     fn show(&mut self, line: &[u8], from: usize, position: usize) {
-        self.move_to(from);
+        self.move_to(line, from);
         term_write(&line[from..]);
         self.cursor = self.prompt_width + line.len();
         if from < line.len() && line_layout::ends_in_deferred_wrap(self.cursor, self.columns) {
             term_write(b"\r\n");
         }
+        self.top = line_layout::top_after_drawing(self.top, self.cursor / self.columns, self.rows);
         term_write(b"\x1b[J");
-        self.move_to(position);
+        self.move_to(line, position);
     }
 
     /// Draw the prompt and the whole line on a fresh row.
@@ -659,12 +709,21 @@ impl LineView {
     /// Leave the line: the cursor goes to a fresh row below its end, so
     /// that what comes next does not draw over it.
     fn leave(&mut self, line: &[u8]) {
-        self.move_to(line.len());
+        self.move_to(line, line.len());
         // At the right margin `show` already went to the next row.
         if !line_layout::ends_in_deferred_wrap(self.cursor, self.columns) {
             term_write(b"\n");
         }
     }
+}
+
+/// Before PS1: start the prompt at the left margin even when the output
+/// before it did not end with a newline (`line_layout::prompt_sp`), in the
+/// terminal's default color (`read_command_line`).
+fn start_prompt_row() {
+    let mut bytes = b"\x1b[39m".to_vec();
+    bytes.extend_from_slice(&line_layout::prompt_sp(terminal_size().1));
+    term_write(&bytes);
 }
 
 /// Interactive line editor with cursor movement support.
@@ -722,7 +781,7 @@ fn read_key(state: &mut ShellState, prompt: &str, line: &[u8], cursor: usize, sa
                 view.leave(line);
                 run_pending_traps(state);
                 tty_enter_raw_mode();
-                term_write(b"\x1b[39m");
+                start_prompt_row();
                 view.redraw(prompt, line, cursor);
             }
             continue;
@@ -800,23 +859,23 @@ fn read_line_inner(
             // Ctrl+A — home.
             0x01 => {
                 *pos = 0;
-                view.move_to(*pos);
+                view.move_to(line, *pos);
             }
 
             // Ctrl+E — end.
             0x05 => {
                 *pos = line.len();
-                view.move_to(*pos);
+                view.move_to(line, *pos);
             }
 
             // Ctrl+B — left.
             0x02 => {
-                if *pos > 0 { *pos -= 1; view.move_to(*pos); }
+                if *pos > 0 { *pos -= 1; view.move_to(line, *pos); }
             }
 
             // Ctrl+F — right.
             0x06 => {
-                if *pos < line.len() { *pos += 1; view.move_to(*pos); }
+                if *pos < line.len() { *pos += 1; view.move_to(line, *pos); }
             }
 
             // Ctrl+U — kill entire line.
@@ -847,8 +906,8 @@ fn read_line_inner(
             0x1B => {
                 if let Some(b'[') = read_byte() {
                     match read_byte() {
-                        Some(b'C') => { if *pos < line.len() { *pos += 1; view.move_to(*pos); } }
-                        Some(b'D') => { if *pos > 0 { *pos -= 1; view.move_to(*pos); } }
+                        Some(b'C') => { if *pos < line.len() { *pos += 1; view.move_to(line, *pos); } }
+                        Some(b'D') => { if *pos > 0 { *pos -= 1; view.move_to(line, *pos); } }
                         Some(b'A') => {
                             if history_index > 0 {
                                 if history_index == history.len() { unsent_line = line.clone(); }
@@ -865,16 +924,16 @@ fn read_line_inner(
                                 }
                             }
                         }
-                        Some(b'H') => { *pos = 0; view.move_to(*pos); }
-                        Some(b'F') => { *pos = line.len(); view.move_to(*pos); }
+                        Some(b'H') => { *pos = 0; view.move_to(line, *pos); }
+                        Some(b'F') => { *pos = line.len(); view.move_to(line, *pos); }
                         Some(b'3') => {
                             if read_byte() == Some(b'~') && *pos < line.len() {
                                 line.remove(*pos);
                                 view.show(line, *pos, *pos);
                             }
                         }
-                        Some(b'1') => { if read_byte() == Some(b'~') { *pos = 0; view.move_to(*pos); } }
-                        Some(b'4') => { if read_byte() == Some(b'~') { *pos = line.len(); view.move_to(*pos); } }
+                        Some(b'1') => { if read_byte() == Some(b'~') { *pos = 0; view.move_to(line, *pos); } }
+                        Some(b'4') => { if read_byte() == Some(b'~') { *pos = line.len(); view.move_to(line, *pos); } }
                         // Page Up / Page Down: consume the final '~'.
                         Some(b'5') | Some(b'6') => { read_byte(); }
                         _ => {}
@@ -1023,6 +1082,8 @@ fn remember_line(line: &str, history: &mut Vec<String>, state: &ShellState) {
 }
 
 pub(crate) const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
+const SIGTERM: i32 = 15;
 const SIGTSTP: i32 = 20;
 const SIGTTIN: i32 = 21;
 const SIGTTOU: i32 = 22;
@@ -1075,6 +1136,10 @@ pub(crate) fn set_signal_disposition(signal: i32, disposition: SignalDisposition
         // when it is in the foreground (running a built-in or a loop) and
         // only stops the running command line.
         SignalDisposition::Default if signal == SIGINT && interactive => interrupt_handler as usize as u64,
+        // POSIX sh, "Asynchronous Events": an interactive shell ignores
+        // SIGQUIT and SIGTERM, so Ctrl-\ or a stray `kill` does not end
+        // the session; `trap - QUIT` keeps it that way.
+        SignalDisposition::Default if (signal == SIGQUIT || signal == SIGTERM) && interactive => 1,
         SignalDisposition::Default => 0, // SIG_DFL
         SignalDisposition::Ignore => 1,  // SIG_IGN
         SignalDisposition::Trap => trap_handler as usize as u64,
@@ -1105,7 +1170,9 @@ fn shell_main(state: &mut ShellState) {
     write_out("Bazzulto sh\r\n");
     let mut history: Vec<String> = Vec::new();
     if state.is_interactive {
-        set_signal_disposition(SIGINT, SignalDisposition::Default, true);
+        for signal in [SIGINT, SIGQUIT, SIGTERM] {
+            set_signal_disposition(signal, SignalDisposition::Default, true);
+        }
         history = load_history(state);
         // §2.11 job control: lead a process group that owns the terminal, and
         // let Ctrl-Z and terminal access stop only the jobs.
@@ -1182,7 +1249,7 @@ fn read_command_line(state: &mut ShellState, history: &mut Vec<String>, continua
     // starts) as well as the first. A separate write, so the prompt still
     // starts a `[stderr]` line on the serial console.
     if state.is_interactive {
-        write_err("\x1b[39m");
+        if continuation { write_err("\x1b[39m"); } else { start_prompt_row(); }
     }
     write_err(&prompt);
 

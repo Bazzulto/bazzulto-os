@@ -123,6 +123,7 @@ sequenceDiagram
     participant T as Timer::init
     participant R as rtc::Pl031Rtc
     participant E as exceptions_init
+    Main->>Main: per_cpu_init(0), the boot CPU's TPIDR_EL1
     Main->>P: platform_init(hhdm_offset, dtb_phys_addr)
     P->>DTB: find UART, GIC, timer, memory, CPUs
     P->>V: probe the virtio-mmio slots
@@ -141,7 +142,9 @@ It initialises the Generic Interrupt Controller (GIC), version 2 or 3 depending 
 The PL031 real-time clock gives the wall-clock time at boot; `vdso_set_boot_rtc_seconds` copies it into the vDSO data page so `clock_gettime` can run in user space without a syscall.
 Last, `exceptions_init` writes the vector table address to VBAR_EL1 and clears the IRQ mask (`msr daifclr, #2`).
 
-Why it is done this way: the vector table must be installed before IRQs are unmasked, so that the first timer interrupt has a handler.
+Before `platform_init`, `kernel_main` calls `per_cpu_init(0)` for the boot CPU: the timer interrupt handler reaches the scheduler, which reads the per-CPU block through `TPIDR_EL1` (`smp::current_cpu`).
+
+Why it is done this way: the vector table must be installed before IRQs are unmasked, so that the first timer interrupt has a handler, and the per-CPU block must be set before that, so that the handler finds it. It used to be set in Phase 3.5, after IRQs were unmasked: on a slow host the first tick came in between and the kernel panicked ("TPIDR_EL1 is zero").
 
 ## Step 7: Phase 3.5, secondary cores
 
@@ -149,7 +152,7 @@ Where: `kernel_main` ("Phase 3.5"); [`kernel/src/smp/mod.rs`](../../../kernel/sr
 
 What happens:
 `kernel_main` walks the CPUs listed in the Limine SMP response.
-For the boot CPU (the bootstrap processor, BSP) it calls `per_cpu_init(0)`.
+The boot CPU (the bootstrap processor, BSP) is skipped: its per-CPU data, CPU 0, was set in step 6.
 For each other CPU (an application processor, AP) it stores the CPU number in `extra_argument` and then writes `ap_entry` into `goto_address`; Limine's parked core sees the write and jumps there.
 Each AP switches to its own stack, installs per-CPU data and the vector table, enables its GIC CPU interface and timer, increments `AP_ONLINE_COUNT`, and enters the same idle loop as the BSP (step 14).
 The BSP waits, with a timeout, until all APs are online.

@@ -24,12 +24,12 @@ current_cpu():             mrs tpidr_el1 -> &mut PerCpuData
 
 ## Who calls it, and what it calls
 
-- Called by: `kernel_main` (`per_cpu_init(0)` for the BSP, `ap_entry` as each AP's `goto_address`, `AP_ONLINE_COUNT`), the scheduler (`current_cpu`, `MAX_CPUS`), and `arch/arm64/exceptions` (`MAX_CPUS` sizes the emergency stacks).
+- Called by: `kernel_main` (`per_cpu_init(0)` for the BSP, before `platform_init` unmasks IRQs, `ap_entry` as each AP's `goto_address`, `AP_ONLINE_COUNT`), the scheduler (`current_cpu`, `MAX_CPUS`), and `arch/arm64/exceptions` (`MAX_CPUS` sizes the emergency stacks).
 - Calls: `arch::arm64::exceptions::exceptions_init`, `platform::qemu_virt::ap_gic_cpu_interface_init`, `platform::qemu_virt::ap_timer_arm_this_core`, `scheduler::schedule_next`.
 
 ## Contracts
 
-- **`per_cpu_init` before `current_cpu`.** Until `TPIDR_EL1` is set, `current_cpu` reads a null pointer. `Scheduler::current_cpu_id` clamps the id to `MAX_CPUS - 1` as a guard.
+- **`per_cpu_init` before `current_cpu`, and so before IRQs are unmasked.** Until `TPIDR_EL1` is set, `current_cpu` reads a null pointer, and the timer interrupt reaches it through the scheduler. `Scheduler::current_cpu_id` clamps the id to `MAX_CPUS - 1` as a guard.
 - **`MAX_CPUS = 4` is hard-coded in assembly.** `kernel_stack_overflow` in `vectors.S` masks the CPU number with `#3`; a `const` assertion in `exceptions/mod.rs` fails the build if `MAX_CPUS` changes.
 - **The BSP is always CPU 0.** APs take Limine's `processor_id` as their id, passed in `SmpCpuInfo::extra_argument`, which the BSP writes before `goto_address`.
 - **Each AP has a static 64 KiB stack** (`AP_STACKS`, indexed by `cpu_id - 1`); the BSP uses the boot stack from `start.S`.

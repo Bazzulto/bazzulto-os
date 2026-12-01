@@ -99,6 +99,7 @@ DISK_FILES := \
 	tests/libc/test_file:/data/test/test_file \
 	tests/libc/test_mprotect:/data/test/test_mprotect \
 	tests/libc/test_jobctl:/data/test/test_jobctl \
+	tests/libc/test_emptyfg:/data/test/test_emptyfg \
 	tests/libc/test_utimensat:/data/test/test_utimensat \
 	tests/libc/test_fchdir:/data/test/test_fchdir \
 	tests/libc/test_rawsvc:/data/test/test_rawsvc \
