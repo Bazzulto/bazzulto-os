@@ -41,7 +41,7 @@ const GICC_PHYS_BASE: u64 = 0x08010000;
 /// PL011 UART0 physical base address on QEMU virt.
 pub const UART_PHYS_BASE: u64 = 0x09000000;
 
-/// Base of the virtio-mmio window: 32 slots of 0x200 bytes
+/// Size of the virtio-mmio window: 32 slots of 0x200 bytes
 /// (`virtio_mmio::VIRTIO_MMIO_BASE`, QEMU hw/arm/virt.c `virt_memmap[VIRT_MMIO]`).
 const VIRTIO_MMIO_WINDOW_SIZE: u64 = virtio_mmio::VIRTIO_MMIO_STRIDE * virtio_mmio::VIRTIO_MMIO_COUNT as u64;
 

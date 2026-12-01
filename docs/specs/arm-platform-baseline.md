@@ -616,16 +616,20 @@ PCIe-only devices, and on at least one machine from another vendor.
 
 ## Current debt against this baseline
 
-The kernel at the start of 1.1 breaks these rules; each is removed in P1
-(bz-i35, bz-cu2):
+The kernel breaks these rules; each is removed in milestone P1 (epic
+bz-i35), most of them in release 1.1 phase P2 (bz-i35.2). Phase P1 (bz-cu2)
+confined them to the platform layer:
 
-- `kernel/src/platform/qemu_virt/timer.rs` uses the EL1 physical timer
-  (`CNTP_*`) and assumes INTID 30 (breaks section 6).
+- `kernel/src/arch/arm64/timer.rs` uses the EL1 physical timer
+  (`CNTP_*`), and `kernel/src/platform/qemu_virt/mod.rs` assumes its INTID
+  is 30 (breaks section 6).
 - `kernel/src/drivers/uart.rs` programs `UARTIBRD`/`UARTFBRD`/`UARTLCR_H` for
   a fixed clock (breaks section 7).
 - `kernel/src/platform/qemu_virt/rtc.rs` reads a PL031 at a fixed address
   (breaks section 10).
 - `kernel/src/platform/qemu_virt/` hardcodes the GIC, UART and virtio-mmio
-  addresses from the QEMU DTB (breaks sections 1, 5, 7, 11).
+  addresses and the timer, UART and virtio INTIDs from the QEMU DTB; since
+  P1 only that folder may hold them (`tools/check_hardware_boundary.py`)
+  (breaks sections 1, 5, 7, 11).
 - `kernel/src/main.rs` issues the Limine MP request (`SMP_REQUEST`) and uses
   Limine base revision 0 (breaks sections 2 and 9).

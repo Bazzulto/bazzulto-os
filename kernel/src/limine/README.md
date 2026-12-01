@@ -25,7 +25,7 @@ Source of truth: the Limine protocol specification and `limine.h` in the Limine 
 | `MEMMAP_REQUEST` | `MemmapRequest` / `MemmapEntry` | Physical memory allocator; only `MEMMAP_USABLE` ranges are taken. |
 | `KERNEL_ADDRESS_REQUEST` | `KernelAddressRequest` / `KernelAddressResponse` | Physical and virtual base of the kernel image, for the kernel page tables. |
 | `BOOTLOADER_INFO_REQUEST` | `BootloaderInfoRequest` / `BootloaderInfoResponse` | Name and version, printed on the console. |
-| `DEVICE_TREE_BLOB_REQUEST` | `DeviceTreeBlobRequest` / `DeviceTreeBlobResponse` | Address of the Device Tree Blob, passed to `platform_init`. |
+| `DEVICE_TREE_BLOB_REQUEST` | `DeviceTreeBlobRequest` / `DeviceTreeBlobResponse` | Address of the Device Tree Blob, passed to `hal::platform::init`. |
 | `SMP_REQUEST` | `SmpRequest` / `SmpResponse` / `SmpCpuInfo` | Secondary cores are started by writing `goto_address` with a volatile store. |
 | `KERNEL_FILE_REQUEST` | `KernelFileRequest` / `LimineFile` | The `cmdline` string; `root=` selects the root partition. |
 

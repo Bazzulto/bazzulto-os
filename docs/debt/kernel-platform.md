@@ -1,16 +1,16 @@
 # Debt: kernel platform, portability and SMP assumptions
 
 Board code lives in `kernel/src/platform/` (start with its [README](../../kernel/src/platform/README.md)); the hardware abstraction layer (HAL) in `kernel/src/hal/`.
-The background is in [Hardware abstraction](../explanation/hardware-abstraction.md) and [ADR 0009](../decisions/0009-hardware-abstraction-layer.md).
+The background is in [Hardware abstraction](../explanation/hardware-abstraction.md), [ADR 0009](../decisions/0009-hardware-abstraction-layer.md) and [ADR 0011](../decisions/0011-generic-arm-platform-baseline.md).
 What counts as debt, and how to add an item: [README](README.md).
 
-### The kernel calls `platform::qemu_virt` directly
+### Board facts are constants in `platform/qemu_virt`
 
-- Where: 12 files outside `platform/` and `hal/` (38 lines, counted 2026-11-28), among them `main.rs`, `scheduler/mod.rs`, `smp/mod.rs`, `arch/arm64/exceptions/mod.rs`, `systemcalls/time.rs`, `fs/procfs.rs`, `fs/btrfs/ops.rs`. Most are `qemu_virt::timer` (`current_tick`, `TICK_INTERVAL_MS`, 31 lines) and `qemu_virt::rtc::wall_clock_now` (4 lines). `drivers/uart.rs` `early_init` hard-codes the PL011 at `0x09000000` instead of the address found in the device tree.
-- Limitation: ARM-standard hardware (Generic Timer, GICv2/v3, PL011, PL031) is reached through the QEMU board module. `hal/` and the `Platform` trait (`platform/platform_trait.rs`) exist but are mostly unused.
-- Impact: any other board (a Raspberry Pi, for example) means editing the scheduler, system calls and filesystems.
-- Fix: move ARM-standard drivers to `arch/arm64` or `drivers/`, route callers through `hal/`, keep `platform/qemu_virt` for board facts and virtio, and add a `make test` check that forbids `qemu_virt::` outside `platform/` and `hal/` ([ADR 0009](../decisions/0009-hardware-abstraction-layer.md)).
-- Issue: bz-cu2.
+- Where: `kernel/src/platform/qemu_virt/mod.rs` (`GICD_PHYS_BASE`, `GICC_PHYS_BASE`, `UART_PHYS_BASE`, `INTID_TIMER`, `INTID_UART`, `PSCI_CONDUIT`, `platform_mmio_regions`), `qemu_virt/virtio_mmio.rs` (`VIRTIO_MMIO_BASE`, `VIRTIO_MMIO_INTID_BASE`), `qemu_virt/rtc.rs` (`PL031_PHYS_BASE`), `platform/dtb.rs` `DtbInfo::qemu_virt_defaults`.
+- Limitation: the kernel reaches hardware only through `hal/` since release 1.1 phase P1, and `tools/check_hardware_boundary.py` keeps addresses and INTID literals inside `platform/`; but those values are still QEMU `virt` constants, not read from the firmware.
+- Impact: the kernel runs only on QEMU `virt`; it breaks the "no hardcoded hardware" rule of CLAUDE.md and the [Arm platform baseline](../specs/arm-platform-baseline.md) sections 1, 5, 6, 7, 9, 10 and 11.
+- Fix: read them from the devicetree (P2) and ACPI (P3), as [release 1.1](../releases/1.1.md) plans; then delete the constants and their allow-list entries.
+- Issue: bz-i35.2 (devicetree), bz-i35.3 (ACPI and the PSCI conduit).
 
 ### `exit_group` assumes one CPU
 

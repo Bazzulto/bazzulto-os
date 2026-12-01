@@ -1,6 +1,6 @@
 # Architecture (AArch64)
 
-This folder holds the code that only makes sense on an ARMv8-A CPU: the first instruction the kernel runs, and the exception vector table that every system call, page fault and interrupt passes through. It saves the interrupted CPU state into an `ExceptionFrame`, calls a Rust handler, and restores the state with `eret`. It does not decide what to do with an exception: system calls go to [`systemcalls`](../systemcalls/README.md), page faults to [`memory`](../memory/README.md), interrupts to `platform::irq_dispatch`, and process switches to [`scheduler`](../scheduler/README.md).
+This folder holds the code that only makes sense on an ARMv8-A CPU: the first instruction the kernel runs, the exception vector table that every system call, page fault and interrupt passes through, and the drivers for hardware the Arm architecture itself defines (the Generic Interrupt Controller, the Generic Timer and the PSCI firmware calls). It saves the interrupted CPU state into an `ExceptionFrame`, calls a Rust handler, and restores the state with `eret`. It does not decide what to do with an exception: system calls go to [`systemcalls`](../systemcalls/README.md), page faults to [`memory`](../memory/README.md), interrupts to `hal::irq::dispatch`, and process switches to [`scheduler`](../scheduler/README.md).
 
 New to the code base? Read [ARCHITECTURE.md](../../../ARCHITECTURE.md) first, and [What happens from power-on to the shell prompt](../../../docs/explanation/walkthroughs/boot-to-shell.md) for the full boot path. Terms such as EL0, ELR and HHDM are in the [glossary](../../../docs/glossary.md).
 
@@ -13,7 +13,7 @@ New to the code base? Read [ARCHITECTURE.md](../../../ARCHITECTURE.md) first, an
 
 ## How an exception enters and leaves
 
-The CPU jumps to `VBAR_EL1 + offset`, where the offset depends on where the exception came from and what kind it is (ARM ARM DDI 0487 §D1.10.2). `exceptions_init` writes `VBAR_EL1`; `platform::qemu_virt::platform_init` calls it after the GIC is ready, and `smp::ap_entry` calls it on each secondary core.
+The CPU jumps to `VBAR_EL1 + offset`, where the offset depends on where the exception came from and what kind it is (ARM ARM DDI 0487 §D1.10.2). `exceptions_init` writes `VBAR_EL1`; `platform::qemu_virt::platform_init` (reached through `hal::platform::init`) calls it after the GIC is ready, and `smp::ap_entry` calls it on each secondary core.
 
 | Offset from `VBAR_EL1` | Taken from | Kind | Stub in `vectors.S` | Rust handler |
 |---|---|---|---|---|
@@ -54,12 +54,29 @@ top of KernelStack ────────────────────�
 - **Data or instruction abort from EL0**: calls `memory::handle_page_fault`. If it returns `false`, the process gets SIGSEGV through `systemcalls::kill_current_process`.
 - **Anything else** (misaligned PC or SP, `brk`, undefined instruction): the process dies with SIGBUS, SIGTRAP or SIGILL, as Linux does. The kernel never halts for a user mistake.
 
-`exception_handler_irq_el0` calls `platform::irq_dispatch`, charges the tick to the process (`account_timer_tick`), calls `Scheduler::schedule` when a timer tick happened, and finally `systemcalls::deliver_pending_signals`. This is the only place where a process that never makes a system call is preempted.
+`exception_handler_irq_el0` calls `hal::irq::dispatch`, charges the tick to the process (`account_timer_tick`), calls `Scheduler::schedule` when a timer tick happened, and finally `systemcalls::deliver_pending_signals`. This is the only place where a process that never makes a system call is preempted.
 
 ## Who calls it, and what it calls
 
 - Called by: the CPU (exceptions), Limine (`_start`), `platform_init` and `smp::ap_entry` (`exceptions_init`), `Scheduler::fork` (uses `fork_child_resume` as the child's first return address).
-- Calls: `systemcalls::dispatch`, `systemcalls::deliver_pending_signals`, `systemcalls::kill_current_process`, `memory::handle_page_fault`, `platform::irq_dispatch`, `scheduler::with_scheduler`, `vdso::svc_is_from_vdso`, and `drivers::uart` for fault reports.
+- Calls: `systemcalls::dispatch`, `systemcalls::deliver_pending_signals`, `systemcalls::kill_current_process`, `memory::handle_page_fault`, `hal::irq::dispatch`, `hal::timer::current_tick`, `scheduler::with_scheduler`, `vdso::svc_is_from_vdso`, and `drivers::uart` for fault reports.
+
+## Arm-architected drivers
+
+These drivers implement hardware whose programming model the Arm architecture publishes, the same on every Arm BSA system (DEN0094). They know no address and no interrupt number: the platform layer passes those in, and the rest of the kernel reaches them only through [`hal`](../hal/README.md).
+
+```mermaid
+flowchart LR
+    HAL["hal::irq, hal::timer, hal::clock, hal::power, hal::platform"] --> GIC["arm64/gic: init, enable_interrupt, acknowledge, end_of_interrupt"]
+    HAL --> TIMER["arm64/timer: init, handle_interrupt, current_tick"]
+    HAL --> PSCI["arm64/psci: system_off, system_reset"]
+    BOARD["platform::qemu_virt::platform_init"] -->|"version, frame addresses"| GIC
+    BOARD --> TIMER
+```
+
+- **GIC** (`arm64/gic/`): `gic::init` takes the version (2 or 3) and the physical bases of the distributor, CPU interface and redistributor, and keeps the one active controller in an `enum` (`ActiveGic`), so callers never see `GicV2` or `GicV3` (GIC IHI 0048B, IHI 0069).
+- **Generic Timer** (`arm64/timer.rs`): reads `CNTFRQ_EL0`, arms the EL1 physical timer every `TICK_INTERVAL_MS` (10 ms) and counts ticks (`current_tick`); `handle_interrupt` is registered with `hal::irq::set_handler` for the timer's INTID (ARM ARM DDI 0487 chapter D11).
+- **PSCI** (`arm64/psci.rs`): `SYSTEM_OFF` and `SYSTEM_RESET` through the HVC or SMC conduit the caller names (Arm DEN0022D).
 
 ## Contracts
 
@@ -78,7 +95,12 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 | File | Role |
 |---|---|
 | [`mod.rs`](mod.rs) | Declares `arm64`. |
-| [`arm64/mod.rs`](arm64/mod.rs) | Declares `boot` and `exceptions`. |
+| [`arm64/mod.rs`](arm64/mod.rs) | Declares `boot`, `exceptions`, `gic`, `psci`, `timer` and `user_access`. |
+| [`arm64/gic/mod.rs`](arm64/gic/mod.rs) | The active GIC (`ActiveGic`), `init`, `enable_interrupt`, `acknowledge`, `end_of_interrupt`, `secondary_cpu_interface_init`, `INTID_SPURIOUS`. |
+| [`arm64/gic/gicv2.rs`](arm64/gic/gicv2.rs) | GICv2 distributor and CPU interface (IHI 0048B). |
+| [`arm64/gic/gicv3.rs`](arm64/gic/gicv3.rs) | GICv3 distributor and redistributor; CPU interface through `ICC_*_EL1` (IHI 0069). |
+| [`arm64/timer.rs`](arm64/timer.rs) | EL1 physical timer, `current_tick`, `TICK_INTERVAL_MS`, counter reads. |
+| [`arm64/psci.rs`](arm64/psci.rs) | PSCI `system_off`, `system_reset`, `Conduit`. |
 | [`arm64/boot/start.S`](arm64/boot/start.S) | `_start`, the boot stack (`stack_bottom`..`stack_top`) and its guard page `boot_stack_guard`. |
 | [`arm64/boot/mod.rs`](arm64/boot/mod.rs) | Notes that `start.S` is assembled by `build.rs` and placed first in `.text`. |
 | [`arm64/exceptions/vectors.S`](arm64/exceptions/vectors.S) | Vector table, save/restore macros, `check_kernel_stack`, `kernel_stack_overflow`, `fork_child_resume`. |
@@ -89,5 +111,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 
 - Limitation: a user SIGSEGV, SIGBUS, SIGILL, SIGTRAP or SIGSYS from a fault always kills the process; it never runs a handler the process installed (bz-23t).
 - Limitation: the kernel is not preemptible. An IRQ taken at EL1 never switches process; only an IRQ taken at EL0 or a blocking system call does.
+- Limitation: the timer uses the EL1 physical timer (`CNTP_*`); the baseline asks for the virtual timer at EL1 and the EL2 physical timer at EL2 (P2, bz-i35.2).
+- Limitation: GICv3 secondary cores get no redistributor setup (`gic::secondary_cpu_interface_init` only logs a message), and LPIs and the ITS are not supported (P3, P5).
 - Limitation: a kernel fault (`exception_handler_sync_el1` on anything but a recoverable user page or a user copy) prints the frame and halts the whole machine.
 - Open bug: an EL1 data abort inside `__exception_sync_el0` was seen once and looks like a kernel stack overflow while saving FP state (bz-r61).

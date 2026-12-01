@@ -119,7 +119,7 @@ Implemented by `sys_futex` in [`kernel/src/systemcalls/threads.rs`](../kernel/sr
 
 **GIC (Generic Interrupt Controller).**
 ARM's interrupt controller: the distributor routes interrupts, and the CPU interface (GICv2) or redistributor (GICv3) delivers them to a core.
-See [`kernel/src/platform/qemu_virt/gicv2.rs`](../kernel/src/platform/qemu_virt/gicv2.rs) and [`gicv3.rs`](../kernel/src/platform/qemu_virt/gicv3.rs); spec IHI 0048.
+See [`kernel/src/arch/arm64/gic/gicv2.rs`](../kernel/src/arch/arm64/gic/gicv2.rs) and [`gicv3.rs`](../kernel/src/arch/arm64/gic/gicv3.rs); spec IHI 0048.
 
 **HHDM (Higher Half Direct Map).**
 A mapping of all physical memory at one fixed virtual offset, set up by Limine and rebuilt by `memory_init`.
@@ -130,7 +130,7 @@ The kernel task `Pid::IDLE` (index 0) that runs `wfe` when no process is ready.
 Created by `Scheduler::init` in [`kernel/src/scheduler/mod.rs`](../kernel/src/scheduler/mod.rs).
 
 **INTID (interrupt ID).**
-The number the GIC gives an interrupt source; the EL1 physical timer is INTID 30 (`INTID_TIMER` in [`kernel/src/platform/qemu_virt/gicv2.rs`](../kernel/src/platform/qemu_virt/gicv2.rs)).
+The number the GIC gives an interrupt source; the EL1 physical timer is INTID 30 (`INTID_TIMER` in [`kernel/src/platform/qemu_virt/mod.rs`](../kernel/src/platform/qemu_virt/mod.rs)).
 
 **Limine.**
 The bootloader that loads the kernel. The kernel declares requests (framebuffer, memory map, HHDM, SMP, ...) in `.limine_requests`, and Limine fills in the responses before jumping to `_start`.

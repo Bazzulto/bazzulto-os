@@ -25,7 +25,7 @@ sequenceDiagram
     Limine->>Limine: read limine.conf, load bazzulto.elf, fill .limine_requests
     Limine->>Start: jump at EL1, MMU on, IRQs masked
     Start->>Main: bl kernel_main
-    Main->>Main: UART, console, memory_init, platform_init, SMP
+    Main->>Main: UART, console, memory_init, hal::platform::init, SMP
     Main->>Main: scheduler_init, virtio, vfs_init, mount Btrfs root
     Main->>Sched: spawn_from_vfs("/system/bin/bzinit")
     Main->>Sched: schedule_next() loop
@@ -111,7 +111,7 @@ Why it is done this way: the kernel cannot rely on Limine's tables, because it n
 
 ## Step 6: Phase 3, interrupts and timer
 
-Where: [`kernel/src/platform/qemu_virt/mod.rs`](../../../kernel/src/platform/qemu_virt/mod.rs) `platform_init`; [`kernel/src/arch/arm64/exceptions/mod.rs`](../../../kernel/src/arch/arm64/exceptions/mod.rs) `exceptions_init`.
+Where: [`kernel/src/hal/platform.rs`](../../../kernel/src/hal/platform.rs) `init`, which forwards to [`kernel/src/platform/qemu_virt/mod.rs`](../../../kernel/src/platform/qemu_virt/mod.rs) `platform_init`; [`kernel/src/arch/arm64/gic/mod.rs`](../../../kernel/src/arch/arm64/gic/mod.rs) `init`; [`kernel/src/arch/arm64/timer.rs`](../../../kernel/src/arch/arm64/timer.rs) `init`; [`kernel/src/arch/arm64/exceptions/mod.rs`](../../../kernel/src/arch/arm64/exceptions/mod.rs) `exceptions_init`.
 
 ```mermaid
 sequenceDiagram
@@ -119,30 +119,32 @@ sequenceDiagram
     participant P as platform_init
     participant DTB as dtb::parse_dtb
     participant V as virtio_mmio::enumerate
-    participant G as GicV2 / GicV3
-    participant T as Timer::init
+    participant G as gic::init
+    participant T as timer::init
     participant R as rtc::Pl031Rtc
     participant E as exceptions_init
     Main->>Main: per_cpu_init(0), the boot CPU's TPIDR_EL1
-    Main->>P: platform_init(hhdm_offset, dtb_phys_addr)
+    Main->>P: hal::platform::init(hhdm_offset, dtb_phys_addr)
     P->>DTB: find UART, GIC, timer, memory, CPUs
     P->>V: probe the virtio-mmio slots
-    P->>G: init(), enable INTID 30 (EL1 physical timer)
+    P->>G: GICv2 or GICv3, enable INTID 30 (EL1 physical timer)
     P->>T: arm the generic timer
     P->>R: read boot wall-clock time
-    R-->>P: seconds (also stored in the vDSO data page)
+    R-->>P: seconds, given to hal::clock::set_boot_time
     P->>E: VBAR_EL1 = exception_vectors, unmask IRQs
 ```
 
 What happens:
 `platform_init` parses the device tree blob (DTB) that Limine passed, or falls back to `DtbInfo::qemu_virt_defaults`.
 It enumerates the virtio-mmio bus so the disk and keyboard can be found in step 9.
-It initialises the Generic Interrupt Controller (GIC), version 2 or 3 depending on the DTB, and enables interrupt ID 30, the EL1 physical timer.
-`Timer::init` arms the timer that drives preemption.
-The PL031 real-time clock gives the wall-clock time at boot; `vdso_set_boot_rtc_seconds` copies it into the vDSO data page so `clock_gettime` can run in user space without a syscall.
+It registers the timer's handler in the interrupt handler table (`hal::irq::set_handler`), then `gic::init` brings up the Generic Interrupt Controller (GIC), version 2 or 3 depending on the DTB, and it enables interrupt ID 30, the EL1 physical timer.
+`timer::init` arms the timer that drives preemption.
+The PL031 real-time clock gives the wall-clock time at boot; `hal::clock::set_boot_time` keeps it and copies it into the vDSO data page (`vdso_set_boot_rtc_seconds`) so `clock_gettime` can run in user space without a syscall.
+It registers the PL011's receive handler for INTID 33 and enables that interrupt.
+From now on every interrupt goes through `hal::irq::dispatch`, which calls the handler registered for its INTID.
 Last, `exceptions_init` writes the vector table address to VBAR_EL1 and clears the IRQ mask (`msr daifclr, #2`).
 
-Before `platform_init`, `kernel_main` calls `per_cpu_init(0)` for the boot CPU: the timer interrupt handler reaches the scheduler, which reads the per-CPU block through `TPIDR_EL1` (`smp::current_cpu`).
+Before `hal::platform::init`, `kernel_main` calls `per_cpu_init(0)` for the boot CPU: the timer interrupt handler reaches the scheduler, which reads the per-CPU block through `TPIDR_EL1` (`smp::current_cpu`).
 
 Why it is done this way: the vector table must be installed before IRQs are unmasked, so that the first timer interrupt has a handler, and the per-CPU block must be set before that, so that the handler finds it. It used to be set in Phase 3.5, after IRQs were unmasked: on a slow host the first tick came in between and the kernel panicked ("TPIDR_EL1 is zero").
 

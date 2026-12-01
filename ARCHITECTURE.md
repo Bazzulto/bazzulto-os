@@ -22,7 +22,7 @@ flowchart TB
     end
     vdso["vDSO page (one svc stub per syscall)"]
     subgraph Kernel["Kernel (EL1): kernel/src"]
-        systemcalls["systemcalls::dispatch"] --- subsystems["scheduler / memory / fs / process / ipc / permission"] --- platform["platform::qemu_virt (GIC, timer, virtio)"]
+        systemcalls["systemcalls::dispatch"] --- subsystems["scheduler / memory / fs / process / ipc / permission"] --- hal["hal (timer, clock, irq, platform, power, disk)"]
     end
     boot["UEFI (edk2) + Limine"]
     Programs --> Libraries
@@ -59,8 +59,8 @@ Each folder below has its own README with a "Start reading here" list.
 | [`smp`](kernel/src/smp/README.md) | Per-CPU data and secondary-core entry (`ap_entry`). |
 | [`fs`](kernel/src/fs/README.md) | VFS and mount table, open file descriptions, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, poll readiness, epoll. |
 | [`drivers`](kernel/src/drivers/README.md) | PL011 UART, framebuffer console, TTY, PTY, input. |
-| [`hal`](kernel/src/hal/README.md) | Device-independent front ends for disk, keyboard, timer, IRQ and UART. |
-| [`platform`](kernel/src/platform/README.md) | QEMU `virt` specifics: DTB parsing, GICv2/v3, generic timer, PL031 RTC, virtio-mmio. |
+| [`hal`](kernel/src/hal/README.md) | The only way the rest of the kernel reaches hardware: tick, wall clock, interrupt handler table, bring-up, power, disks, keyboard, early UART. Enforced by `tools/check_hardware_boundary.py` in `make test`. |
+| [`platform`](kernel/src/platform/README.md) | QEMU `virt` specifics: DTB parsing, board addresses and INTIDs, bring-up order, PL031 RTC, virtio-mmio. The Arm-architected GIC, Generic Timer and PSCI drivers are in [`arch`](kernel/src/arch/README.md). |
 | [`ipc`](kernel/src/ipc/README.md) | POSIX message queues, semaphores, sockets. |
 | [`permission`](kernel/src/permission/README.md) | Binary Permission Model: path and action permissions, the permissiond channel. |
 | [`crypto`](kernel/src/crypto/README.md) | SHA-256 and the binary hash shared with `bzpermctl`. |
