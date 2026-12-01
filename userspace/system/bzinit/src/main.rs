@@ -6,8 +6,10 @@
 //!   2. Validate POSIX compat translation targets
 //!   3. Load service files from /system/config/services/*.service
 //!   4. Topological sort by dependency
-//!   5. Spawn services in order
-//!   6. Wait loop: reap children, restart crashed services, write state
+//!   5. Spawn services in order, open the control socket (`control.rs`)
+//!   6. Main loop: reap children, start services whose backoff has run out,
+//!      SIGKILL services that ignored SIGTERM, write state, then sleep until
+//!      the next deadline (at most `MAXIMUM_SLEEP_MILLISECONDS`)
 
 #![no_std]
 #![no_main]
@@ -16,18 +18,24 @@
 extern crate alloc;
 
 mod compat;
+mod control;
 mod dependency;
+mod protocol;
 mod service;
+mod service_policy;
 mod supervisor;
 mod toml_parser;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use bazzulto_concurrency::Mutex;
+use bazzulto_system::time::{Duration, Time};
 use bazzulto_system::raw;
 use bazzulto_io::directory::Directory;
 use bazzulto_io::file::File;
 use bazzulto_io::stream::{stdout, stderr};
 use service::{ServiceDefinition, ServiceState};
-use supervisor::{boot_services, handle_child_exit, write_state, DisplayPipe};
+use supervisor::{boot_services, next_deadline, now_milliseconds, reap_children, run_due_timers, write_state, DisplayPipe};
 use dependency::topological_order;
 
 // ---------------------------------------------------------------------------
@@ -83,23 +91,40 @@ fn main() {
     }
 
     // Step 4 — spawn services in dependency order
-    boot_services(&mut services, &order, display_pipe.as_ref());
-
+    boot_services(&mut services, &order, display_pipe);
     write_state(&services);
 
-    // Step 5 — wait loop
+    // Step 5 — the control socket, served by a thread of its own.
+    let services = Arc::new(Mutex::new(services));
+    control::start_control_socket(Arc::clone(&services));
+
+    // Step 6 — main loop. It never blocks in `wait`: a restart or a SIGKILL
+    // may be due while no child exits, and `bzctl start` only sets a
+    // deadline for this loop to act on. It sleeps until the earliest
+    // deadline instead, but at most MAXIMUM_SLEEP_MILLISECONDS, so an exit
+    // is noticed (and the zombie reaped) within that time.
     loop {
-        let mut exit_status: i32 = 0;
-        let child_pid = raw::raw_wait(-1, &mut exit_status as *mut i32, 0);
-
-        if child_pid > 0 {
-            handle_child_exit(&mut services, child_pid as i32, exit_status, display_pipe.as_ref());
-            write_state(&services);
-        }
-
-        raw::raw_yield();
+        let sleep_milliseconds = {
+            let mut table = services.lock();
+            let mut changed = reap_children(&mut table, display_pipe);
+            let now = now_milliseconds();
+            changed |= run_due_timers(&mut table, now, display_pipe);
+            if changed {
+                write_state(&table);
+            }
+            next_deadline(&table)
+                .map_or(MAXIMUM_SLEEP_MILLISECONDS, |deadline| deadline.saturating_sub(now))
+                .clamp(1, MAXIMUM_SLEEP_MILLISECONDS)
+        };
+        let _ = Time::sleep(Duration::ms(sleep_milliseconds));
     }
 }
+
+/// Longest sleep of the main loop: the worst-case delay between a service's
+/// exit and bzinit noticing it. The kernel has no blocking wait for "a child
+/// exited or a socket is readable or a time came", so bzinit polls at this
+/// rate when nothing else is due.
+const MAXIMUM_SLEEP_MILLISECONDS: u64 = 100;
 
 // ---------------------------------------------------------------------------
 // Service file loading

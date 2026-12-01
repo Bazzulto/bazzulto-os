@@ -141,13 +141,15 @@ pasar sus buffers al heap.
 
 ## 4. Servicios (`bzinit`)
 
-- `restart = "always"` relanza sin espera ni tope: un servicio que muere al
-  arrancar entra en bucle.
-- No existen `bzlogd` (el log lo escribe `bzinit` directamente en
-  `/data/logs/bazzulto.log` y solo registra arranques y salidas de servicios),
+- No existen `bzlogd` (`bzinit` escribe los eventos en
+  `/data/logs/bazzulto.log` y cada servicio su salida en
+  `/data/logs/<servicio>.log`, rotado solo al arrancar el servicio),
   `bztimed`, `bztty` (terminales virtuales) ni health checks.
-- `bzctl` tiene `status` y `restart`; faltan `stop` (requiere un canal de
-  control con `bzinit`) y `logs`.
+- `spawn` ignora `FD_CLOEXEC`: un servicio sin `user` ni `arguments` hereda
+  el socket de control de `bzinit`.
+- El bucle de `bzinit` despierta cada 100 ms para recoger hijos: el kernel no
+  tiene una espera que combine hijos, sockets y tiempo.
+- El socket de control está en `/system/run` (disco), no en `//ram:/run/`.
 
 ---
 

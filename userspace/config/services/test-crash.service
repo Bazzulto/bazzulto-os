@@ -1,0 +1,11 @@
+# Test fixture (tests/run_qemu.py, "services:" cases): a service that exits
+# at once, to watch the restart backoff end in "failed". Dormant until
+# `bzctl start test-crash`.
+[Service]
+name                      = "test-crash"
+binary                    = "/system/bin/echo"
+arguments                 = ["test-crash ran"]
+restart                   = "always"
+autostart                 = "false"
+restart_delay_max_seconds = "4"
+log_max_bytes             = "40"

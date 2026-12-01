@@ -167,7 +167,7 @@ See `load_elf` in [`kernel/src/loader/mod.rs`](../kernel/src/loader/mod.rs); the
 A QEMU device (`-device ramfb`) that gives the firmware a simple framebuffer in RAM. edk2 exposes it through UEFI, Limine hands it to the kernel, and `bzdisplayd` draws on it.
 
 **Service file.**
-A `[Service]` file in `/system/config/services/` that tells `bzinit` how to run one program: `binary`, `after`, `restart`, `capabilities`, `user`, `display_output`, `is_display_server`.
+A `[Service]` file in `/system/config/services/` that tells `bzinit` how to run one program: `binary`, `arguments`, `after`, `restart` and its backoff limits, `stop_timeout_seconds`, `autostart`, `capabilities`, `user`, `display_output`, `is_display_server` (the full table is in `userspace/system/bzinit/README.md`).
 Sources: [`userspace/config/services/`](../userspace/config/services/); parser: `ServiceDefinition::from_bytes` in [`userspace/system/bzinit/src/service.rs`](../userspace/system/bzinit/src/service.rs).
 
 **Signal mask.**

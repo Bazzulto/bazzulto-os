@@ -548,3 +548,39 @@ pub fn raw_bpm_read_request(buf: *mut u8, len: usize) -> i64 {
 pub fn raw_bpm_respond(blocked_pid: u32, decision: u32, patterns: *const u8, len: usize) -> i64 {
     vdso_call!(SLOT_BPM_RESPOND, blocked_pid, decision, patterns, len)
 }
+
+/// `socket(domain, type, protocol)`: a new socket. The kernel supports only
+/// `domain` 1 (`AF_UNIX`) with `type` 1 (`SOCK_STREAM`) or 2 (`SOCK_DGRAM`).
+/// Returns the new fd.
+#[inline]
+pub fn raw_socket(domain: i32, socket_type: i32, protocol: i32) -> i64 {
+    vdso_call!(SLOT_SOCKET, domain, socket_type, protocol)
+}
+
+/// `bind(fd, address, length)`: give the socket the name in the
+/// `sockaddr_un` at `address` (`length` bytes). Returns 0.
+#[inline]
+pub fn raw_bind(fd: i32, address: *const u8, length: usize) -> i64 {
+    vdso_call!(SLOT_BIND, fd, address, length)
+}
+
+/// `listen(fd, backlog)`: accept connections on a bound socket. Returns 0.
+#[inline]
+pub fn raw_listen(fd: i32, backlog: i32) -> i64 {
+    vdso_call!(SLOT_LISTEN, fd, backlog)
+}
+
+/// `accept(fd, address, length)`: wait for the next connection and return
+/// the fd of its server end. `address` and `length` may both be null.
+#[inline]
+pub fn raw_accept(fd: i32, address: *mut u8, length: *mut u32) -> i64 {
+    vdso_call!(SLOT_ACCEPT, fd, address, length)
+}
+
+/// `connect(fd, address, length)`: connect to the listening socket named by
+/// the `sockaddr_un` at `address`. Needs write permission on the socket
+/// file (`EACCES`). Returns 0.
+#[inline]
+pub fn raw_connect(fd: i32, address: *const u8, length: usize) -> i64 {
+    vdso_call!(SLOT_CONNECT, fd, address, length)
+}

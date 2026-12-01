@@ -30,6 +30,8 @@ MARKER = "E-N-D"
 #          "screen-kept" compares the first text row of the screen (a QEMU
 #              screendump) 1.5 s after the command is typed with the same row
 #              at the end; the command must sleep 4 s before its keys are due,
+#          "reboot" types the first line, waits for the machine to boot
+#              again and then types the second line,
 #          "known-failure" reports the case without failing the run.
 CASES = [
     ("sh: sequence",          "echo alpha; echo beta", 0, ["alpha", "beta"], ()),
@@ -105,6 +107,35 @@ CASES = [
     ("coreutils: find, sed",  "find /home/user/s -name f | sed 's/home/HOME/'", 0, ["/HOME/user/s/f"], ()),
     ("coreutils: tar round trip", "cd /home/user; tar -cf a.tar s && tar -xf a.tar -C /data/temp && cat /data/temp/s/f; cd /", 0, ["data"], ()),
     ("services: bzctl",       "bzctl status shell", 0, ["running"], ()),
+    # bzinit restart backoff, control socket and service logs (bz-ryy). The
+    # test-* services (userspace/config/services) are dormant fixtures; root
+    # commands go through su, whose password is "system".
+    ("services: test fixtures start stopped", "bzctl status test-crash; bzctl status test-sleeper", 0, ["test-crash          stopped", "test-sleeper        stopped"], ()),
+    ("services: a user may not control services", "bzctl stop shell 2>&1 | cat; bzctl stop shell 2> /dev/null; echo s$?; bzctl start test-sleeper 2> /dev/null; echo t$?; bzctl status shell", 0, ["permission denied: only root may control services", "s1", "t1", "running"], ()),
+    ("services: crash loop backs off, then fails",
+     "printf 'system\\nbzctl start test-crash\\n' | su; i=0; while ! grep -q '^test-crash failed' /data/logs/services.state && (( i < 40 )); do sleep 1; (( i++ )); done; (( i >= 6 )) && echo backoff-took-time; bzctl status test-crash; grep test-crash /data/logs/bazzulto.log | grep -c 'restarting in' | sed s/^/count/; grep test-crash /data/logs/bazzulto.log | grep -c 'restarting in 8 s' | sed s/^/capped/; grep test-crash /data/logs/bazzulto.log | grep 'restarting in\\|failed:' | sed 's/.*service .test-crash. //'",
+     0, ["backoff-took-time", "test-crash          failed", "count4", "capped0", "restarting in 1 s", "restarting in 2 s", "restarting in 4 s", "failed: 5 quick exits in a row"], ()),
+    ("services: restart clears failed, stop keeps a waiting service down",
+     "printf 'system\\nbzctl restart test-crash\\nbzctl status test-crash | grep -q failed || echo not-failed\\nsleep 2\\nbzctl stop test-crash\\n' | su; sleep 3; bzctl status test-crash | grep -q stopped && echo stays-stopped",
+     0, ["not-failed", "stays-stopped"], ()),
+    ("services: stop falls back to SIGKILL and keeps the service down",
+     "printf 'system\\nbzctl start test-sleeper\\nsleep 1\\nbzctl status test-sleeper | sed s/^/root-/\\nbzctl stop test-sleeper\\n' | su; sleep 3; bzctl status test-sleeper | grep -q stopped && echo stopped-after-kill; grep test-sleeper /data/logs/bazzulto.log | grep -c 'sent SIGKILL' | sed s/^/kills/; sleep 2; bzctl status test-sleeper | grep -q stopped && echo stays-stopped",
+     0, ["root-test-sleeper        running", "stopped-after-kill", "kills1", "stays-stopped"], ()),
+    ("services: start brings a service back, logs and -n",
+     "printf 'system\\nbzctl start test-sleeper\\n' | su; sleep 1; bzctl status test-sleeper; bzctl logs test-sleeper; echo n$(bzctl logs -n 1 test-sleeper | wc -l); echo m$(bzctl logs test-sleeper -n 5 | wc -l); echo z$(bzctl logs -n 0 test-sleeper | wc -c); ls /data/logs/test-crash.log.1 && echo rotated",
+     0, ["test-sleeper        running", "sleeper up", "n1", "m2", "z0", "rotated"], ()),
+    ("services: bzctl error paths",
+     "bzctl logs nosuch 2>&1 | cat; bzctl logs nosuch 2> /dev/null; echo a$?; bzctl logs -n x test-sleeper 2>&1 | cat; bzctl logs -n x test-sleeper 2> /dev/null; echo b$?; bzctl bogus 2> /dev/null; echo c$?; bzctl stop 2> /dev/null; echo d$?; bzctl logs ../logs/bazzulto 2>&1 | cat; bzctl logs ../logs/bazzulto 2> /dev/null; echo e$?; printf 'system\\nbzctl stop nosuch 2>&1 | cat\\nbzctl stop nosuch 2> /dev/null\\necho f$?\\n' | su; bzctl | grep -c '^test-' | sed s/^/all/; printf 'system\\nbzctl | grep -c ^test- | sed s/^/rootall/\\n' | su; bzctl status nosuch 2>&1 | cat; bzctl status nosuch 2> /dev/null",
+     1, ["no log for service 'nosuch'", "a1", "invalid line count 'x'", "b1", "c2", "d2", "invalid service name", "e1", "unknown service", "f1", "all3", "rootall3", "service 'nosuch' not found"], ()),
+    ("services: a long run resets the quick-exit count",
+     "printf 'system\\nbzctl start test-slow\\n' | su; sleep 12; bzctl status test-slow | grep -q failed || echo not-failed; (( $(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in 1 s') >= 2 )) && echo restarted-twice; echo longer$(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in [2-9]'); printf 'system\\nbzctl stop test-slow\\n' | su; sleep 1; bzctl status test-slow",
+     0, ["not-failed", "restarted-twice", "longer0", "test-slow           stopped"], ()),
+    ("services: bzctl without a control socket",
+     "printf 'system\\nmv /system/run/bzinit.sock /system/run/moved.sock\\nbzctl stop test-sleeper 2>&1 | cat\\nbzctl stop test-sleeper 2> /dev/null\\necho x$?\\nmv /system/run/moved.sock /system/run/bzinit.sock\\nbzctl stop test-sleeper\\necho y$?\\n' | su; sleep 2; bzctl status test-sleeper",
+     0, ["cannot reach bzinit at /system/run/bzinit.sock", "x1", "y0", "test-sleeper        stopped"], ()),
+    ("services: bzinit recreates a missing /data/logs",
+     "printf 'system\\nmv /data/logs /data/temp/logs-before\\nbzctl start test-sleeper\\n' | su; sleep 1; ls /data/logs; bzctl logs test-sleeper; printf 'system\\nbzctl stop test-sleeper\\n' | su",
+     0, ["bazzulto.log", "services.state", "test-sleeper.log", "sleeper up"], ()),
     ("fs: system is not writable", "echo x > /data/denied", 1, [], ()),
     ("fs: shared temp",       "echo scratch > /data/temp/t; cat /data/temp/t", 0, ["scratch"], ()),
     ("fs: /dev/null",         "echo gone > /dev/null; wc -c < /dev/null", 0, ["0"], ()),
@@ -358,9 +389,15 @@ CASES = [
      "a=$(printf 'system\\ncksum /system/config/shadow\\n' | su); passwd; s=$?; b=$(printf 'system\\ncksum /system/config/shadow\\n' | su); [ \"$a\" = \"$b\" ] && echo unchanged$s; echo \"$b\" | grep -q config/shadow && echo summed",
      0, ["unchanged1", "summed"], ("keys:wrongpw<ret>",)),
     ("sh: alive after tests", "echo still-alive", 0, ["still-alive"], ()),
-    # Runs last, so the high-water marks cover the whole suite; 48 KiB keeps
+    # Runs last before the reboot, so the high-water marks cover the whole suite; 48 KiB keeps
     # a quarter of the 64 KiB stacks as margin.
     ("kernel: stack high-water", "cat /proc/kstack; while read name used; do case $name in *_used) [ $used -gt 0 ] && [ $used -lt 49152 ] && echo ok-$name;; esac; done < /proc/kstack", 0, ["ok-boot_stack_used", "ok-process_stack_used"], ()),
+    # After the high-water case, which must see the whole suite. The control
+    # socket bound at the first boot is still on the Btrfs root: bzinit must
+    # remove that dead name and bind a live one, or bzctl cannot reach it.
+    ("services: control socket works after a reboot",
+     "printf 'system\\nreboot\\n' | su\nprintf 'system\\nbzctl status shell\\nbzctl start test-sleeper\\necho started$?\\n' | su; sleep 1; bzctl status test-sleeper",
+     0, ["shell               running", "started0", "test-sleeper        running"], ("reboot",)),
 ]
 
 KEYS = {" ": "spc", "\n": "ret", "-": "minus", "=": "equal", "/": "slash", ".": "dot",
@@ -506,6 +543,14 @@ def run_case(guest, command, expected_status, expected_output, options):
     control = {"interrupt": "ctrl-c", "suspend": "ctrl-z", "end-of-file": "ctrl-d"}
     keys = [[control[option]] for option in options if option in control]
     keys += [key_sequence(option[len("keys:"):]) for option in options if option.startswith("keys:")]
+    if "reboot" in options:
+        command, _, follow_up = command.partition("\n")
+        guest.type(command)
+        # One pattern, so the prompt counted is the one after the new boot.
+        if not guest.wait_for(r"bzinit: starting[\s\S]*\[stderr\] \$ ", BOOT_TIMEOUT, stdout_only=False):
+            return "no shell prompt after the reboot"
+        guest.mark()
+        command = follow_up
     if keys:
         command, _, follow_up = command.partition("\n")
         guest.type(command)

@@ -79,7 +79,7 @@ The kernel starts exactly one program, [`bzinit`](userspace/system/bzinit/README
 `bzinit` reads the service files in [`userspace/config/services/`](userspace/config/services/) (installed at `/system/config/services`) and starts the rest:
 [`bzdisplayd`](userspace/system/bzdisplayd/README.md) draws text on the framebuffer, and
 [`permissiond`](userspace/system/permissiond/README.md) answers Binary Permission Model prompts.
-[`bzctl`](userspace/system/bzctl/README.md) reports service state, and [`bzpermctl`](userspace/system/bzpermctl/README.md) manages permission policy records.
+[`bzctl`](userspace/system/bzctl/README.md) shows, starts, stops and restarts services and prints their logs, and [`bzpermctl`](userspace/system/bzpermctl/README.md) manages permission policy records.
 
 ## Layer 5: programs
 

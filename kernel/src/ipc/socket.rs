@@ -692,6 +692,7 @@ const EMFILE: i64 = -24;
 const ESRCH: i64 = -3;
 const EFAULT: i64 = -14;
 const EINTR: i64 = -4;
+const EACCES: i64 = -13;
 
 /// sys_socket — create a Unix domain socket, return an fd.
 ///
@@ -953,6 +954,14 @@ pub unsafe fn sys_connect(sockfd: i32, addr_ptr: u64, addr_len: usize) -> i64 {
         Ok(inode) => inode,
         Err(_) => return ECONNREFUSED,
     };
+
+    // Connecting needs write permission on the socket file, as on Linux
+    // (unix(7): "the calling process must have write permission"). A socket
+    // made 0600 by its root owner is therefore reachable only by root, which
+    // is how bzinit keeps its control socket private.
+    if !crate::systemcalls::current_process_may(&server_inode.stat(), crate::fs::ACCESS_WRITE) {
+        return EACCES;
+    }
 
     // Use ipc_table_index() to get the socket table index (discriminant 2 = socket).
     let listening_index = match server_inode.ipc_table_index() {

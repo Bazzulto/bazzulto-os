@@ -1,0 +1,11 @@
+# Test fixture (tests/run_qemu.py, "services:" cases): runs 3 s, longer
+# than its 2 s window, so its exits never count as quick and the limit of 2
+# is never reached. Dormant until `bzctl start test-slow`.
+[Service]
+name                   = "test-slow"
+binary                 = "/system/bin/sh"
+arguments              = ["-c", "echo slow run; sleep 3"]
+restart                = "always"
+autostart              = "false"
+restart_window_seconds = "2"
+restart_limit          = "2"
