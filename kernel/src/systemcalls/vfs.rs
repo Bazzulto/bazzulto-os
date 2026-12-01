@@ -454,6 +454,22 @@ pub(super) unsafe fn sys_rename(
     if flags & RENAME_NOREPLACE != 0 && existing.is_some() {
         return EEXIST;
     }
+    // A directory cannot move below itself, and an exchange cannot swap a
+    // directory with something inside it: either would cut a subtree loose
+    // from the root, a loop no walk can leave (POSIX.1-2017 rename():
+    // EINVAL "The new directory pathname contains a path prefix that names
+    // the old directory"; renameat2(2) RENAME_EXCHANGE). Btrfs checks it
+    // again under its volume lock; tmpfs relies on this check. Both paths
+    // are canonical up to their last name, so comparing them as text is
+    // exact.
+    let is_below = |path: &str, directory: &str| {
+        path.len() > directory.len() && path.starts_with(directory) && path.as_bytes()[directory.len()] == b'/'
+    };
+    if (source_is_directory && is_below(new_path, old_path))
+        || (flags & RENAME_EXCHANGE != 0 && target_is_directory && is_below(old_path, new_path))
+    {
+        return EINVAL;
+    }
 
     // One atomic step where the filesystem offers it (Btrfs, which also
     // checks the flags again under its volume lock); otherwise link and

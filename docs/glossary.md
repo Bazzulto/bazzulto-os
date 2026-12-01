@@ -160,7 +160,7 @@ The ARM real-time clock on QEMU `virt` at `0x09010000`, read once at boot for th
 Driver: [`kernel/src/platform/qemu_virt/rtc.rs`](../kernel/src/platform/qemu_virt/rtc.rs).
 
 **Poll / readiness.**
-Whether a read or write on an open file would return at once (POLLIN, POLLOUT) or the other end is gone (POLLHUP, POLLERR); `poll`, `select` and `epoll_wait` sleep until a file is ready. See [`kernel/src/fs/poll.rs`](../kernel/src/fs/poll.rs).
+Whether a read or write on an open file would return at once (POLLIN, POLLOUT) or the other end is gone (POLLHUP, POLLERR); `poll`, `select` and `epoll_wait` sleep until a file is ready. Every file whose readiness can change has a `Readiness` whose address is its key; a sleeping poller is woken only by a change announced on a key it watches. See [`kernel/src/fs/poll.rs`](../kernel/src/fs/poll.rs).
 
 **Process group / session.**
 A process group is a set of processes that receive terminal signals together (Ctrl-C, Ctrl-Z); a session is a set of process groups sharing one controlling terminal.

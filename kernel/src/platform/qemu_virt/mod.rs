@@ -7,7 +7,7 @@
 // — see CLAUDE.md "Verified machine facts"):
 //   GIC distributor:   0x08000000
 //   GIC CPU interface: 0x08010000
-//   PL011 UART:        0x09000000
+//   PL011 UART:        0x09000000, interrupt SPI 1 (INTID 33)
 //
 // These constants are the ONLY place in the Rust kernel where QEMU virt
 // addresses appear; all other code receives them as parameters.
@@ -42,6 +42,13 @@ pub const GICC_PHYS_BASE: u64 = 0x08010000;
 
 /// PL011 UART0 physical base address on QEMU virt.
 pub const UART_PHYS_BASE: u64 = 0x09000000;
+
+/// GIC interrupt ID of the PL011's UARTINTR on QEMU virt: SPI 1, so INTID
+/// 32 + 1 (GIC IHI 0048B §2.2.1: SPIs start at INTID 32). The
+/// QEMU-generated DTB gives the node `pl011@9000000`
+/// `interrupts = <0x00 0x01 0x04>` (GIC_SPI 1, IRQ_TYPE_LEVEL_HIGH); QEMU
+/// hw/arm/virt.c `a15irqmap[VIRT_UART] = 1`.
+pub const INTID_UART: u32 = 33;
 
 // ---------------------------------------------------------------------------
 // Global platform state
@@ -171,6 +178,11 @@ pub unsafe fn platform_init(hhdm_offset: u64, dtb_addr: u64) {
         timer,
     });
 
+    // --- Step 4c: serial input by interrupt (drivers/uart.rs) ---
+    gic_enable_interrupt(INTID_UART);
+    uart::enable_receive_interrupt();
+    uart::puts("UART: receive interrupt enabled\r\n");
+
     // --- Step 5: install exception vectors and unmask IRQs ---
     crate::arch::arm64::exceptions::exceptions_init();
 
@@ -209,6 +221,15 @@ pub fn irq_dispatch() {
         }
         INTID_TIMER => {
             unsafe { state.timer.handle_irq() };
+            unsafe {
+                match &state.gic {
+                    ActiveGic::Version2(gic) => gic.end_of_interrupt(intid),
+                    ActiveGic::Version3(gic) => gic.end_of_interrupt(intid),
+                }
+            };
+        }
+        INTID_UART => {
+            unsafe { uart::receive_interrupt() };
             unsafe {
                 match &state.gic {
                     ActiveGic::Version2(gic) => gic.end_of_interrupt(intid),

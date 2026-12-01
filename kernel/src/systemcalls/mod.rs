@@ -246,7 +246,7 @@ pub(crate) use process::kill_current_process;
 
 /// Deliver one pending signal to the current process before it returns to EL0.
 pub(crate) unsafe fn deliver_pending_signals(frame: *mut ExceptionFrame) {
-    signals::deliver_pending_signals(frame);
+    signals::deliver_pending_signals(frame, None);
 }
 mod io;
 mod memory;
@@ -827,9 +827,12 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
         (*frame).x[0] = return_value as u64;
     }
 
-    // Deliver any pending signals to the current process before returning to user.
+    // Deliver any pending signals to the current process before returning
+    // to user. A restartable call that ended with EINTR runs again after a
+    // handler installed with SA_RESTART (`deliver_pending_signals`).
     let elr = unsafe { (*frame).elr };
-    let stopped = unsafe { signals::deliver_pending_signals(frame) };
+    let restartable_call = (return_value == EINTR && restartable_with_sa_restart(syscall_number)).then_some(arg0);
+    let stopped = unsafe { signals::deliver_pending_signals(frame, restartable_call) };
 
     // A call cut short only to stop the process runs again once it is
     // continued, as Linux does with ERESTARTSYS when no handler ran: point ELR
@@ -840,6 +843,22 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             (*frame).x[0] = arg0;
         }
     }
+}
+
+/// The calls that SA_RESTART restarts after a handler ran: those that wait
+/// on a slow device or on another process, after Linux signal(7)
+/// "Interruption of system calls and library functions by signal
+/// handlers": read and write on pipes, FIFOs, sockets and terminals, ioctl,
+/// open of a FIFO, wait, socket accept, connect, send and receive, and
+/// POSIX message queues. Never restarted, with or without SA_RESTART:
+/// poll, select, epoll_wait, nanosleep, sigsuspend, futex and the
+/// semaphore waits; those always return EINTR to the handler's program.
+fn restartable_with_sa_restart(syscall_number: u64) -> bool {
+    matches!(syscall_number,
+        READ | WRITE | READV | WRITEV | PREAD64 | PWRITE64 | IOCTL
+        | OPEN | OPENAT | WAIT | WAITID
+        | ACCEPT | CONNECT | SEND | RECV | SENDMSG | RECVMSG
+        | MQ_SEND | MQ_RECEIVE)
 }
 
 /// `st_dev` of an inode: distinguishes the mounted volumes, since inode

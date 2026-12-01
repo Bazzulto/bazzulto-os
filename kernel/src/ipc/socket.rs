@@ -32,6 +32,7 @@ use core::cell::UnsafeCell;
 
 use crate::process::Pid;
 use crate::fs::inode::{alloc_inode_number, DirEntry, FsError, Inode, InodeStat, InodeType};
+use crate::fs::poll::{POLLIN, POLLOUT};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -256,6 +257,20 @@ static SOCKET_TABLE: SyncSocketTable =
 ///
 /// # Safety
 /// Must be called with IRQs disabled (single-core invariant).
+/// What pollers of socket N sleep on (`fs::poll`), one per table slot: the
+/// input side is its receive buffer and accept queue, the output side the
+/// peer's receive buffer it writes into. Static, so the address (the key)
+/// never moves.
+static SOCKET_READINESS: [crate::fs::poll::Readiness; SOCKET_TABLE_SIZE] =
+    [const { crate::fs::poll::Readiness::new() }; SOCKET_TABLE_SIZE];
+
+/// Announce a change on `sides` (POLLIN, POLLOUT) of socket `index`.
+fn socket_changed(index: usize, sides: u32) {
+    if let Some(readiness) = SOCKET_READINESS.get(index) {
+        readiness.changed(sides);
+    }
+}
+
 unsafe fn with_socket_table<F, R>(function: F) -> R
 where
     F: FnOnce(&mut SocketTable) -> R,
@@ -347,6 +362,7 @@ impl Drop for SocketInode {
 
 unsafe fn release_socket(index: usize) {
     let mut to_wake: Vec<Pid> = Vec::new();
+    let mut hung_up: Vec<usize> = Vec::new();
     // Sockets leave the table here but are dropped only after the table is
     // released: their queued SCM_RIGHTS descriptors may hold other sockets,
     // whose own Drop must be free to enter the table.
@@ -361,6 +377,7 @@ unsafe fn release_socket(index: usize) {
         }
         for socket in closing {
             if let Some(peer) = socket.peer_index.and_then(|peer| table.entries[peer].as_mut()) {
+                hung_up.extend(socket.peer_index);
                 peer.peer_index = None;
                 peer.shutdown_read = true;
                 to_wake.extend(peer.receive_waiters.drain(..));
@@ -377,8 +394,10 @@ unsafe fn release_socket(index: usize) {
             }
         });
     }
-    // The peer now reads end of file (POLLHUP).
-    crate::fs::poll::readiness_changed();
+    // The peer now reads end of file (POLLHUP) and writes into nothing.
+    for peer in hung_up {
+        socket_changed(peer, POLLIN | POLLOUT);
+    }
     drop(released);
 }
 
@@ -441,6 +460,10 @@ impl Inode for SocketInode {
     fn poll_events(&self) -> u32 {
         // SAFETY: called from syscall context with IRQs disabled.
         unsafe { socket_poll_events(self.table_index) }
+    }
+
+    fn readiness(&self) -> Option<&crate::fs::poll::Readiness> {
+        SOCKET_READINESS.get(self.table_index)
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
@@ -568,7 +591,7 @@ unsafe fn get_socket_table_index(fd: i32) -> Option<usize> {
 /// # Safety
 /// Must be called with IRQs disabled.
 unsafe fn socket_poll_events(table_index: usize) -> u32 {
-    use crate::fs::poll::{POLLHUP, POLLIN, POLLOUT};
+    use crate::fs::poll::POLLHUP;
     with_socket_table(|table| {
         let Some(socket) = table.entries[table_index].as_ref() else { return POLLHUP };
         let mut events = 0;
@@ -645,7 +668,9 @@ unsafe fn socket_receive_bytes(table_index: usize, buf: &mut [u8]) -> Result<usi
             if socket.receive_buffer.available_bytes() > 0 {
                 let bytes_read = socket.receive_buffer.read(buf);
                 // Room for the peer's writes (POLLOUT on its end).
-                crate::fs::poll::readiness_changed();
+                if let Some(peer) = socket.peer_index {
+                    socket_changed(peer, POLLOUT);
+                }
                 Some(Ok(bytes_read))
             } else if socket.shutdown_read {
                 // EOF — the read side has been shut down.
@@ -703,7 +728,7 @@ unsafe fn socket_send_bytes(table_index: usize, buf: &[u8]) -> Result<usize, FsE
             scheduler.unblock(waiter_pid);
         });
     }
-    crate::fs::poll::readiness_changed();
+    socket_changed(peer_index, POLLIN);
 
     if bytes_written == 0 && !buf.is_empty() {
         Err(FsError::WouldBlock)
@@ -1117,7 +1142,9 @@ pub unsafe fn sys_connect(sockfd: i32, addr_ptr: u64, addr_len: usize) -> i64 {
             scheduler.unblock(waiter_pid);
         });
     }
-    crate::fs::poll::readiness_changed();
+    socket_changed(listening_index, POLLIN);
+    // The client is connected now: it may write.
+    socket_changed(client_index, POLLOUT);
 
     0
 }
@@ -1189,11 +1216,13 @@ pub unsafe fn sys_shutdown(sockfd: i32, how: i32) -> i64 {
         None => return EBADF,
     };
 
+    let mut peer_index = None;
     let receive_waiters: VecDeque<Pid> = with_socket_table(|table| {
         let socket = match table.entries[table_index].as_mut() {
             Some(s) => s,
             None => return VecDeque::new(),
         };
+        peer_index = socket.peer_index;
         // SHUT_RD = 0, SHUT_WR = 1, SHUT_RDWR = 2
         if how == 0 || how == 2 {
             socket.shutdown_read = true;
@@ -1211,7 +1240,10 @@ pub unsafe fn sys_shutdown(sockfd: i32, how: i32) -> i64 {
             scheduler.unblock(*waiter_pid);
         }
     });
-    crate::fs::poll::readiness_changed();
+    socket_changed(table_index, POLLIN | POLLOUT);
+    if let Some(peer) = peer_index {
+        socket_changed(peer, POLLIN | POLLOUT);
+    }
 
     0
 }
@@ -1541,7 +1573,7 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
                 scheduler.unblock(waiter_pid);
             });
         }
-        crate::fs::poll::readiness_changed();
+        socket_changed(peer_index, POLLIN);
 
         written as i64
     })
@@ -1599,15 +1631,19 @@ pub unsafe fn sys_recvmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
     let mut received = alloc::vec![0u8; total_destination_length.min(SOCKET_BUFFER_SIZE)];
 
     // Read data from socket's receive buffer into the kernel buffer.
+    let mut peer_index = None;
     let bytes_read = with_socket_table(|table| -> i64 {
         let socket = match &mut table.entries[socket_index] {
             Some(s) => s,
             None => return EBADF,
         };
+        peer_index = socket.peer_index;
         socket.receive_buffer.read(&mut received) as i64
     });
     if bytes_read > 0 {
-        crate::fs::poll::readiness_changed();
+        if let Some(peer) = peer_index {
+            socket_changed(peer, POLLOUT);
+        }
     }
 
     if bytes_read < 0 {

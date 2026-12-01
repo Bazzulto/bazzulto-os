@@ -207,6 +207,20 @@ pub fn pty_slave_inode(index: usize) -> Arc<dyn Inode> {
     })
 }
 
+/// What pollers of each side of PTY N sleep on (`fs::poll`): `[N][0]` is
+/// the master, `[N][1]` the slave. Static, so the keys never move.
+static PTY_READINESS: [[crate::fs::poll::Readiness; 2]; PTY_MAX] =
+    [const { [const { crate::fs::poll::Readiness::new() }; 2] }; PTY_MAX];
+const MASTER: usize = 0;
+const SLAVE: usize = 1;
+
+/// Announce a change on `sides` (POLLIN, POLLOUT) of one side of PTY `index`.
+fn pty_changed(index: usize, side: usize, sides: u32) {
+    if let Some(pair) = PTY_READINESS.get(index) {
+        pair[side].changed(sides);
+    }
+}
+
 /// `poll` events of one side of PTY `index`: `rings` picks the ring that
 /// side reads from and the one it writes to.
 ///
@@ -292,6 +306,10 @@ impl Inode for PtyMasterInode {
         unsafe { pty_poll_events(self.pty_index, |pair| (&pair.slave_to_master, &pair.master_to_slave)) }
     }
 
+    fn readiness(&self) -> Option<&crate::fs::poll::Readiness> {
+        PTY_READINESS.get(self.pty_index).map(|pair| &pair[MASTER])
+    }
+
     fn read_at(&self, _offset: u64, destination: &mut [u8]) -> Result<usize, FsError> {
         // Master reads what the slave wrote (slave_to_master direction).
         // SAFETY: single-core, IRQs disabled at kernel entry.
@@ -306,7 +324,7 @@ impl Inode for PtyMasterInode {
         };
         if bytes_read > 0 {
             // Space was freed for the other side's writes.
-            crate::fs::poll::readiness_changed();
+            pty_changed(self.pty_index, SLAVE, crate::fs::poll::POLLOUT);
         }
         Ok(bytes_read)
     }
@@ -325,7 +343,7 @@ impl Inode for PtyMasterInode {
         };
         if bytes_written > 0 {
             // The other side has bytes to read.
-            crate::fs::poll::readiness_changed();
+            pty_changed(self.pty_index, SLAVE, crate::fs::poll::POLLIN);
         }
         Ok(bytes_written)
     }
@@ -365,6 +383,10 @@ impl Inode for PtySlaveInode {
         unsafe { pty_poll_events(self.pty_index, |pair| (&pair.master_to_slave, &pair.slave_to_master)) }
     }
 
+    fn readiness(&self) -> Option<&crate::fs::poll::Readiness> {
+        PTY_READINESS.get(self.pty_index).map(|pair| &pair[SLAVE])
+    }
+
     fn read_at(&self, _offset: u64, destination: &mut [u8]) -> Result<usize, FsError> {
         // Slave reads what the master wrote (master_to_slave direction).
         // SAFETY: single-core, IRQs disabled at kernel entry.
@@ -379,7 +401,7 @@ impl Inode for PtySlaveInode {
         };
         if bytes_read > 0 {
             // Space was freed for the other side's writes.
-            crate::fs::poll::readiness_changed();
+            pty_changed(self.pty_index, MASTER, crate::fs::poll::POLLOUT);
         }
         Ok(bytes_read)
     }
@@ -398,7 +420,7 @@ impl Inode for PtySlaveInode {
         };
         if bytes_written > 0 {
             // The other side has bytes to read.
-            crate::fs::poll::readiness_changed();
+            pty_changed(self.pty_index, MASTER, crate::fs::poll::POLLIN);
         }
         Ok(bytes_written)
     }

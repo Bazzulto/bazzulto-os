@@ -31,7 +31,7 @@ flowchart LR
 ```
 
 Concrete example: opening `/home/user/notes.txt` after boot.
-The mount table holds `/home/user` (Btrfs, `disk2.img`), `/proc`, `/dev`, `/run` and `/` (Btrfs, `disk.img`).
+The mount table holds `/home/user` (Btrfs, `disk2.img`), `/proc`, `/dev`, `/run`, `/tmp` and `/` (Btrfs, `disk.img`).
 The walk starts at the root of `/`, looks up `home` there, then finds that `/home/user` is a mount point and continues in the root of that Btrfs volume instead of the `user` directory of `disk.img`.
 `notes.txt` is looked up with `Inode::lookup` on that root. `/home/user/../user/notes.txt` reaches the same file: `..` pops back to `/home` of the root volume.
 
@@ -45,6 +45,7 @@ The walk starts at the root of `/`, looks up `home` there, then finds that `/hom
 | `/dev` | devfs (a `TmpfsDir` holding `null`, `zero`, `urandom`, `tty`) | `vfs_init` via `devfs_create` |
 | `/proc` | procfs (`ProcfsRootInode`) | `vfs_init` |
 | `/run` | tmpfs, mode 0755, owned by root: runtime sockets and state (`/run/bzinit.sock`), empty at every boot (FHS 3.0 §3.15) | `vfs_init` |
+| `/tmp` | tmpfs, mode 1777, owned by root: temporary files any user may create, empty at every boot (FHS 3.0 §3.18); `sh` sets `TMPDIR` to it | `vfs_init` |
 
 Then `kernel_main` scans every disk with `fs::partition::enumerate_partitions` and mounts:
 
@@ -56,7 +57,7 @@ Then `kernel_main` scans every disk with `fs::partition::enumerate_partitions` a
 | `/mnt/disk<letter><n>` | BAFS | any partition that passes `bafs_probe` |
 
 Mounting a new `/` replaces the boot tmpfs entry (`MountTable::mount` drops an entry with the same prefix).
-`/dev`, `/proc` and `/run` survive because they are separate mounts.
+`/dev`, `/proc`, `/run` and `/tmp` survive because they are separate mounts.
 Later mounts come from userspace: `bzinit` calls `sys_mount` (`kernel/src/systemcalls/vfs.rs`), which accepts only `fat32` and `bafs`.
 
 ## File systems in this folder
@@ -65,10 +66,10 @@ Later mounts come from userspace: `bzinit` calls `sys_mount` (`kernel/src/system
 |---|---|---|---|
 | Btrfs | [`btrfs/`](btrfs/README.md) | disk, copy-on-write B-trees | Read-write. Root `/` and `/home/user`. |
 | FAT32 | `fat32.rs` | disk | Read-write, long file names. Fallback root; extra partitions via `sys_mount`. |
-| tmpfs | `tmpfs.rs` | kernel heap | Read-write. Boot root, the `/dev` directory and `/run`. A FIFO or socket in it is the in-memory object itself (`FifoInode`, `SocketInode`), which keeps a socket's mode and owner. |
+| tmpfs | `tmpfs.rs` | kernel heap | Read-write. Boot root, the `/dev` directory, `/run` and `/tmp`. A FIFO or socket in it is the in-memory object itself (`FifoInode`, `SocketInode`), which keeps a socket's mode and owner. |
 | ramfs | `ramfs.rs` | static byte slices in the kernel image | Read-only flat table. `ramfs_find` is still consulted by `sys_open` and `sys_exec`, but nothing calls `ramfs_register_file`, so it is always empty. |
 | devfs | `devfs.rs` | none | `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`. `/dev/ptmx` and `/dev/pts/N` are special-cased by name in `sys_open`, not entries here. |
-| procfs | `procfs.rs` | none, text built on open | `/proc/self`, `/proc/<pid>/{comm,status,maps}`, `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/btrfs` (per Btrfs volume: `commit=`, commits since mount, `dirty`). A second entry point, `procfs_open`, serves `//proc:` scheme paths as a `FileDescriptor::ProcFile`. |
+| procfs | `procfs.rs` | none, text built on open | `/proc/self`, `/proc/<pid>/{comm,status,maps}` (`status` also has `PollWakeups`, how often the task came back from a sleep in `poll`, `select`, `epoll_wait` or a terminal read), `/proc/meminfo`, `/proc/cpuinfo`, `/proc/uptime`, `/proc/btrfs` (per Btrfs volume: `commit=`, commits since mount, `dirty`). A second entry point, `procfs_open`, serves `//proc:` scheme paths as a `FileDescriptor::ProcFile`. |
 | pipe | `pipe.rs` | 64 KiB ring buffer | Anonymous pipes from `sys_pipe` / `sys_pipe2`. Not an `Inode`: a `FileDescriptor::Pipe(PipeHandle)`. |
 | FIFO | `fifo.rs` | 4 KiB ring buffer | Named pipes from `sys_mkfifo`. In tmpfs the `FifoInode` is the directory entry, so every opener shares one buffer. On Btrfs the disk keeps an `S_IFIFO` inode, and a lookup returns `FifoInode::attached`, the buffer registered for that inode. |
 | epoll | `epoll.rs` | none | `EpollInstance` from `sys_epoll_create1`. Level-triggered; its readiness and its wait are those of `poll.rs`. |
@@ -100,12 +101,13 @@ flowchart TB
 ## Contracts
 
 - **The descriptor table lock is never held across I/O.** `FileDescriptorTable` is a spinlock shared by a process's threads; a slot holds an `Arc<FileDescriptor>`, the open file description (Linux `struct file`), shared by `dup`, `fork` and SCM_RIGHTS. A system call takes its own reference with `get_shared` (`systemcalls::current_file`), releases the lock and only then reads, writes, stats or waits, any of which may sleep (bz-7fk). A description closed by another thread meanwhile lives until that call drops it; `close` drops it after unlocking, because a last close wakes the other end of a pipe or socket.
-- **Producers announce readiness.** Code that makes a file readable or writable, or closes an end, calls `poll::readiness_changed` (pipes, FIFOs, sockets, PTYs, keyboard input); a file whose reads or writes can block answers `Inode::poll_events`. See `poll.rs` for the wait itself.
+- **Producers announce readiness.** Every file whose reads or writes can block has a `poll::Readiness` that does not move (in the pipe buffer, the FIFO inode, or a static table for sockets, PTYs and the terminal), returns it from `Inode::readiness` and answers `Inode::poll_events`. Code that makes such a file readable or writable, or closes an end, calls `Readiness::changed(POLLIN)` for its input side or `changed(POLLOUT)` for its output side. Only the pollers that watch that file wake (`poll`, `select`, `epoll_wait`, terminal reads); a file that announces nothing must return `None`, and its pollers then wake on any announcement. See `poll.rs` for the wait itself and `epoll.rs` for the edge-triggered reports built on the two counts.
+- **Blocking pipe and FIFO calls give way to signals.** A read or write that waits on a pipe or a FIFO checks `has_actionable_signal` under the scheduler lock before it blocks and after every wake-up, and returns EINTR (or the bytes it already moved). `dispatch` runs it again after a handler installed with `SA_RESTART`, or after a stop and continue.
 - **Single core, IRQs off.** Most structures here (`MountTable`, `TmpfsDir`, `PipeBuffer`) use `UnsafeCell` and are marked `Sync` on the promise that the caller runs with interrupts masked on one core. The `vfs_*` functions are `unsafe` for this reason. Btrfs, FAT32 and BAFS volumes are the exception: they sit behind a sleeping `sync::Mutex`, because their operations hold the volume across disk I/O, and disk I/O sleeps. So never call an inode method inside `with_scheduler`: take `stat()` and the rest before it.
 - **New files belong to their creator.** After `Inode::create` or `Inode::mkdir`, the syscall must call `give_to_current_process` (`kernel/src/systemcalls/mod.rs`). Before creating, check the parent directory with `current_process_may`.
 - **Only absolute paths are resolved.** `vfs_resolve`, `vfs_resolve_no_follow` and `vfs_resolve_parent` walk an absolute path one component at a time from the root of `/` (`MountTable::walk_components`), and at each step switch to the root of a volume mounted on the path walked so far. The working directory is the string `Process::cwd_path`; a system call puts a relative path after it with `resolve_to_absolute` (`kernel/src/systemcalls/vfs.rs`), which also makes every component but the last canonical. There is no working-directory inode on purpose: a walk from an inode does not know which mount it is in, so `cd user` from `/home` used to land in the root volume's empty directory under the `/home/user` mount, where `mkdir a` (resolved by path) and `cd a` (resolved from the inode) disagreed.
 - **`..` is physical and checked.** Every component before a `..` must exist and be a directory (`ENOENT`, `ENOTDIR`), and `..` goes to the parent of the directory really reached: the walk keeps the stack of directories it entered and pops it. After a symbolic link to a directory that is the parent of the target; at the root of a mounted volume it is the directory that holds the mount point. A symbolic link's target is pushed in place of the link, so `..` in a relative target works too. Nothing folds `..` as text.
-- **Paths of directories.** `chdir` stores the canonical path the walk produced (so `cd link; pwd` shows the target's path). `open` of a directory records its canonical path in the descriptor (`FileDescriptor::InoFile::directory_path`) for `fchdir` and for the `*at` system calls, which put a relative path after it (`systemcalls::vfs::resolve_to_absolute_at`). `rename` of a directory rewrites both, in every process (`follow_renamed_directories`, which also handles the two directories of a `RENAME_EXCHANGE`), so they follow the directory as POSIX requires.
+- **Paths of directories.** `chdir` stores the canonical path the walk produced (so `cd link; pwd` shows the target's path). `open` of a directory records its canonical path in the descriptor (`FileDescriptor::InoFile::directory_path`) for `fchdir` and for the `*at` system calls, which put a relative path after it (`systemcalls::vfs::resolve_to_absolute_at`). `rename` of a directory rewrites both, in every process (`follow_renamed_directories`, which also handles the two directories of a `RENAME_EXCHANGE`), so they follow the directory as POSIX requires. Before any of that, `sys_rename` refuses (EINVAL) to move a directory below itself or to exchange it with something inside it, by comparing the canonical paths, whatever the filesystem; tmpfs has no check of its own.
 - **Path resolution follows a final symlink.** Use `vfs_resolve_no_follow` for `lstat`, `readlink` and `rename`.
 - **`FsError` becomes errno only at the syscall boundary**, through `FsError::to_errno`.
 - **Kernel-exec-only paths.** `vfs_mark_kernel_exec_only` records a path that `sys_exec` must refuse; boot marks `/system/bin/bzinit`. See [`docs/specs/binary-permission-model.md`](../../../docs/specs/binary-permission-model.md).
@@ -133,6 +135,5 @@ flowchart TB
 - Limitation: a mount point is matched by its canonical path, so a volume mounted on a path that goes through a symbolic link is not entered.
 - Limitation: `fchdir` to a directory removed after it was opened sets the working directory to its last path; relative paths then fail with `ENOENT`.
 - Limitation: a read of `/dev/tty` interrupted by a signal returns 0 bytes instead of `EINTR`, because `FsError` has no "interrupted" variant (`DevTty::read_at`).
-- Limitation: there are no per-file wait queues: a readiness change wakes every poller, which scans again ([debt](../../../docs/debt/kernel-scheduler-signals.md)).
 - Limitation: ramfs is dead weight: nothing registers files in it.
 - Not implemented: exFAT and ext4 (empty directories).

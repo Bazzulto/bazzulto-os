@@ -22,9 +22,6 @@ Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
 ### 1.2 Control de trabajos: límites
 
 - Solo se detiene el thread que toma la señal, no todo el grupo de threads.
-- Un proceso bloqueado en un punto que no mira `has_actionable_signal`
-  (escritura en pipe, futex, semáforos, colas de mensajes, sockets, FIFO) no
-  se detiene hasta que despierta por otra causa.
 - Un `nanosleep` detenido y continuado vuelve a dormir el tiempo completo, no
   el que faltaba.
 - No hay grupos huérfanos: SIGTSTP/SIGTTIN/SIGTTOU detienen igual, y nadie
@@ -46,8 +43,6 @@ Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
   por una señal devuelve 0 bytes en vez de `EINTR`; por eso tampoco se
   reinicia tras una detención (SIGTTIN incluido) y el programa ve fin de
   archivo.
-- No hay `SA_RESTART`: una llamada interrumpida por un handler siempre
-  devuelve `EINTR`; ahora también la lectura de un pipe.
 
 ### 1.4 Threads
 

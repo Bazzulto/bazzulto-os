@@ -39,7 +39,7 @@ When Limine passes a Device Tree Blob, `dtb::parse_dtb` reads the UART, GIC and 
 | Source | INTID | Why that number |
 |---|---|---|
 | EL1 physical timer | 30 (`INTID_TIMER`) | PPI 14, fixed by the architecture (ARM ARM DDI 0487, D11.2) |
-| PL011 UART | 33 (`INTID_UART`) | SPI 1 in `virt_irqmap[]`; not enabled, serial input is polled |
+| PL011 UART | 33 (`INTID_UART`) | SPI 1 in `a15irqmap[]` (DTB `interrupts = <0 1 4>`: SPI 1, level high); receive and receive-timeout interrupts, enabled by `platform_init` |
 | virtio-mmio slot N | 48 + N (`INTID_VIRTIO_BASE`) | SPI 16 + N in `virt_irqmap[]`, plus 32 for the SPI range |
 | none | 1023 (`INTID_SPURIOUS`) | no interrupt pending; no EOI is sent (IHI 0048B §3.3) |
 
@@ -52,7 +52,7 @@ sequenceDiagram
     V->>E: IRQ taken from EL0
     E->>D: platform::irq_dispatch
     D->>G: acknowledge (read GICC_IAR)
-    D->>D: timer, virtio_blk or keyboard_virtio handler
+    D->>D: timer, PL011 receive, virtio_blk or keyboard_virtio handler
     D->>G: end_of_interrupt (write GICC_EOIR)
     E->>E: schedule() if a tick passed, deliver_pending_signals
 ```
@@ -67,7 +67,8 @@ Preemption is decided by the caller: `exception_handler_irq_el0` in `kernel/src/
 3. Initialise the GIC (v3 when the DTB says so and gives a redistributor, otherwise v2) and enable INTID 30.
 4. `Timer::init`: read `CNTFRQ_EL0`, allow EL0 to read the counter (`CNTKCTL_EL1`), arm the first tick.
 5. Enable the PL031 and record the boot wall-clock time for `clock_gettime` and the vDSO.
-6. `exceptions_init`: install `VBAR_EL1` and unmask IRQs.
+6. Enable INTID 33 and the PL011 receive interrupts (`uart::enable_receive_interrupt`): serial input arrives by interrupt from here on.
+7. `exceptions_init`: install `VBAR_EL1` and unmask IRQs.
 
 Disks and the keyboard come later: `kernel_main` calls `hal::disk::init` and `hal::keyboard::init`, which call `virtio_blk::disk_init_instance` and `keyboard_virtio::keyboard_init`; each enables its own INTID with `gic_enable_interrupt`.
 

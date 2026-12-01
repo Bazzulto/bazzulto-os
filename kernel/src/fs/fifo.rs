@@ -144,6 +144,9 @@ pub struct FifoInode {
     /// tmpfs FIFO. Metadata (owner, mode, times) is read from and written
     /// to it, so `ls -l`, `chmod` and `rename` see the real file.
     backing: Option<Arc<dyn Inode>>,
+    /// What pollers of this FIFO sleep on (`fs::poll`): input side for
+    /// readers, output side for writers.
+    readiness: crate::fs::poll::Readiness,
 }
 
 /// FIFOs attached to on-disk inodes, by `Inode::btrfs_identity`.
@@ -164,6 +167,7 @@ impl FifoInode {
             inode_number: alloc_inode_number(),
             inner: UnsafeCell::new(FifoBuffer::new()),
             backing: None,
+            readiness: crate::fs::poll::Readiness::new(),
         })
     }
 
@@ -181,6 +185,7 @@ impl FifoInode {
             inode_number: alloc_inode_number(),
             inner: UnsafeCell::new(FifoBuffer::new()),
             backing: Some(backing),
+            readiness: crate::fs::poll::Readiness::new(),
         });
         registry.insert(identity, Arc::downgrade(&fifo));
         fifo
@@ -227,6 +232,7 @@ impl FifoInode {
                     scheduler.unblock(writer_pid);
                 });
             }
+            self.readiness.changed(crate::fs::poll::POLLOUT);
         }
     }
 
@@ -249,7 +255,27 @@ impl FifoInode {
                     scheduler.unblock(reader_pid);
                 });
             }
+            self.readiness.changed(crate::fs::poll::POLLIN);
         }
+    }
+}
+
+impl FifoInode {
+    /// Record the caller's PID as a waiter (`register`) and block it, unless a
+    /// signal the process must act on is pending: then return true at once
+    /// without blocking.
+    ///
+    /// # Safety
+    /// System call context, no lock held.
+    unsafe fn block_unless_signalled(&self, register: impl FnOnce(&mut FifoBuffer, crate::process::Pid)) -> bool {
+        crate::scheduler::with_scheduler(|scheduler| {
+            if scheduler.current_process().is_some_and(|process| process.has_actionable_signal()) {
+                return true;
+            }
+            register(&mut *self.inner.get(), scheduler.current_pid());
+            scheduler.block_current();
+            false
+        })
     }
 }
 
@@ -258,6 +284,10 @@ impl Inode for FifoInode {
     /// ring is only `PIPE_BUF` bytes, so waiting for a `PIPE_BUF` of room as
     /// a pipe does would mean waiting for it to be empty). The open counts
     /// never drop to zero here, so there is no POLLHUP or POLLERR.
+    fn readiness(&self) -> Option<&crate::fs::poll::Readiness> {
+        Some(&self.readiness)
+    }
+
     fn poll_events(&self) -> u32 {
         // SAFETY: single-core, IRQs disabled.
         let buffer = unsafe { &*self.inner.get() };
@@ -299,6 +329,7 @@ impl Inode for FifoInode {
     ///     next ready process).
     ///   - If the buffer is empty and `writer_count == 0`: return Ok(0) (EOF).
     ///   - If data is available: consume up to buf.len() bytes and return Ok(n).
+    ///   - If a signal must be acted on while it waits: `Interrupted` (EINTR).
     ///
     /// # Safety
     /// Must be called with IRQs disabled (single-core invariant).
@@ -310,7 +341,7 @@ impl Inode for FifoInode {
             if buffer.available_to_read() > 0 {
                 let bytes_read = buffer.consume_bytes(destination);
                 // Space was freed: a poller waiting for POLLOUT scans again.
-                crate::fs::poll::readiness_changed();
+                self.readiness.changed(crate::fs::poll::POLLOUT);
                 // Wake a writer that was blocked on a full buffer.
                 if let Some(writer_pid) = buffer.blocked_writer_pid.take() {
                     unsafe {
@@ -327,16 +358,12 @@ impl Inode for FifoInode {
                 return Ok(0); // EOF — all writers have closed.
             }
 
-            // Block until a writer produces data.
-            unsafe {
-                crate::scheduler::with_scheduler(|scheduler| {
-                    let current_pid = scheduler.current_pid();
-                    // SAFETY: single-core, IRQs disabled.
-                    let buf = &mut *self.inner.get();
-                    buf.blocked_reader_pid = Some(current_pid);
-                    // SAFETY: sets process state to Blocked and switches to next process.
-                    unsafe { scheduler.block_current() };
-                });
+            // Block until a writer produces data or a signal comes. The
+            // signal check and the block share the scheduler lock with
+            // `send_signal_to`, so no signal slips in between them.
+            if unsafe { self.block_unless_signalled(|buffer, pid| buffer.blocked_reader_pid = Some(pid)) } {
+                buffer.blocked_reader_pid = None;
+                return Err(FsError::Interrupted);
             }
             // Loop: after unblocking, check the buffer again.
         }
@@ -350,6 +377,8 @@ impl Inode for FifoInode {
     ///   - If `reader_count == 0`: return Err(FsError::BrokenPipe) (EPIPE).
     ///   - If the buffer is full: block until a reader drains space.
     ///   - Otherwise: write as many bytes as fit and return Ok(n).
+    ///   - If a signal must be acted on while it waits: the count written so
+    ///     far, or `Interrupted` (EINTR) when nothing was.
     ///
     /// # Safety
     /// Must be called with IRQs disabled (single-core invariant).
@@ -373,7 +402,7 @@ impl Inode for FifoInode {
             if written > 0 {
                 total_written += written;
                 remaining = &remaining[written..];
-                crate::fs::poll::readiness_changed();
+                self.readiness.changed(crate::fs::poll::POLLIN);
                 // Wake a reader that was blocked waiting for data.
                 if let Some(reader_pid) = buffer.blocked_reader_pid.take() {
                     unsafe {
@@ -384,15 +413,9 @@ impl Inode for FifoInode {
                 }
             } else {
                 // Buffer full — block until a reader drains some space.
-                unsafe {
-                    crate::scheduler::with_scheduler(|scheduler| {
-                        let current_pid = scheduler.current_pid();
-                        // SAFETY: single-core, IRQs disabled.
-                        let buf = &mut *self.inner.get();
-                        buf.blocked_writer_pid = Some(current_pid);
-                        // SAFETY: sets process state to Blocked and switches to next process.
-                        unsafe { scheduler.block_current() };
-                    });
+                if unsafe { self.block_unless_signalled(|buffer, pid| buffer.blocked_writer_pid = Some(pid)) } {
+                    buffer.blocked_writer_pid = None;
+                    return if total_written > 0 { Ok(total_written) } else { Err(FsError::Interrupted) };
                 }
             }
         }

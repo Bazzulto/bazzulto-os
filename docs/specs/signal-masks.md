@@ -77,6 +77,6 @@ Default actions: a signal in `STOP_SIGNALS_MASK` stops the process, one in `DEFA
 ## Limitations
 
 - Limitation: `SIGNAL_COUNT` is 64, so valid signals are 1 to 63. Signal 64 (Linux `SIGRTMAX`) cannot be represented: user bit 63 is lost by the `<< 1` shift.
-- Limitation: `sigaction` ignores `sa_mask` and `SA_SIGINFO`; only `sa_handler` and `SA_ONSTACK` are used. Issue bz-23t.
+- Limitation: `sigaction` ignores `sa_mask` and `SA_SIGINFO`; only `sa_handler`, `SA_ONSTACK` and `SA_RESTART` are used. Issue bz-23t.
 - Limitation: `sigaction` does not refuse a handler or `SIG_IGN` for SIGKILL or SIGSTOP (`Process::set_signal_handler` checks only the range).
 - Limitation: `sys_sigprocmask` and `sys_sigpending` read and write the user `sigset_t` inside `with_scheduler`, which breaks the rule that user memory is not touched while the scheduler lock is held (CLAUDE.md, "User memory from the kernel"). A set on a page that is not yet mapped would fault there.

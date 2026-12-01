@@ -175,6 +175,10 @@ pub struct ServiceState {
     /// (`supervisor::forward_service_output`); -1 when there is none (a
     /// display service, or the service is not running).
     pub output_pipe: i32,
+    /// Output pipes of runs that have exited, still open because a child
+    /// of the service may hold a write end: (read end, when to close it
+    /// anyway, in `now_milliseconds`). See supervisor.rs "Service output".
+    pub leftover_output: Vec<(i32, u64)>,
 }
 
 impl ServiceState {
@@ -189,6 +193,7 @@ impl ServiceState {
             kill_at: None,
             start_after_stop: false,
             output_pipe: -1,
+            leftover_output: Vec::new(),
         }
     }
 }

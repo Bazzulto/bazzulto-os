@@ -102,10 +102,11 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   what `close` returns after unlocking. A thread sleeping with the
   spinlock held stops the CPU when a sibling touches the table (bz-7fk).
 - **Readiness is announced**: whatever makes a file readable or writable
-  or closes an end (pipe, FIFO, socket, PTY, key press) calls
-  `fs::poll::readiness_changed`, and a file whose I/O can block answers
-  `Inode::poll_events`; otherwise `poll`, `select` and `epoll_wait`
-  sleep through the event.
+  or closes an end calls `Readiness::changed(POLLIN or POLLOUT)` on that
+  file's own `fs::poll::Readiness` (every pipe, FIFO, socket, PTY side and
+  the terminal has one, returned by `Inode::readiness`), and a file whose
+  I/O can block answers `Inode::poll_events`; otherwise `poll`, `select`
+  and `epoll_wait` sleep through the event. Only pollers of that file wake.
 - **Wait status** is POSIX-encoded: exit code in bits 15:8, death by signal N
   as N in bits 6:0 (the kernel stores it as exit code `-N`).
 - **Signal masks** use bit `n` for signal `n` in the kernel and bit `n-1` in
@@ -229,6 +230,8 @@ From the QEMU-generated DTB (`-machine virt,dumpdtb=...`):
 - RAM base `0x40000000`
 - GIC distributor `0x08000000`, CPU interface `0x08010000`, GICv2M `0x08020000`
 - PL011 UART `0x09000000`, PL031 RTC `0x09010000`, fw_cfg `0x09020000`
+- PL011 interrupt: `interrupts = <0 1 4>`, SPI 1, level high, GIC INTID 33
+  (QEMU `a15irqmap[VIRT_UART] = 1`)
 - virtio-mmio window starts at `0x0A000000`
 
 Code that hardcodes an MMIO address must cite these facts or the QEMU source.

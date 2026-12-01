@@ -4,8 +4,30 @@
 // We access it through the HHDM: hhdm_offset + 0x09000000.
 // hhdm_offset is set by kernel_main before any UART call.
 //
-// This is the early-output UART used before the full HAL is up.
-// It does not handle IRQs — those belong to the full hal_uart driver.
+// Output is polled: `putc` spins on UARTFR.TXFF, so it works from the first
+// line of `kernel_main`, before the GIC or the scheduler exist, and from
+// exception handlers.
+//
+// Input is interrupt driven. Once the GIC is up, `enable_receive_interrupt`
+// unmasks the receive (RX) and receive-timeout (RT) interrupts; the PL011
+// then raises UARTINTR, wired to GIC SPI 1 (INTID 33,
+// `qemu_virt::INTID_UART`) on QEMU virt, when a byte arrives.
+// `receive_interrupt` drains the receive FIFO into the
+// terminal line discipline (`tty::tty_receive_char`), which wakes the
+// readers and pollers of the terminal. Nothing polls the UART for input.
+//
+// ```mermaid
+// sequenceDiagram
+//     participant U as PL011 (UARTINTR)
+//     participant G as GIC (INTID 33)
+//     participant K as irq_dispatch
+//     participant T as tty_receive_char
+//     U->>G: RXINTR / RTINTR (level)
+//     G->>K: acknowledge 33
+//     K->>T: receive_interrupt: one call per byte in the FIFO
+//     T->>T: line discipline, then TTY readiness changed(POLLIN)
+//     K->>G: end of interrupt (UARTINTR already low: FIFO empty)
+// ```
 
 use core::ptr::{read_volatile, write_volatile};
 
@@ -16,11 +38,22 @@ const UARTIBRD_OFFSET:  usize = 0x024;
 const UARTFBRD_OFFSET:  usize = 0x028;
 const UARTLCR_H_OFFSET: usize = 0x02C;
 const UARTCR_OFFSET:    usize = 0x030;
+const UARTIMSC_OFFSET:  usize = 0x038;
 const UARTICR_OFFSET:   usize = 0x044;
 
 // UARTFR bits — DDI 0183G Section 3.3.3
 const FR_TXFF: u32 = 1 << 5; // TX FIFO full
+const FR_RXFE: u32 = 1 << 4; // RX FIFO empty
 const FR_BUSY: u32 = 1 << 3; // UART busy
+
+// UARTIMSC (mask set/clear) and UARTICR (clear) bits — DDI 0183G Sections
+// 3.3.10 and 3.3.13: bit 4 is the receive interrupt (RXIM / RXIC), raised
+// when the receive FIFO reaches its trigger level (UARTIFLS, reset value
+// half full); bit 6 is the receive timeout (RTIM / RTIC), raised when the
+// FIFO holds data and no more arrived for 32 bit periods. Together they
+// report every byte, the lone keystroke included.
+const INTERRUPT_RECEIVE: u32 = 1 << 4;
+const INTERRUPT_RECEIVE_TIMEOUT: u32 = 1 << 6;
 
 // UARTLCR_H bits — DDI 0183G Section 3.3.7
 const LCR_WLEN_8BIT: u32 = 0b11 << 5;
@@ -36,11 +69,6 @@ const CR_RXE: u32 = 1 << 9;
 // ---------------------------------------------------------------------------
 
 static mut UART_BASE: usize = 0;
-
-/// Return the current UART MMIO base address (for use by the TTY layer).
-pub fn uart_base_address() -> usize {
-    unsafe { UART_BASE }
-}
 
 pub fn early_init(hhdm_offset: u64) {
     // Safety: called once from kernel_main before any UART use, single-core.
@@ -85,6 +113,37 @@ unsafe fn uart_hw_init() {
 
     // Enable UART, TX, RX.
     reg_write(UARTCR_OFFSET, CR_UARTEN | CR_TXE | CR_RXE);
+}
+
+// ---------------------------------------------------------------------------
+// Input: the receive interrupt
+// ---------------------------------------------------------------------------
+
+/// Unmask the receive and receive-timeout interrupts (UARTIMSC). Called by
+/// `platform_init` once the GIC distributor routes `INTID_UART`; a byte
+/// that arrived earlier is still in the FIFO and raises the interrupt now.
+///
+/// # Safety
+/// After `early_init`, with the GIC interrupt enabled.
+pub unsafe fn enable_receive_interrupt() {
+    reg_write(UARTICR_OFFSET, INTERRUPT_RECEIVE | INTERRUPT_RECEIVE_TIMEOUT);
+    reg_write(UARTIMSC_OFFSET, INTERRUPT_RECEIVE | INTERRUPT_RECEIVE_TIMEOUT);
+}
+
+/// The PL011 raised UARTINTR: hand every byte in the receive FIFO to the
+/// terminal. Reading UARTDR until UARTFR.RXFE is set empties the FIFO,
+/// which drops RXINTR; RTINTR is cleared explicitly through UARTICR
+/// (DDI 0183G §3.4.3, "Receive interrupt", "Receive timeout interrupt").
+///
+/// # Safety
+/// IRQ context (`irq_dispatch`), IRQs masked.
+pub unsafe fn receive_interrupt() {
+    while reg_read(UARTFR_OFFSET) & FR_RXFE == 0 {
+        // UARTDR bits 7:0 are the byte; 11:8 its error flags, ignored.
+        let byte = (reg_read(UARTDR_OFFSET) & 0xFF) as u8;
+        crate::drivers::tty::tty_receive_char(byte);
+    }
+    reg_write(UARTICR_OFFSET, INTERRUPT_RECEIVE | INTERRUPT_RECEIVE_TIMEOUT);
 }
 
 // ---------------------------------------------------------------------------

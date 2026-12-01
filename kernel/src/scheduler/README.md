@@ -7,7 +7,7 @@ See [ARCHITECTURE.md](../../../ARCHITECTURE.md) for context and the [glossary](.
 ## Start reading here
 
 1. `mod.rs` `with_scheduler`: the only way to reach the global `Scheduler`. It takes the scheduler spinlock around a closure.
-2. `mod.rs` `Scheduler::schedule_on_core`: one scheduling decision. It wakes sleepers and pollers whose readiness changed (`wake_pollers`, see `fs/poll.rs`), sends due `SIGALRM`s, re-queues the current process, picks the next PID and calls `context_switch`.
+2. `mod.rs` `Scheduler::schedule_on_core`: one scheduling decision. It wakes sleepers, and the pollers of readiness keys announced while the lock was taken (`fs::poll::take_deferred_keys`, `wake_pollers`, see `fs/poll.rs`), sends due `SIGALRM`s, re-queues the current process, picks the next PID and calls `context_switch`.
 3. `mod.rs` `Scheduler`: the central structure (`pool`, `run_queues`, `current_pids`, `init_pid`).
 4. `mod.rs` `Scheduler::fork`: how a child gets a copy-on-write address space and a kernel stack that resumes exactly where the parent made the system call.
 
@@ -69,7 +69,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 - **`TPIDR_EL0` is saved on every switch-out**, because user code sets it without a system call.
 - **Stops happen on the way back to EL0.** A sender only marks the signal pending (`send_signal_to`); the target stops itself in `deliver_pending_signals` through `stop_current`. `SIGCONT` and `SIGKILL` resume a stopped process.
 - **Every new zombie sends SIGCHLD to whoever must reap it** (`wake_waiting_parent`, POSIX.1-2017 `_exit`): a process that exits to its parent, a retired thread and an adopted zombie to init. Its default action is to ignore it, but it wakes a parent that sleeps, which re-checks its condition and sleeps again; a parent that catches it (bzinit) learns of the exit while blocked in `poll`. Without it bzinit, which sleeps until a child exits, would leave thread zombies (and their kernel stacks) unreaped.
-- **Pollers sleep with `poll_sequence` set** (`fs::poll::wait_for_change`) and are woken by `wake_pollers` when the readiness sequence moved: directly from `fs::poll::readiness_changed` when the lock is free, else from the next `schedule_on_core`.
+- **Pollers sleep with `poll_sequence` and `poll_keys` set** (`fs::poll::wait_for_change`) and are woken by `wake_pollers(key)` only when a file they watch announces a change (`Readiness::changed`): directly when the lock is free, else from the next `schedule_on_core`. A change to another file leaves them asleep.
 - **Blocking calls return `EINTR` on a signal.** `send_signal_to` moves a `Blocked`, `Sleeping` or `Waiting` target to `Ready`; the system call must then see `Process::has_actionable_signal` and return `EINTR`.
 - **Except uninterruptible waits.** A disk request (`virtio_blk`) and a `sync::Mutex` wait use `block_current_uninterruptible`: a signal still wakes the task, which finds its condition false and blocks again, and only `end_uninterruptible_wait` ends the wait (Linux D state). Why: the task owns a lock or a disk request in flight that nobody else could finish; each such wait lasts at most a few disk operations. `Process::in_uninterruptible_wait` marks it, and `exit_group` sleeps one tick at a time until no other thread of the group is in such a wait before it retires them, so no sleeping lock is left taken by a dead thread.
 - **Orphans go to `bzinit`.** `exit_group` reparents children to `init_pid` so their zombies can be reaped.
@@ -84,6 +84,6 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 
 - Limitation: the kernel is not preemptible. A process switches only on a timer tick taken at EL0 or when a system call blocks, so a long system call keeps the CPU ([debt](../../../docs/debt/kernel-scheduler-signals.md)).
 - Limitation: QEMU is started without `-smp`, so only CPU 0 runs. `make_ready` always queues on the current CPU, and `exit_group` assumes no other thread of the group runs on another CPU.
-- Limitation: a stop stops only the thread that takes the signal, not the whole thread group, and a process blocked where `has_actionable_signal` is not checked (pipe write, futex, semaphores, message queues, sockets, FIFOs) stops only after it wakes (bz-rsn; [debt](../../../docs/debt/kernel-scheduler-signals.md)).
+- Limitation: a stop stops only the thread that takes the signal, not the whole thread group ([debt](../../../docs/debt/kernel-scheduler-signals.md)).
 - Limitation: sleeping processes are found by scanning the whole pool on every scheduling decision on CPU 0.
 - Limitation: `fork` and `exec` from a thread that is not the group leader are not supported (bz-avx).

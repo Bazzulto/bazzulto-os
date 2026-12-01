@@ -483,8 +483,8 @@ impl Scheduler {
                 }
             }
             // A readiness change whose producer could not take this lock
-            // (it ran inside it) reaches the pollers here, on the next tick.
-            self.wake_pollers();
+            // (it ran inside it) reaches its pollers here, on the next tick.
+            crate::fs::poll::take_deferred_keys(|key| self.wake_pollers(key));
 
             // Deliver SIGALRM to any process whose alarm deadline has passed.
             //
@@ -1317,20 +1317,21 @@ impl Scheduler {
         }
     }
 
-    /// Wake every task sleeping in poll, select or epoll_wait whose last
-    /// scan predates a readiness change (`fs::poll`). It rescans its
-    /// descriptors and sleeps again if none of them is ready: a change is
-    /// only a hint that one might be, so a spurious wake-up costs one scan.
-    pub fn wake_pollers(&mut self) {
+    /// Wake every task sleeping in `fs::poll::wait_for_change` that watches
+    /// `key` (or watches `ANY_KEY`; `key == ANY_KEY` wakes them all). It
+    /// rescans its descriptors and sleeps again if none of them is ready:
+    /// an announcement is only a hint that one might be.
+    pub fn wake_pollers(&mut self, key: usize) {
+        use crate::fs::poll::ANY_KEY;
         if !crate::fs::poll::pollers_waiting() {
             return;
         }
-        let sequence = crate::fs::poll::sequence();
         let woken: alloc::vec::Vec<Pid> = self.pool.slots.iter()
             .filter_map(|slot| match slot {
                 ProcessSlot::Occupied(process)
-                    if process.poll_sequence.is_some_and(|seen| seen != sequence)
-                        && matches!(process.state, ProcessState::Blocked | ProcessState::Sleeping { .. }) =>
+                    if process.poll_sequence.is_some()
+                        && matches!(process.state, ProcessState::Blocked | ProcessState::Sleeping { .. })
+                        && (key == ANY_KEY || process.poll_keys.iter().any(|&watched| watched == key || watched == ANY_KEY)) =>
                 {
                     Some(process.pid)
                 }

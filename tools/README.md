@@ -63,7 +63,8 @@ Ownership and modes are fixed by policy, not copied from the host:
 - every inode gets the uid and gid given by `--owner` (default 0, root);
 - directories are `0755`, except `/data/temp`, which is `1777` (world-writable, sticky);
 - `/system/bin/su` and `/system/bin/passwd` are `4755` (setuid root);
-- files under `/system/bin/`, under `/home/user/`, under `/data/test/` and any `*.sh` are `0755`;
+- files under `/system/bin/` and any `*.sh` are `0755`;
+- files under `/home/user/` and `/data/test/` are `0755` when they are ELF programs or libraries (they start with the ELF magic `\x7fELF`), so the BPM test programs run; the data fixtures next to them (`public.txt`, `pax.tar`) are `0644`;
 - `*/shadow` and `*/root_secret.txt` are `0600`;
 - everything else is `0644`.
 
@@ -72,7 +73,7 @@ Every timestamp is the build time.
 ## Contracts
 - **The extent tree is empty.** The tool records no extent or block group items. The kernel rebuilds its free-space map in memory at mount (see "Btrfs writes are transactions" in `CLAUDE.md`). A driver that trusted the extent tree would treat the whole disk as free.
 - **The kernel driver must accept what this tool writes.** It sets the incompatible feature flags `MIXED_BACKREF`, `SKINNY_METADATA` and `NO_HOLES`, and writes no checksum tree for file data. A change on either side needs a test boot.
-- **Modes are part of the test suite.** `tests/run_qemu.py` cases such as `fs: chmod is enforced`, `coreutils: su` and the BPM cases depend on the mode rules above.
+- **Modes are part of the test suite.** `tests/run_qemu.py` cases such as `fs: chmod is enforced`, `fs: special file modes from mkfs_btrfs`, `coreutils: su` and the BPM cases depend on the mode rules above.
 - **Labels select the mount point.** Keep `BAZZULTO` on the root disk.
 - On-disk format facts such as the superblock field offsets (`SB_OFF_*`) follow the Btrfs on-disk format as documented by the Linux kernel (`fs/btrfs/` and the btrfs-progs documentation). They are not verified against a source in this repository.
 

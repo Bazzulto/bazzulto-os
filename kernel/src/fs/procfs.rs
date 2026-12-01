@@ -93,13 +93,17 @@ fn procfs_process_status(pid_index: u16) -> Option<ProcSnapshot> {
         let name_len = process.name.iter().position(|&b| b == 0)
             .unwrap_or(process.name.len());
         let text = format!(
-            "Name:\t{}\nPid:\t{}\nPPid:\t{}\nState:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\n",
+            // PollWakeups is Bazzulto's own (`Process::poll_wakeups`): how
+            // often the task came back from a sleep in poll, select,
+            // epoll_wait or a terminal read.
+            "Name:\t{}\nPid:\t{}\nPPid:\t{}\nState:\t{}\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nPollWakeups:\t{}\n",
             core::str::from_utf8(&process.name[..name_len]).unwrap_or("?"),
             process.pid.index,
             parent_index,
             state_name,
             process.uid, process.euid, process.suid, process.uid,
             process.gid, process.egid, process.sgid, process.gid,
+            process.poll_wakeups,
         );
         Some(text.into_bytes())
     }) };

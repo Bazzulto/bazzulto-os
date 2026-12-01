@@ -11,6 +11,7 @@
 //   "/dev"   → devfs
 //   "/proc"  → procfs
 //   "/run"   → tmpfs (runtime sockets and state, empty at every boot)
+//   "/tmp"   → tmpfs (temporary files, world-writable, empty at every boot)
 //   "/home/user" → second Btrfs volume
 //
 // Path resolution rules (`MountTable::walk_components`):
@@ -395,6 +396,15 @@ pub unsafe fn vfs_init() {
     // over "/" and is empty at every boot. Owned by root, mode 0755: only
     // root creates entries in it; services make subdirectories as needed.
     table.mount("/run", TmpfsDir::new_with_mode(0o040755), "", "tmpfs");
+
+    // Temporary files (FHS 3.0 §3.18 "/tmp": "programs must not assume that
+    // any files or directories in /tmp are preserved between invocations";
+    // docs/specs/system-files-and-folders.md, "//ram:/tmp/"). A tmpfs of
+    // its own like /run, but every user may create files in it: mode 1777,
+    // world-writable with the sticky bit, as on every Unix (the sticky bit
+    // is not enforced yet, see docs/debt/filesystems.md). sh sets TMPDIR
+    // to it.
+    table.mount("/tmp", TmpfsDir::new_with_mode(0o041777), "", "tmpfs");
 
     // Seed entropy from CNTPCT_EL0 (available after Phase 3).
     let cntpct: u64;

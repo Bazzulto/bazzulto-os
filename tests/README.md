@@ -101,7 +101,7 @@ The `Makefile` builds these and `mkfs_btrfs` copies them to `/data/test` on `dis
 | `dynlink/` | Dynamically linked C programs: dynamic linker, `libc.so`, `libbsl.so.1`. |
 | `bsl/` | Rust programs for each BSL module, plus their shared check helpers. |
 
-The data files under `/data/test` (`public.txt`, `root_secret.txt`, `script.sh`, `pax.tar`) come from `userspace/config/test_files/`.
+The data files under `/data/test` (`public.txt`, `root_secret.txt`, `script.sh`, `pax.tar`) come from `userspace/config/test_files/`. `mkfs_btrfs` gives them their own modes (`public.txt` and `pax.tar` 0644, `root_secret.txt` 0600, `script.sh` 0755); only ELF programs in `/data/test` are made executable (see `tools/README.md`).
 
 ## Limitations
 - Every case shares one shell session. A case that leaves the shell broken makes all later cases fail. `sh: alive after tests` near the end detects this.

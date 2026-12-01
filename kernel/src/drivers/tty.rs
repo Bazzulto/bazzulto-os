@@ -3,6 +3,14 @@
 // Implements line-buffered (cooked) mode for normal use and raw mode for
 // character-by-character reading.
 //
+// Input arrives only by interrupt: the virtio keyboard
+// (`keyboard_virtio::keyboard_irq_handler`) and the PL011 receive interrupt
+// (`uart::receive_interrupt`) both call `tty_receive_char`, which runs the
+// line discipline and announces the change on `TTY_READINESS`. A reader
+// with nothing to read, and a poller of the terminal, sleep in
+// `fs::poll::wait_for_change` on that key: they wake when a byte arrives
+// (or a signal does), never on a timer.
+//
 // Signal delivery:
 //   Ctrl+C (0x03) → SIGINT  (signal 2)  to foreground process.
 //   Ctrl+Z (0x1A) → SIGTSTP (signal 20) to foreground process.
@@ -147,63 +155,17 @@ unsafe impl Sync for SyncTtyState {}
 static TTY: SyncTtyState = SyncTtyState(UnsafeCell::new(TtyState::new()));
 
 // ---------------------------------------------------------------------------
-// PL011 receive register — same physical address as the UART TX.
+// Readiness
 // ---------------------------------------------------------------------------
 
-/// Read one character from the UART receive FIFO, blocking until available.
-///
-/// Reads the UARTFR.RXFE flag (bit 4) to wait for data.
-/// Reference: PL011 TRM DDI 0183G §3.3.3.
-pub fn uart_receive_blocking() -> u8 {
-    // FR register offset 0x018; RXFE = bit 4.
-    // DR register offset 0x000.
-    unsafe {
-        let base = uart_base();
-        if base == 0 {
-            return 0;
-        }
-        // Wait until RX FIFO is not empty (RXFE = 0).
-        // Yield to the scheduler on each spin so other processes (e.g.
-        // bzdisplayd) can run while this process waits for keyboard input.
-        loop {
-            let fr = core::ptr::read_volatile((base + 0x018) as *const u32);
-            if fr & (1 << 4) == 0 {
-                break;
-            }
-            // FIFO empty — let other processes run before polling again.
-            crate::scheduler::schedule_next();
-        }
-        let dr = core::ptr::read_volatile(base as *const u32);
-        (dr & 0xFF) as u8
-    }
-}
+/// What readers and pollers of the terminal sleep on (`fs::poll`). Its
+/// input side changes when a byte arrives; the terminal is always writable.
+static TTY_READINESS: crate::fs::poll::Readiness = crate::fs::poll::Readiness::new();
 
-/// Non-blocking check: returns Some(byte) if a character is waiting.
-pub fn uart_receive_nonblocking() -> Option<u8> {
-    unsafe {
-        let base = uart_base();
-        if base == 0 {
-            return None;
-        }
-        let fr = core::ptr::read_volatile((base + 0x018) as *const u32);
-        if fr & (1 << 4) != 0 {
-            return None; // RXFE set — FIFO empty
-        }
-        let dr = core::ptr::read_volatile(base as *const u32);
-        Some((dr & 0xFF) as u8)
-    }
-}
-
-/// UART base address — set by the UART driver's early_init.
-///
-/// Reads the same global that uart.rs maintains.  The TTY and UART share the
-/// same physical device.
-fn uart_base() -> usize {
-    // Access the UART_BASE static from uart.rs via the raw symbol.
-    // We rely on the fact that uart.rs exposes it as `static mut UART_BASE`.
-    // Use the same pattern: call through a known function rather than accessing
-    // the private static directly.  We expose a helper in uart.rs for this.
-    crate::drivers::uart::uart_base_address()
+/// The terminal's `Readiness`, for `fs::poll::descriptor_readiness` and
+/// `/dev/tty`.
+pub fn tty_readiness() -> &'static crate::fs::poll::Readiness {
+    &TTY_READINESS
 }
 
 // ---------------------------------------------------------------------------
@@ -241,100 +203,34 @@ pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> i64 {
         return job_control;
     }
 
-    let state = &mut *TTY.0.get();
+    // Sleep until `read` can return: a byte in raw mode, a whole line in
+    // cooked mode. The state is read through the raw pointer on every
+    // round, because the interrupt handlers change it while this task
+    // sleeps.
+    loop {
+        let seen = crate::fs::poll::sequence();
+        if tty_input_ready() {
+            break;
+        }
+        if interrupted_by_signal() { return EINTR; }
+        crate::fs::poll::wait_for_change(seen, None, &[TTY_READINESS.key()]);
+    }
 
+    let state = &mut *TTY.0.get();
     match state.mode {
         TtyMode::Raw => {
-            // Raw mode: return one character at a time, no line buffering.
-            // Uses the same yield + WFI + IRQ pattern as cooked mode so that
-            // virtio keyboard input works (not just UART serial).
-            //
-            // Characters arrive either from:
-            //   - UART serial (uart_receive_nonblocking)
-            //   - Virtio keyboard IRQ → tty_receive_char() → line_buffer
-            //
-            // In raw mode, tty_receive_char still puts bytes in line_buffer.
-            // We return the first available byte without waiting for newline.
-            loop {
-                if interrupted_by_signal() { return EINTR; }
-                // Check if line_buffer has any data (from keyboard IRQ).
-                if state.line_buffer_length > 0 {
-                    let byte = state.line_buffer[0];
-                    // Shift remaining bytes left.
-                    let remaining = state.line_buffer_length - 1;
-                    if remaining > 0 {
-                        state.line_buffer.copy_within(1..1 + remaining, 0);
-                    }
-                    state.line_buffer_length = remaining;
-                    state.line_ready = false;
-                    destination[0] = byte;
-                    return 1;
-                }
-                // Check UART.
-                if let Some(byte) = uart_receive_nonblocking() {
-                    tty_echo_bytes(state, &[byte]);
-                    destination[0] = byte;
-                    return 1;
-                }
-                // Yield + WFI to allow keyboard IRQs.
-                crate::scheduler::schedule_next();
-                unsafe {
-                    core::arch::asm!("msr daifclr, #2", options(nostack, nomem));
-                    core::arch::asm!("wfi");
-                    core::arch::asm!("msr daifset, #2", options(nostack, nomem));
-                }
-                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+            // Raw mode: one byte at a time.
+            let byte = state.line_buffer[0];
+            let remaining = state.line_buffer_length - 1;
+            if remaining > 0 {
+                state.line_buffer.copy_within(1..1 + remaining, 0);
             }
+            state.line_buffer_length = remaining;
+            state.line_ready = false;
+            destination[0] = byte;
+            1
         }
         TtyMode::Cooked => {
-            // Fill the line buffer until a newline or buffer-full condition.
-            //
-            // We use a nonblocking UART poll + scheduler yield instead of
-            // uart_receive_blocking so that:
-            //   1. bzdisplayd and other processes can run while we wait.
-            //   2. Virtio keyboard IRQs can fire (at EL0 of the yielded-to
-            //      process) and inject bytes via tty_receive_char(), setting
-            //      line_ready before we return here.
-            loop {
-                if state.line_ready {
-                    break;
-                }
-                if interrupted_by_signal() { return EINTR; }
-                if let Some(byte) = uart_receive_nonblocking() {
-                    cooked_mode_process_byte(state, byte);
-                } else {
-                    // No UART byte — yield so other processes run and IRQs
-                    // (including the virtio keyboard IRQ) can be delivered.
-                    //
-                    // After yielding, briefly enable IRQs and execute WFI so
-                    // that the keyboard IRQ can fire even when bzsh is the only
-                    // runnable process (the scheduler returns immediately in that
-                    // case, leaving DAIF.I=1 — without WFI the IRQ would never
-                    // be taken and the shell would spin forever).
-                    //
-                    // ARM guarantee: if an unmasked IRQ is pending at the WFI
-                    // instruction, WFI returns immediately — no lost events.
-                    //
-                    // Reference: ARM ARM DDI 0487, §D1.17.2 "WFI".
-                    crate::scheduler::schedule_next();
-                    unsafe {
-                        // Enable IRQs so the keyboard IRQ can be taken at EL1.
-                        core::arch::asm!("msr daifclr, #2", options(nostack, nomem));
-                        // WFI — no `nomem` so the compiler treats this as a full
-                        // memory barrier.  Without this, the compiler may cache
-                        // state.line_ready in a register and never re-read it from
-                        // RAM after the IRQ handler modifies it.
-                        // Reference: ARM ARM DDI 0487, §D1.17.2 "WFI".
-                        core::arch::asm!("wfi");
-                        // Disable IRQs before continuing kernel code.
-                        core::arch::asm!("msr daifset, #2", options(nostack, nomem));
-                    }
-                    // Explicit compiler fence to ensure state.line_ready is
-                    // re-read from memory on the next loop iteration.
-                    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-                }
-            }
-
             // Copy the line into the destination.
             let to_copy = destination.len().min(state.line_buffer_length);
             destination[..to_copy].copy_from_slice(&state.line_buffer[..to_copy]);
@@ -350,6 +246,20 @@ pub unsafe fn tty_read_bytes(destination: &mut [u8]) -> i64 {
             }
             to_copy as i64
         }
+    }
+}
+
+/// True once a read would return at once: any byte in raw mode, a whole
+/// line in cooked (canonical) mode (POSIX.1-2017 §11.1.5 "Canonical Mode
+/// Input Processing").
+///
+/// # Safety
+/// IRQs masked (the interrupt handlers write the same state).
+unsafe fn tty_input_ready() -> bool {
+    let state = &*TTY.0.get();
+    match state.mode {
+        TtyMode::Raw => state.line_buffer_length > 0,
+        TtyMode::Cooked => state.line_ready,
     }
 }
 
@@ -486,10 +396,10 @@ pub unsafe fn tty_clear_echo_sink() {
 // tty_receive_char — inject a character from a keyboard driver
 // ---------------------------------------------------------------------------
 
-/// Receive one character from a hardware keyboard driver (IRQ context).
+/// Receive one character from an input driver (IRQ context).
 ///
-/// Processes the character through cooked-mode logic (same as UART input).
-/// Called from keyboard_virtio::keyboard_irq_handler.
+/// Runs the line discipline of the current mode on it. Called from
+/// `keyboard_virtio::keyboard_irq_handler` and `uart::receive_interrupt`.
 ///
 /// # Safety
 /// Must be called from an IRQ handler with IRQs masked at EL1.
@@ -509,37 +419,17 @@ pub unsafe fn tty_receive_char(byte: u8) {
             cooked_mode_process_byte(state, byte);
         }
     }
-    // A poller waiting for POLLIN on the terminal scans again.
-    crate::fs::poll::readiness_changed();
+    // A reader or poller waiting for input on the terminal looks again.
+    TTY_READINESS.changed(crate::fs::poll::POLLIN);
 }
 
 /// `poll` events of the terminal: readable once `read` would return at
-/// once, which in cooked (canonical) mode means a whole line is ready and
-/// in raw mode any byte (POSIX.1-2017 §11.1.5 "Canonical Mode Input
-/// Processing"); always writable. Serial input arrives by polling the
-/// UART, so bytes waiting there are processed here first, as `read` would.
+/// once (`tty_input_ready`); always writable.
 ///
 /// # Safety
 /// Must be called with IRQs disabled.
 pub unsafe fn tty_poll_events() -> u32 {
-    let state = &mut *TTY.0.get();
-    while let Some(byte) = uart_receive_nonblocking() {
-        match state.mode {
-            TtyMode::Raw => {
-                if state.line_buffer_length < TTY_LINE_BUFFER_CAPACITY {
-                    state.line_buffer[state.line_buffer_length] = byte;
-                    state.line_buffer_length += 1;
-                    tty_echo_bytes(state, &[byte]);
-                }
-            }
-            TtyMode::Cooked => cooked_mode_process_byte(state, byte),
-        }
-    }
-    let readable = match state.mode {
-        TtyMode::Raw => state.line_buffer_length > 0,
-        TtyMode::Cooked => state.line_ready,
-    };
-    if readable {
+    if tty_input_ready() {
         crate::fs::poll::POLLIN | crate::fs::poll::POLLOUT
     } else {
         crate::fs::poll::POLLOUT
