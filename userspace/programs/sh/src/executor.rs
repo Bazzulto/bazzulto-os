@@ -94,6 +94,7 @@ pub fn execute_compound_list(list: &CompoundList, state: &mut ShellState) -> i32
 
         last_status = status;
         state.last_exit_status = last_status;
+        if !state.heredoc_helpers.is_empty() { reap_heredoc_helpers(state); }
         crate::run_pending_traps(state);
 
         // Propagate return / break / continue signals immediately.
@@ -194,8 +195,8 @@ fn fork_pipeline(pipeline: &Pipeline, own_group: bool, state: &mut ShellState) -
     if pid == 0 {
         // A lone external command replaces this process.
         state.exec_in_place = true;
-        let status = run_pipeline(pipeline, state, false);
-        raw::raw_exit(status);
+        let status = run_pipeline(pipeline, state, true);
+        crate::exit_shell(state, status);
     }
     if pid < 0 { None } else { Some(pid as i32) }
 }
@@ -203,7 +204,7 @@ fn fork_pipeline(pipeline: &Pipeline, own_group: bool, state: &mut ShellState) -
 /// Add a job to the job table and return its number.
 pub(crate) fn add_job(state: &mut ShellState, pid: i32, command: String, stopped: bool) -> usize {
     let id = state.jobs.iter().map(|job| job.id).max().unwrap_or(0) + 1;
-    state.jobs.push(crate::Job { id, pid, command, stopped });
+    state.jobs.push(crate::Job { id, pid, command, stopped, inherited: false });
     id
 }
 
@@ -287,7 +288,14 @@ fn foreground_job(pid: i32, command: String, state: &mut ShellState) -> i32 {
 ///
 /// `state.pipefail`: if set, the exit status of a multi-stage pipeline is
 /// that of the rightmost command that failed (non-zero), or 0 if all succeeded.
-fn run_pipeline(pipeline: &Pipeline, state: &mut ShellState, _in_subshell: bool) -> i32 {
+///
+/// `leads_job`: this process was forked by `fork_pipeline` to run the
+/// pipeline as one job, and the shell watches only this process. A job is
+/// stopped when any of its processes is (§2.11), so when a stage stops (say
+/// `kill -STOP` on it) this process stops itself too, and the shell's
+/// `jobs` shows the job Stopped. `fg`/`bg` continue the whole process
+/// group, this process included, which then goes on waiting.
+fn run_pipeline(pipeline: &Pipeline, state: &mut ShellState, leads_job: bool) -> i32 {
     let commands = &pipeline.commands;
     let n = commands.len();
 
@@ -329,7 +337,7 @@ fn run_pipeline(pipeline: &Pipeline, state: &mut ShellState, _in_subshell: bool)
                 raw::raw_close(pipe[1]);
             }
             let status = execute_command(cmd, state);
-            raw::raw_exit(status);
+            crate::exit_shell(state, status);
         }
         if pid < 0 { write_err("sh: fork failed\n"); }
         pids.push(pid as i32);
@@ -342,7 +350,7 @@ fn run_pipeline(pipeline: &Pipeline, state: &mut ShellState, _in_subshell: bool)
     let mut any_failed  = false;
     for (i, pid) in pids.iter().enumerate() {
         if *pid >= 0 {
-            let s = decode_wait_status(wait_child(*pid, 0));
+            let s = decode_wait_status(wait_stage(*pid, leads_job));
             statuses.push(s);
             if i == n - 1 { last_status = s; }
             if s != 0 { any_failed = true; }
@@ -361,6 +369,20 @@ fn run_pipeline(pipeline: &Pipeline, state: &mut ShellState, _in_subshell: bool)
     }
 
     last_status
+}
+
+/// Wait for one stage of a pipeline to end. With `leads_job`, a stage that
+/// stops stops this process as well (see `run_pipeline`); the kernel reports
+/// each stop once, and a continued stage is not reported again without
+/// WCONTINUED, so after SIGCONT the wait simply goes on.
+fn wait_stage(pid: i32, leads_job: bool) -> i32 {
+    const SIGSTOP: i32 = 19;
+    if !leads_job { return wait_child(pid, 0); }
+    loop {
+        let raw_status = wait_child(pid, WUNTRACED);
+        if !is_stopped(raw_status) { return raw_status; }
+        raw::raw_kill(raw::raw_getpid() as i32, SIGSTOP);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -538,9 +560,9 @@ fn execute_subshell(cmd: &SimpleCommand, redirects: &[Redirect], state: &mut She
     let pid = fork_job(false, state);
     if pid < 0 { return 1; }
     if pid == 0 {
-        if apply_redirects(redirects, false).is_err() { raw::raw_exit(1); }
+        if apply_redirects(redirects, false).is_err() { crate::exit_shell(state, 1); }
         let status = execute_compound_list(&list, state);
-        raw::raw_exit(status);
+        crate::exit_shell(state, status);
     }
     foreground_job(pid as i32, String::from("(compound command)"), state)
 }
@@ -950,12 +972,16 @@ pub fn command_substitution(cmd_text: &str, state: &mut ShellState) -> String {
 
     if pid == 0 {
         // Child: dup write-end to stdout, close read-end.
-        state.enter_subshell();
+        // §2.14 trap: `$(trap)` keeps the parent's traps so it can list them,
+        // and must not run the parent's EXIT action when it ends.
+        let lone_trap = crate::traps::is_lone_trap_command(cmd_text);
+        if !lone_trap { state.enter_subshell(); }
         raw::raw_close(read_fd);
         raw::raw_dup2(write_fd, 1);
         raw::raw_close(write_fd);
         let status = execute_compound_list(&list, state);
-        raw::raw_exit(status);
+        if lone_trap { raw::raw_exit(status); }
+        crate::exit_shell(state, status);
     }
 
     // Parent: close write-end, read from read-end until EOF.
@@ -1306,13 +1332,30 @@ fn with_redirects(
         if *copy >= 0 { raw::raw_close(*copy); }
     }
     // Nobody reads the here-documents any more: a helper still writing would
-    // stay blocked on its pipe.
+    // stay blocked on its pipe. After `exec <<EOF` the shell itself reads
+    // the document from now on, so the helper must finish writing it; it is
+    // reaped later by `reap_heredoc_helpers`.
     const SIGKILL: i32 = 9;
     for pid in applied.helpers {
-        raw::raw_kill(pid, SIGKILL);
-        wait_child(pid, 0);
+        if keep {
+            state.heredoc_helpers.push(pid);
+        } else {
+            raw::raw_kill(pid, SIGKILL);
+            wait_child(pid, 0);
+        }
     }
     status
+}
+
+/// Collect the here-document helpers of `exec <<EOF` that have finished, so
+/// that none stays a zombie. Called after every command and before every
+/// prompt; WNOHANG, so a helper still writing is left for a later call.
+pub(crate) fn reap_heredoc_helpers(state: &mut ShellState) {
+    const WNOHANG: i32 = 1;
+    state.heredoc_helpers.retain(|pid| {
+        let mut raw_status = 0i32;
+        raw::raw_wait(*pid, &mut raw_status, WNOHANG) == 0
+    });
 }
 
 fn parse_fd_word(word: &str) -> Option<i32> {

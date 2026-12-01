@@ -361,3 +361,46 @@ fn comment_ends_at_the_newline() {
     assert_eq!(t.len(), 5);
     assert_eq!(t[4], Token::Word("b".into()));
 }
+
+// ---------------------------------------------------------------------------
+// ${...} is one word; incomplete input is reported as "unterminated"
+// ---------------------------------------------------------------------------
+
+#[test]
+fn blanks_and_operators_inside_braces_stay_in_the_word() {
+    assert_eq!(words("r=${r% *}"), vec!["r=${r% *}"]);
+    assert_eq!(words("echo ${x:-a b;c|d} z"), vec!["echo", "${x:-a b;c|d}", "z"]);
+    assert_eq!(words("echo ${x:-${y% *}} z"), vec!["echo", "${x:-${y% *}}", "z"]);
+    assert_eq!(words("echo ${x:-\"a }\"} z"), vec!["echo", "${x:-a }}", "z"]);
+    // After the closing brace the usual rules are back.
+    assert_eq!(tok("echo ${x}|cat").len(), 4);
+    // A `}` outside `${` is still a reserved word.
+    assert_eq!(words("{ echo; }"), vec!["{", "echo", "}"]);
+}
+
+fn unterminated(input: &str) -> bool {
+    matches!(tokenize(input), Err(message) if lexer::is_unterminated(message))
+}
+
+#[test]
+fn incomplete_input_is_unterminated() {
+    assert!(unterminated("echo 'a\n"));
+    assert!(unterminated("echo \"a\n"));
+    assert!(unterminated("echo ${x\n"));
+    assert!(unterminated("echo $(ls\n"));
+    assert!(unterminated("echo \"`ls\n"));
+    assert!(unterminated("(( 1 +\n"));
+    assert!(unterminated("echo a \\\n"));
+    // Complete input is not.
+    assert!(tokenize("echo a \\\nb\n").is_ok());
+    assert!(tokenize("(( 1 +\n 2 ))\n").is_ok());
+    assert!(tokenize("((a); (b))").is_ok());
+}
+
+#[test]
+fn arithmetic_command_spans_lines() {
+    let tokens = tok("(( 1 +\n 2 == 3 )) && echo ok\n");
+    assert_eq!(tokens[0], Token::Word("((".to_string()));
+    assert_eq!(strip_quote_markers(tokens[1].as_word().unwrap()), " 1 +\n 2 == 3 ");
+    assert_eq!(tokens[2], Token::AmpAmp);
+}

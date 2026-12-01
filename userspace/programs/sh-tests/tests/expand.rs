@@ -11,16 +11,11 @@ mod name_bytes;
 #[allow(unused_imports)]
 use name_bytes::{decode_name_bytes, encode_name_text};
 
-// Shim: expand.rs calls crate::exit_on_error in the ${var:?} error path.
-// In tests, this panics so the test harness can catch it with should_panic.
-pub fn exit_on_error(_code: i32) -> ! {
-    panic!("exit_on_error called in test context")
-}
-
-// Same rule as sh's main.rs: only a non-interactive shell exits.
+// Same rule as sh's main.rs: only a non-interactive shell exits. Its exit
+// (`exit_shell`) panics here so that a test can catch it with should_panic.
 pub fn expansion_error(state: &mut ShellState) {
     if !state.is_interactive {
-        exit_on_error(1);
+        panic!("exit_shell called in test context");
     }
     state.expansion_failed = true;
 }
@@ -541,8 +536,56 @@ fn interactive_expansion_error_fails_the_command_but_keeps_the_shell() {
 }
 
 #[test]
-#[should_panic(expected = "exit_on_error")]
+#[should_panic(expected = "exit_shell")]
 fn non_interactive_division_by_zero_exits() {
     let mut state = ShellState::new();
     expand_word("$((1 / 0))", &mut state);
+}
+
+#[test]
+fn pattern_with_a_space_inside_braces() {
+    // The lexer keeps `${r% *}` as one word (lexer.rs tests); the pattern is ` *`.
+    let mut state = ShellState::new();
+    state.vars.set("r", "37 99").unwrap();
+    assert_eq!(expand_word("${r% *}", &mut state), vec!["37"]);
+    assert_eq!(expand_word("${r#* }", &mut state), vec!["99"]);
+    assert_eq!(expand_word("${NOPE:-a b}", &mut state), vec!["a", "b"]);
+}
+
+#[test]
+fn braced_values_split_and_words_expand() {
+    let mut state = ShellState::new();
+    state.vars.set("r", "37 99").unwrap();
+    // §2.6.5: an unquoted ${x} is field-split like $x; quoted it is not.
+    assert_eq!(expand_word("${r}", &mut state), vec!["37", "99"]);
+    assert_eq!(expand_word("\u{2}${r}\u{2}", &mut state), vec!["37 99"]);
+    assert_eq!(expand_word("${NOPE}", &mut state), Vec::<String>::new());
+    // §2.6.2: the word is expanded, and keeps its own quoting.
+    assert_eq!(expand_word("${NOPE:-$r}", &mut state), vec!["37", "99"]);
+    assert_eq!(expand_word("${NOPE:-\u{2}x  y\u{2}}", &mut state), vec!["x  y"]);
+    assert_eq!(expand_word("${NOPE:-\u{1}}\u{1}}", &mut state), vec!["}"]);
+    assert_eq!(expand_word("${r:+<$r>}", &mut state), vec!["<37", "99>"]);
+    // A quoted pattern character matches itself.
+    state.vars.set("s", "a*b").unwrap();
+    assert_eq!(expand_word("${s#\u{1}a*\u{1}}", &mut state), vec!["b"]);
+    assert_eq!(expand_word("${s#a*}", &mut state), vec!["*b"]);
+    assert_eq!(expand_word("${s##a*}", &mut state), Vec::<String>::new());
+    assert_eq!(expand_word("${r%\u{2} 99\u{2}}", &mut state), vec!["37"]);
+    // := assigns the expanded word.
+    assert_eq!(expand_word("${new:=$r}", &mut state), vec!["37", "99"]);
+    assert_eq!(state.vars.get("new"), Some("37 99"));
+}
+
+#[test]
+fn nounset_is_an_expansion_error() {
+    let mut state = ShellState::new();
+    state.is_interactive = true;
+    state.option_nounset = true;
+    expand_word("$NOPE", &mut state);
+    assert!(core::mem::take(&mut state.expansion_failed));
+    expand_word("${NOPE}", &mut state);
+    assert!(core::mem::take(&mut state.expansion_failed));
+    state.vars.set("SET", "").unwrap();
+    expand_word("$SET ${SET}", &mut state);
+    assert!(!state.expansion_failed);
 }

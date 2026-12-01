@@ -610,67 +610,33 @@ fn builtin_dot(args: &[String], state: &mut ShellState) -> i32 {
         }
     }
 
-    // Read and execute lines from the file.
-    // `read_line_from_fd` returns `(line, eof)`.
-    fn read_line_from_fd(fd: i32) -> (alloc::string::String, bool) {
-        let mut line = alloc::string::String::new();
-        let mut buf = [0u8; 1];
-        loop {
-            let n = raw::raw_read(fd, buf.as_mut_ptr(), 1);
-            if n <= 0 { return (line, true); } // EOF or error
-            let byte = buf[0];
-            if byte == b'\n' { return (line, false); }
-            if let Ok(s) = core::str::from_utf8(&[byte]) {
-                line.push_str(s);
-            }
-        }
-    }
-
+    // One complete command at a time (`parser::read_complete_list`), so a
+    // quoted string, a compound command or `((` may span lines, and each
+    // command runs before the next is read (a script may change what follows
+    // it, e.g. define a function). A syntax error ends the file with status 2.
     let mut last_status = 0i32;
-    let mut pending_tokens: alloc::vec::Vec<crate::lexer::Token> = alloc::vec::Vec::new();
-
     loop {
-        let (line, eof) = read_line_from_fd(fd);
-
-        if eof && line.is_empty() && pending_tokens.is_empty() {
-            break;
-        }
-
-        let mut next_line = || {
-            let (line, eof) = read_line_from_fd(fd);
-            if eof && line.is_empty() { None } else { Some(line) }
+        let result = {
+            let mut read = |_continuation: bool| crate::read_line(fd, state);
+            crate::parser::read_complete_list(&mut read)
         };
-        let new_tokens = match crate::lexer::tokenize_with_reader(&line, &mut next_line) {
-            Ok(t)  => t,
-            Err(_) => {
-                if eof { break; }
-                continue;
-            }
-        };
-        pending_tokens.extend(new_tokens);
-        pending_tokens.push(crate::lexer::Token::Newline);
-
-        match crate::parser::parse_compound_list(&pending_tokens) {
-            Ok(list) => {
-                pending_tokens.clear();
+        match result {
+            Ok(Some(list)) => {
                 if !list.is_empty() {
                     last_status = crate::executor::execute_compound_list(&list, state);
                 }
             }
-            Err(crate::parser::ParseError::NeedMore) => {
-                if eof {
-                    // EOF inside a compound command: discard.
-                    pending_tokens.clear();
-                    break;
-                }
-                // Otherwise, read more lines.
-            }
-            Err(_) => {
-                pending_tokens.clear();
+            Ok(None) => break,
+            Err(message) => {
+                write_err("sh: ");
+                write_err(filename);
+                write_err(": syntax error: ");
+                write_err(message);
+                write_err("\n");
+                last_status = 2;
+                break;
             }
         }
-
-        if eof { break; }
     }
 
     raw::raw_close(fd);
@@ -777,41 +743,22 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
 // §2.14: trap [action condition ...]
 // ---------------------------------------------------------------------------
 
-/// Signal names `trap` accepts, with the Linux numbers the kernel uses.
-const SIGNAL_NAMES: &[(&str, i32)] = &[
-    ("EXIT", 0), ("HUP", 1), ("INT", 2), ("QUIT", 3), ("ABRT", 6), ("KILL", 9),
-    ("USR1", 10), ("USR2", 12), ("PIPE", 13), ("ALRM", 14), ("TERM", 15),
-    ("CHLD", 17), ("CONT", 18), ("STOP", 19), ("TSTP", 20), ("TTIN", 21), ("TTOU", 22),
-];
-
-fn signal_number(name: &str) -> Option<i32> {
-    if let Some(number) = parse_i32(name) {
-        return if (0..64).contains(&number) { Some(number) } else { None };
-    }
-    let name = name.strip_prefix("SIG").unwrap_or(name);
-    SIGNAL_NAMES.iter().find(|(known, _)| *known == name).map(|(_, number)| *number)
-}
+use crate::traps::signal_number;
 
 /// `trap` lists the actions; `trap action condition...` sets one: `-` resets
 /// to the default, an empty action ignores the signal, any other text is run
 /// by `run_pending_traps` after the signal arrives (or at exit for `EXIT`).
 fn builtin_trap(args: &[String], state: &mut ShellState) -> i32 {
+    // `--` ends the options (XCU §1.4 utility syntax): the listing writes
+    // `trap -- action condition` so that it can be read back.
+    let args: &[String] = if args.get(1).map(String::as_str) == Some("--") { &args[1..] } else { args };
     if args.len() == 1 {
-        for (signal, action) in &state.traps {
-            write_out("trap -- '");
-            write_out(action);
-            write_out("' ");
-            match SIGNAL_NAMES.iter().find(|(_, number)| number == signal) {
-                Some((name, _)) => write_out(name),
-                None => write_out(&format_i32(*signal)),
-            }
-            write_out("\n");
-        }
+        write_out(&crate::traps::listing(&state.traps));
         return 0;
     }
 
     // §2.14 trap: a first operand that is a number means "reset these".
-    let (action, conditions) = if parse_i32(&args[1]).is_some() {
+    let (action, conditions) = if !args[1].is_empty() && args[1].bytes().all(|byte| byte.is_ascii_digit()) {
         ("-", &args[1..])
     } else {
         (args[1].as_str(), &args[2..])
@@ -872,6 +819,11 @@ fn take_finished_jobs(state: &mut ShellState) -> alloc::vec::Vec<(crate::Job, i3
     let mut finished = alloc::vec::Vec::new();
     let mut index = 0;
     while index < state.jobs.len() {
+        // Not a child of this process: there is no status to collect.
+        if state.jobs[index].inherited {
+            index += 1;
+            continue;
+        }
         let mut raw_status = 0i32;
         let options = WNOHANG | crate::executor::WUNTRACED | WCONTINUED;
         let result = raw::raw_wait(state.jobs[index].pid, &mut raw_status, options);
@@ -914,6 +866,7 @@ pub(crate) fn report_stopped(job: &crate::Job) {
 
 /// Tell the user about the jobs that finished since the last prompt.
 pub fn report_finished_jobs(state: &mut ShellState) {
+    crate::executor::reap_heredoc_helpers(state);
     if state.jobs.is_empty() { return; }
     for (job, status) in take_finished_jobs(state) {
         if state.is_interactive {
@@ -955,11 +908,12 @@ fn find_job(specification: &str, state: &ShellState) -> Option<usize> {
 }
 
 /// The job `fg` or `bg` acts on: the one named, or the most recent one.
+/// A subshell cannot continue its parent's jobs.
 fn job_operand(args: &[String], name: &str, state: &ShellState) -> Option<usize> {
     let index = match args.get(1) {
         Some(specification) => find_job(specification, state),
         None => state.jobs.len().checked_sub(1),
-    };
+    }.filter(|index| !state.jobs[*index].inherited);
     if index.is_none() {
         write_err("sh: ");
         write_err(name);
@@ -979,16 +933,18 @@ fn wait_for_job(index: usize, state: &mut ShellState) -> Result<i32, i32> {
     Ok(crate::executor::decode_wait_status(raw_status))
 }
 
+/// `wait` waits only for this process's children: in a subshell the
+/// parent's (inherited) jobs are unknown processes.
 fn builtin_wait(args: &[String], state: &mut ShellState) -> i32 {
     if args.len() == 1 {
-        while !state.jobs.is_empty() {
-            if let Err(status) = wait_for_job(0, state) { return status; }
+        while let Some(index) = state.jobs.iter().position(|job| !job.inherited) {
+            if let Err(status) = wait_for_job(index, state) { return status; }
         }
         return 0;
     }
     let mut last_status = 0i32;
     for specification in &args[1..] {
-        last_status = match find_job(specification, state) {
+        last_status = match find_job(specification, state).filter(|index| !state.jobs[*index].inherited) {
             Some(index) => match wait_for_job(index, state) {
                 Ok(status) => status,
                 Err(status) => return status,

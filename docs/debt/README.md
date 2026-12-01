@@ -52,10 +52,10 @@ When a debt item is fixed, delete it from these files. Do not mark it "done": th
 | Filesystems (VFS, Btrfs, other filesystems) | 15 | [filesystems.md](filesystems.md) |
 | Drivers, TTY and display | 4 | [drivers-tty-display.md](drivers-tty-display.md) |
 | Security and the Binary Permission Model | 4 | [security-permissions.md](security-permissions.md) |
-| Shell (`sh`) | 8 | [shell.md](shell.md) |
+| Shell (`sh`) | 0 | [shell.md](shell.md) |
 | Coreutils and the editor (`edit`) | 11 | [coreutils.md](coreutils.md) |
 | BSL and musl | 6 | [bsl-libc.md](bsl-libc.md) |
 | Init and services (`bzinit`) | 0 | [init-services.md](init-services.md) |
 | Build, release image and tests | 2 | [build-tests.md](build-tests.md) |
 
-Total: 82 items.
+Total: 74 items.

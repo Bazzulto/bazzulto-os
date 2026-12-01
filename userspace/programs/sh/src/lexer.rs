@@ -20,6 +20,10 @@
 //   - $ and ` outside quoting introduce expansions (§2.6, future spec) —
 //     currently tokenized as part of words.
 //   - [n]redir-op: optional decimal fd number immediately before a redir op.
+//   - `${...}` is one word up to its matching `}`, blanks included (rule 5).
+//   - Input that stops inside a quote, `${`, `$(`, `((` or after a final
+//     backslash-newline is an "unterminated" error (`is_unterminated`): the
+//     reader (parser.rs `read_complete_list`) then reads one more line.
 //
 // §2.4 Reserved Words (implemented):
 //   Reserved words are recognized as Token::Word by the lexer.
@@ -161,6 +165,21 @@ enum QuoteState {
     DollarSingleQuoted,
 }
 
+// Errors for text that is incomplete rather than wrong: a later line may
+// finish it (§2.10.1, the shell reads a complete command before it runs
+// anything). `is_unterminated` recognizes them, and the reader in
+// parser.rs `read_complete_list` then asks for another line with PS2.
+const UNTERMINATED_LINE: &str = "unterminated line (backslash-newline at the end)";
+const UNTERMINATED_SUBSTITUTION: &str = "unterminated command substitution";
+const UNTERMINATED_ARITHMETIC: &str = "unterminated ((";
+
+/// True for a tokenizer error that only says the text stops too early:
+/// an open quote, `${`, `$(`, backquote or `((`, or a backslash-newline
+/// at the very end.
+pub fn is_unterminated(error: &str) -> bool {
+    error.starts_with("unterminated")
+}
+
 /// Gives the input lines that follow the text being tokenized.
 pub type LineReader<'a> = &'a mut dyn FnMut() -> Option<String>;
 
@@ -184,6 +203,10 @@ pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<To
 
     let mut current_word: Option<String> = None;
     let mut quote_state = QuoteState::Unquoted;
+    // Number of `${` opened outside quotes and not closed yet. Inside them a
+    // blank or an operator character is part of the word (§2.3 rule 5: the
+    // word extends to the matching `}`), so `${r% *}` stays one word.
+    let mut parameter_depth = 0usize;
 
     macro_rules! begin_word {
         () => { if current_word.is_none() { current_word = Some(String::new()); } };
@@ -208,6 +231,24 @@ pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<To
             // ---------------------------------------------------------------
             QuoteState::Unquoted => {
                 match byte {
+                    b'$' if bytes.get(index + 1) == Some(&b'{') => {
+                        begin_word!();
+                        current_word.as_mut().unwrap().push_str("${");
+                        parameter_depth += 1;
+                        index += 2;
+                    }
+                    b'}' if parameter_depth > 0 => {
+                        push_char!('}');
+                        parameter_depth -= 1;
+                        index += 1;
+                    }
+                    b' ' | b'\t' | b'\n' | b'|' | b'&' | b';' | b'<' | b'>' | b'(' | b')'
+                        if parameter_depth > 0 =>
+                    {
+                        push_char!(byte as char);
+                        index += 1;
+                    }
+
                     b' ' | b'\t' => { flush_word!(); index += 1; }
 
                     b'#' if current_word.is_none() => {
@@ -218,6 +259,10 @@ pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<To
                         index += 1;
                         if index >= len {
                             push_char!('\\');
+                        } else if bytes[index] == b'\n' && index + 1 == len {
+                            // §2.2.1: the command goes on in the next line,
+                            // which the caller has not read yet.
+                            return Err(UNTERMINATED_LINE);
                         } else if bytes[index] == b'\n' {
                             index += 1; // line continuation
                         } else {
@@ -245,6 +290,8 @@ pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<To
                         current_word.as_mut().unwrap().push_str(&input[index..end]);
                         index = end;
                     }
+
+                    b'$' | b'`' if opens_substitution(bytes, index) => return Err(UNTERMINATED_SUBSTITUTION),
 
                     b'$' | b'`' => {
                         begin_word!();
@@ -333,9 +380,12 @@ pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<To
                     // with the expression as one literal argument.
                     b'(' if current_word.is_none()
                         && at_command_start(&tokens)
-                        && arithmetic_command_end(bytes, index).is_some() =>
+                        && arithmetic_command_end(bytes, index) != ArithmeticEnd::NotArithmetic =>
                     {
-                        let end = arithmetic_command_end(bytes, index).unwrap();
+                        let end = match arithmetic_command_end(bytes, index) {
+                            ArithmeticEnd::Closed(end) => end,
+                            _ => return Err(UNTERMINATED_ARITHMETIC),
+                        };
                         let mut expression = String::new();
                         expression.push(QUOTE_LITERAL);
                         expression.push_str(&input[index + 2..end - 2]);
@@ -381,6 +431,7 @@ pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<To
                         current_word.as_mut().unwrap().push_str(&input[index..end]);
                         index = end;
                     }
+                    b'$' | b'`' if opens_substitution(bytes, index) => return Err(UNTERMINATED_SUBSTITUTION),
                     b'\\' => {
                         index += 1;
                         if index < len {
@@ -435,6 +486,7 @@ pub fn tokenize_with_reader(input: &str, next_line: LineReader) -> Result<Vec<To
         QuoteState::SingleQuoted       => return Err("unterminated single-quote"),
         QuoteState::DoubleQuoted       => return Err("unterminated double-quote"),
         QuoteState::DollarSingleQuoted => return Err("unterminated $'...' quote"),
+        QuoteState::Unquoted if parameter_depth > 0 => return Err("unterminated ${"),
         QuoteState::Unquoted           => {}
     }
     flush_word!();
@@ -498,24 +550,47 @@ fn at_command_start(tokens: &[Token]) -> bool {
     }
 }
 
-/// If `bytes[start..]` is `((` closed by `))` on this line, return the index
-/// just past the closing `))`. `((a); (b))` is not: its first `)` is single.
-fn arithmetic_command_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start + 1) != Some(&b'(') { return None; }
+/// What follows a `(` in command position.
+#[derive(PartialEq)]
+enum ArithmeticEnd {
+    /// `((expr))`: the index just past the closing `))`.
+    Closed(usize),
+    /// `((` whose `))` is not in the text yet: it may come in a later line.
+    Unterminated,
+    /// A subshell: one `(`, or `((a); (b))`, whose first `)` is single.
+    NotArithmetic,
+}
+
+/// Classify the `(` at `bytes[start]`. The expression may span lines
+/// (bash allows it; POSIX leaves `((` unspecified), so the scan does not
+/// stop at a newline.
+fn arithmetic_command_end(bytes: &[u8], start: usize) -> ArithmeticEnd {
+    if bytes.get(start + 1) != Some(&b'(') { return ArithmeticEnd::NotArithmetic; }
     let mut depth = 0usize;
     let mut index = start + 2;
     while index < bytes.len() {
         match bytes[index] {
             b'(' => depth += 1,
             b')' if depth == 0 => {
-                return if bytes.get(index + 1) == Some(&b')') { Some(index + 2) } else { None };
+                return if bytes.get(index + 1) == Some(&b')') {
+                    ArithmeticEnd::Closed(index + 2)
+                } else {
+                    ArithmeticEnd::NotArithmetic
+                };
             }
             b')' => depth -= 1,
             _ => {}
         }
         index += 1;
     }
-    None
+    ArithmeticEnd::Unterminated
+}
+
+/// True if `bytes[start]` opens a `$(` or backquote command substitution
+/// that is not closed in the text (`substitution_end` found no end).
+fn opens_substitution(bytes: &[u8], start: usize) -> bool {
+    (bytes[start] == b'`' || bytes.get(start + 1) == Some(&b'('))
+        && substitution_end(bytes, start).is_none()
 }
 
 // ---------------------------------------------------------------------------

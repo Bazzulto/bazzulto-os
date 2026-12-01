@@ -651,3 +651,57 @@ fn heredoc_body_reaches_a_nested_command() {
     assert_eq!(redirect_summary(&body[0].pipeline.commands[0]),
         vec![format!("{:?}", parser::Redirect::HereDoc(None, false, "\u{2}body\n\u{2}".into()))]);
 }
+
+// ---------------------------------------------------------------------------
+// read_complete_list: reading a command that spans lines
+// ---------------------------------------------------------------------------
+
+/// Feed `lines` to `read_complete_list`; return the result and the
+/// continuation flag of every line it asked for.
+fn read_lines(lines: &[&str]) -> (Result<Option<CompoundList>, &'static str>, Vec<bool>) {
+    let mut remaining = lines.iter();
+    let mut asked = Vec::new();
+    let mut read = |continuation: bool| {
+        asked.push(continuation);
+        remaining.next().map(|line| line.to_string())
+    };
+    let result = parser::read_complete_list(&mut read);
+    (result, asked)
+}
+
+fn first_words(list: &CompoundList) -> Vec<String> {
+    single_command(list).words.iter().map(|word| lexer::strip_quote_markers(word)).collect()
+}
+
+#[test]
+fn quoted_string_spans_lines() {
+    let (result, asked) = read_lines(&["echo \"a", "b\""]);
+    assert_eq!(first_words(&result.unwrap().unwrap()), vec!["echo", "a\nb"]);
+    assert_eq!(asked, vec![false, true]);
+}
+
+#[test]
+fn compound_command_and_heredoc_span_lines() {
+    let (result, asked) = read_lines(&["if true; then cat <<E", "body", "E", "fi"]);
+    assert!(result.unwrap().is_some());
+    assert_eq!(asked, vec![false, true, true, true]);
+}
+
+#[test]
+fn backslash_newline_and_trailing_and_continue() {
+    let (result, _) = read_lines(&["echo a \\", "b"]);
+    assert_eq!(first_words(&result.unwrap().unwrap()), vec!["echo", "a", "b"]);
+    let (result, asked) = read_lines(&["true &&", "echo x"]);
+    assert_eq!(result.unwrap().unwrap().len(), 2);
+    assert_eq!(asked, vec![false, true]);
+    let (result, _) = read_lines(&["echo a |", "", "wc -c"]);
+    assert_eq!(single_pipeline(&result.unwrap().unwrap()).commands.len(), 2);
+}
+
+#[test]
+fn end_of_input_inside_a_command_is_an_error() {
+    assert!(matches!(read_lines(&[]).0, Ok(None)));
+    assert_eq!(read_lines(&["echo 'a"]).0.unwrap_err(), "unterminated single-quote");
+    assert_eq!(read_lines(&["if true; then"]).0.unwrap_err(), "unexpected end of input");
+    assert!(read_lines(&["fi"]).0.is_err());
+}

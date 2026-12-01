@@ -28,3 +28,7 @@ path = "tests/printf.rs"
 [[test]]
 name = "test_expression"
 path = "tests/test_expression.rs"
+
+[[test]]
+name = "traps"
+path = "tests/traps.rs"

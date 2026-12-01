@@ -185,6 +185,18 @@ fn expand_to_pieces(word: &str, state: &mut ShellState, inside_double_quote: boo
                 index += 2;
             }
 
+            // ${...} may give several pieces: the word of `${x:-word}`
+            // keeps its own quoting (§2.6.2).
+            b'$' if bytes.get(index + 1) == Some(&b'{') => {
+                let (braced_pieces, consumed) = expand_braced(bytes, index, state, in_double_quote);
+                flush_literal!();
+                for mut piece in braced_pieces {
+                    piece.quoted |= in_double_quote;
+                    pieces.push(piece);
+                }
+                index += consumed;
+            }
+
             b'$' => {
                 let (piece, consumed) = expand_dollar(bytes, index, state, in_double_quote);
                 flush_literal!();
@@ -239,7 +251,7 @@ fn expand_to_pieces(word: &str, state: &mut ShellState, inside_double_quote: boo
 ///   `~/path`   → $HOME/path
 ///   `~user`    → unspecified (no passwd database); return unchanged.
 ///   `~user/p`  → unspecified; return unchanged.
-fn expand_tilde(word: &str, state: &ShellState) -> String {
+pub(crate) fn expand_tilde(word: &str, state: &ShellState) -> String {
     debug_assert!(word.starts_with('~'));
 
     // Find the end of the tilde-prefix (first unquoted slash or end of word).
@@ -292,9 +304,11 @@ fn expand_dollar(
     let next = if start + 1 < len { bytes[start + 1] } else { 0 };
 
     match next {
-        // ${...} — braced parameter expansion.
+        // ${...} — braced parameter expansion (here only from arithmetic,
+        // `$((${x} + 1))`; words go through `expand_to_pieces`).
         b'{' => {
-            expand_braced(bytes, start, state)
+            let (pieces, consumed) = expand_braced(bytes, start, state, false);
+            (Some(Piece::literal(&pieces_text(&pieces))), consumed)
         }
 
         // $((...)) — arithmetic expansion (§2.6.4).
@@ -356,7 +370,7 @@ fn expand_dollar(
                 name_end += 1;
             }
             let name = core::str::from_utf8(&bytes[name_start..name_end]).unwrap_or("");
-            let value = state.vars.get(name).unwrap_or("").to_string();
+            let value = get_param_value(name, state);
             (Some(Piece::literal(&value)), name_end - start)
         }
 
@@ -374,18 +388,19 @@ fn expand_dollar(
 // §2.6.2 Braced parameter expansion: ${...}
 // ---------------------------------------------------------------------------
 
-fn expand_braced(bytes: &[u8], start: usize, state: &mut ShellState) -> (Option<Piece>, usize) {
+/// `${...}` at `bytes[start]`: its pieces and the bytes it takes. The value
+/// of a parameter is an unquoted piece, so outside double quotes it is
+/// field-split and globbed like `$x` (§2.6.5); the caller marks it quoted
+/// inside double quotes.
+fn expand_braced(bytes: &[u8], start: usize, state: &mut ShellState, in_double_quote: bool) -> (Vec<Piece>, usize) {
     // bytes[start] = '$', bytes[start+1] = '{'
-    let len = bytes.len();
     let inner_start = start + 2; // first char after '{'
 
-    // Find the matching '}' — must account for nested ${} and quotes per spec.
-    // Simple scan for now (no nested expansion inside ${...} yet).
     let close = match find_close_brace(bytes, inner_start) {
         Some(pos) => pos,
         None => {
             // Unterminated ${: return literal '${'
-            return (Some(Piece::literal("${")), 2);
+            return (alloc::vec![Piece::literal("${")], 2);
         }
     };
 
@@ -398,23 +413,28 @@ fn expand_braced(bytes: &[u8], start: usize, state: &mut ShellState) -> (Option<
         if param.is_empty() {
             // ${#} — number of positional params (same as $#).
             let n = format_u32(state.positional_params.len() as u32);
-            return (Some(Piece::quoted(&n)), consumed);
+            return (alloc::vec![Piece::quoted(&n)], consumed);
         }
         let value = get_param_value(param, state);
         let length = format_u32(value.chars().count() as u32);
-        return (Some(Piece::quoted(&length)), consumed);
+        return (alloc::vec![Piece::quoted(&length)], consumed);
     }
 
     // Detect operator: :-, :=, :?, :+, -, =, ?, +, %, %%, #, ##
     // Find the operator position within inner.
     if let Some((param, op, word)) = parse_param_op(inner) {
-        let value = expand_param_op(param, op, word, state);
-        return (Some(Piece::quoted(&value)), consumed);
+        return (expand_param_op(param, op, word, state, in_double_quote), consumed);
     }
 
     // Simple ${parameter} — substitute value.
     let value = get_param_value(inner, state);
-    (Some(Piece::quoted(&value)), consumed)
+    (alloc::vec![Piece::literal(&value)], consumed)
+}
+
+/// The text of `pieces` joined, for a place that takes one string: an
+/// assignment, a message, an arithmetic operand.
+fn pieces_text(pieces: &[Piece]) -> String {
+    pieces.iter().map(|piece| piece.text.as_str()).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -474,12 +494,19 @@ fn parse_param_op(inner: &str) -> Option<(&str, &str, &str)> {
 /// command substitution, arithmetic expansion, and quote removal").
 /// For v1.0 we expand word as a simple literal (no recursive expansion yet).
 /// Full recursive expansion will be added when §2.6.3/§2.6.4 arrive.
+/// §2.6.2: "word shall be subjected to tilde expansion, parameter expansion,
+/// command substitution, and arithmetic expansion", and only when it is
+/// used: `${x:-$(cmd)}` runs `cmd` only if `x` is unset or null. The word's
+/// quoting survives in its pieces, so `${x:-"a  b"}` is one field and
+/// `${x:-a b}` two. A pattern word (`%`, `#`) becomes a pattern whose quoted
+/// characters match literally.
 fn expand_param_op(
     param: &str,
     op: &str,
     word: &str,
     state: &mut ShellState,
-) -> String {
+    in_double_quote: bool,
+) -> Vec<Piece> {
     // Get parameter value and set/null status.
     let (is_set, is_null, value) = {
         let v = get_param_value_opt(param, state);
@@ -489,81 +516,66 @@ fn expand_param_op(
             Some(s) => (true, false, s),
         }
     };
+    // The `:` forms also treat a null value as unset.
+    let missing = !is_set || (is_null && op.starts_with(':'));
+    let value_piece = |value: String| alloc::vec![Piece::literal(&value)];
 
     match op {
-        // ${param:-word}: unset or null → word; else param.
-        ":-" => if !is_set || is_null { word.to_string() } else { value },
+        // ${param:-word} / ${param-word}: the word if missing, else the value.
+        ":-" | "-" => if missing { expand_to_pieces(word, state, in_double_quote) } else { value_piece(value) },
 
-        // ${param-word}: unset → word; else param (null is ok).
-        "-"  => if !is_set            { word.to_string() } else { value },
-
-        // ${param:=word}: unset or null → assign word to param, substitute word.
-        ":=" => {
-            if !is_set || is_null {
-                if is_valid_name(param) {
-                    let _ = state.vars.set(param, word);
-                }
-                word.to_string()
-            } else { value }
-        }
-
-        // ${param=word}: unset → assign word to param, substitute word.
-        "="  => {
-            if !is_set {
-                if is_valid_name(param) {
-                    let _ = state.vars.set(param, word);
-                }
-                word.to_string()
-            } else { value }
-        }
-
-        // ${param:?word}: unset or null → error.
-        ":?" => {
-            if !is_set || is_null {
+        // ${param:=word} / ${param=word}: if missing, assign the expanded word
+        // and substitute the parameter's new value.
+        ":=" | "=" => {
+            if !missing { return value_piece(value); }
+            let assigned = pieces_text(&expand_to_pieces(word, state, in_double_quote));
+            if is_valid_name(param) {
+                let _ = state.vars.set(param, &assigned);
+            } else {
                 crate::write_err("sh: ");
                 crate::write_err(param);
-                crate::write_err(": ");
-                let msg = if word.is_empty() { "parameter null or not set" } else { word };
-                crate::write_err(msg);
-                crate::write_err("\n");
+                crate::write_err(": cannot assign in this way\n");
                 crate::expansion_error(state);
-                String::new()
-            } else { value }
+            }
+            value_piece(assigned)
         }
 
-        // ${param?word}: unset → error (null is ok).
-        "?"  => {
-            if !is_set {
-                crate::write_err("sh: ");
-                crate::write_err(param);
-                crate::write_err(": ");
-                let msg = if word.is_empty() { "parameter not set" } else { word };
-                crate::write_err(msg);
-                crate::write_err("\n");
-                crate::expansion_error(state);
-                String::new()
-            } else { value }
+        // ${param:?word} / ${param?word}: if missing, write word (or a
+        // default message) and fail: an expansion error.
+        ":?" | "?" => {
+            if !missing { return value_piece(value); }
+            let message = pieces_text(&expand_to_pieces(word, state, true));
+            crate::write_err("sh: ");
+            crate::write_err(param);
+            crate::write_err(": ");
+            crate::write_err(if !message.is_empty() {
+                &message
+            } else if op == ":?" {
+                "parameter null or not set"
+            } else {
+                "parameter not set"
+            });
+            crate::write_err("\n");
+            crate::expansion_error(state);
+            Vec::new()
         }
 
-        // ${param:+word}: set and not null → word; else null.
-        ":+" => if is_set && !is_null { word.to_string() } else { String::new() },
+        // ${param:+word} / ${param+word}: the word unless missing, else null.
+        ":+" | "+" => if missing { Vec::new() } else { expand_to_pieces(word, state, in_double_quote) },
 
-        // ${param+word}: set (even if null) → word; else null.
-        "+"  => if is_set             { word.to_string() } else { String::new() },
+        // ${param%word} ${param%%word} ${param#word} ${param##word}: remove
+        // the smallest / largest suffix / prefix that matches the pattern.
+        "%" | "%%" | "#" | "##" => {
+            let pattern = pieces_text(&escape_for_pathname_expansion(expand_to_pieces(word, state, false)));
+            value_piece(match op {
+                "%"  => remove_suffix(&value, &pattern, false),
+                "%%" => remove_suffix(&value, &pattern, true),
+                "#"  => remove_prefix(&value, &pattern, false),
+                _    => remove_prefix(&value, &pattern, true),
+            })
+        }
 
-        // ${param%word}: remove smallest suffix matching pattern.
-        "%"  => remove_suffix(&value, word, false),
-
-        // ${param%%word}: remove largest suffix matching pattern.
-        "%%" => remove_suffix(&value, word, true),
-
-        // ${param#word}: remove smallest prefix matching pattern.
-        "#"  => remove_prefix(&value, word, false),
-
-        // ${param##word}: remove largest prefix matching pattern.
-        "##" => remove_prefix(&value, word, true),
-
-        _ => value,
+        _ => value_piece(value),
     }
 }
 
@@ -573,14 +585,16 @@ fn expand_param_op(
 
 /// Get the current value of a named parameter or special parameter.
 /// Returns empty string if unset (same as POSIX unset-without-:u behavior).
-/// If `state.option_nounset` is set and the variable is unset, exits with error.
-fn get_param_value(param: &str, state: &ShellState) -> String {
+/// With `set -u` an unset variable is an expansion error (§2.8.1): a
+/// non-interactive shell exits (running its EXIT trap), the interactive one
+/// fails the command.
+fn get_param_value(param: &str, state: &mut ShellState) -> String {
     let opt = get_param_value_opt(param, state);
     if opt.is_none() && state.option_nounset {
         crate::write_err("sh: ");
         crate::write_err(param);
         crate::write_err(": unbound variable\n");
-        crate::exit_on_error(1);
+        crate::expansion_error(state);
     }
     opt.unwrap_or_default()
 }
@@ -966,6 +980,10 @@ fn field_split(pieces: Vec<Piece>, state: &ShellState) -> Vec<String> {
 
 /// Find the position of the closing `}` for a `${` expression, starting at
 /// `start` (the first character after `{`). Returns the index of `}`.
+/// A brace inside quotes does not count: the lexer has turned the quotes
+/// into markers (lexer.rs "Quote markers"), so a `QUOTE_LITERAL` or
+/// `QUOTE_DOUBLE` region is skipped whole and `QUOTE_ESCAPE` skips one
+/// character, as in `${x:-'}'}` or `${x:-\}}`.
 fn find_close_brace(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 1usize;
     let mut i = start;
@@ -977,10 +995,10 @@ fn find_close_brace(bytes: &[u8], start: usize) -> Option<usize> {
                 if depth == 0 { return Some(i); }
                 i += 1;
             }
-            b'\\' => { i += 2; } // skip escaped char
-            b'\'' => {
+            0x03 => { i += 2; }
+            marker @ (0x01 | 0x02) => {
                 i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' { i += 1; }
+                while i < bytes.len() && bytes[i] != marker { i += 1; }
                 i += 1;
             }
             _ => { i += 1; }
