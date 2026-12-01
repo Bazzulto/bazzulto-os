@@ -11,6 +11,7 @@
 //   vars.rs     — §2.5 Parameters and Variables (VarStore, special params)
 //   printf.rs, test_expression.rs — logic of the `printf` and `test` built-ins
 //   traps.rs    — §2.14 trap table rules (listing, subshell reset)
+//   line_layout.rs — where the edited line sits on screen, across wraps
 
 #![no_std]
 #![no_main]
@@ -21,6 +22,7 @@ mod builtins;
 pub(crate) mod expand;
 pub(crate) mod executor;
 mod lexer;
+mod line_layout;
 mod parser;
 mod printf;
 mod test_expression;
@@ -578,44 +580,91 @@ fn term_write(bytes: &[u8]) {
     raw::raw_write(2, bytes.as_ptr(), bytes.len());
 }
 
-/// Move the terminal cursor `n` positions to the right.
-fn cursor_forward(n: usize) {
-    if n == 0 { return; }
-    let mut buf = [0u8; 16];
-    let len = fmt_csi_n(&mut buf, n, b'C');
-    term_write(&buf[..len]);
-}
+/// Linux include/uapi/asm-generic/ioctls.h; `struct winsize` is u16 rows,
+/// columns, x pixels, y pixels.
+const TIOCGWINSZ: u64 = 0x5413;
 
-/// Move the terminal cursor `n` positions to the left.
-fn cursor_backward(n: usize) {
-    if n == 0 { return; }
-    let mut buf = [0u8; 16];
-    let len = fmt_csi_n(&mut buf, n, b'D');
-    term_write(&buf[..len]);
-}
-
-/// Format `ESC[<n><cmd>` into `buf`. Returns length written.
-fn fmt_csi_n(buf: &mut [u8; 16], n: usize, cmd: u8) -> usize {
-    buf[0] = 0x1B;
-    buf[1] = b'[';
-    let digits = format_usize(n);
-    let dlen = digits.len();
-    buf[2..2 + dlen].copy_from_slice(digits.as_bytes());
-    buf[2 + dlen] = cmd;
-    3 + dlen
-}
-
-/// Format a usize as a decimal string (stack-allocated, max 20 digits).
-fn format_usize(mut value: usize) -> String {
-    if value == 0 { return String::from("0"); }
-    let mut digits = [0u8; 20];
-    let mut pos = 20;
-    while value > 0 {
-        pos -= 1;
-        digits[pos] = b'0' + (value % 10) as u8;
-        value /= 10;
+/// The terminal's width in columns (the grid bzdisplayd published), or 80,
+/// the kernel's default, when the terminal does not say.
+fn terminal_columns() -> usize {
+    let mut size = [0u16; 4];
+    if raw::raw_ioctl(0, TIOCGWINSZ, size.as_mut_ptr() as u64) == 0 && size[1] > 0 {
+        size[1] as usize
+    } else {
+        80
     }
-    String::from(core::str::from_utf8(&digits[pos..]).unwrap_or("0"))
+}
+
+/// The edited line on screen: where the terminal's cursor is, so that the
+/// editor can move it anywhere on a line that wraps over several rows
+/// (`line_layout.rs`). Positions are cell offsets from the first cell of
+/// the prompt; byte `i` of the line is at `prompt_width + i`.
+///
+/// Invariant: the terminal's cursor is at offset `cursor`, never in a
+/// deferred wrap (`show` writes a newline when the text ends at the right
+/// margin). Every write of the line goes through `show`, every move
+/// through `move_to`.
+struct LineView {
+    prompt_width: usize,
+    columns: usize,
+    cursor: usize,
+}
+
+impl LineView {
+    /// The view of a line about to be typed after `prompt`, which was just
+    /// written on a fresh row.
+    fn after_prompt(prompt: &str) -> LineView {
+        let mut view = LineView { prompt_width: 0, columns: terminal_columns(), cursor: 0 };
+        view.prompt_written(prompt);
+        view
+    }
+
+    /// The prompt is on screen and the cursor right after it.
+    fn prompt_written(&mut self, prompt: &str) {
+        self.prompt_width = line_layout::prompt_width(prompt);
+        self.cursor = self.prompt_width;
+        if line_layout::ends_in_deferred_wrap(self.cursor, self.columns) {
+            term_write(b"\r\n");
+        }
+    }
+
+    /// Move the cursor before byte `index` of the line.
+    fn move_to(&mut self, index: usize) {
+        let offset = self.prompt_width + index;
+        term_write(&line_layout::motion(self.cursor, offset, self.columns));
+        self.cursor = offset;
+    }
+
+    /// Draw the line from byte `from` to its end, erase what an older,
+    /// longer line left after it (`ESC[J`, every row below too), and put
+    /// the cursor before byte `position`.
+    fn show(&mut self, line: &[u8], from: usize, position: usize) {
+        self.move_to(from);
+        term_write(&line[from..]);
+        self.cursor = self.prompt_width + line.len();
+        if from < line.len() && line_layout::ends_in_deferred_wrap(self.cursor, self.columns) {
+            term_write(b"\r\n");
+        }
+        term_write(b"\x1b[J");
+        self.move_to(position);
+    }
+
+    /// Draw the prompt and the whole line on a fresh row.
+    fn redraw(&mut self, prompt: &str, line: &[u8], position: usize) {
+        term_write(prompt.as_bytes());
+        self.prompt_written(prompt);
+        self.show(line, 0, position);
+    }
+
+    /// Leave the line: the cursor goes to a fresh row below its end, so
+    /// that what comes next does not draw over it.
+    fn leave(&mut self, line: &[u8]) {
+        self.move_to(line.len());
+        // At the right margin `show` already went to the next row.
+        if !line_layout::ends_in_deferred_wrap(self.cursor, self.columns) {
+            term_write(b"\n");
+        }
+    }
 }
 
 /// Interactive line editor with cursor movement support.
@@ -645,8 +694,9 @@ fn read_line_interactive(prompt: &str, history: &[String], state: &mut ShellStat
 
     // Enter raw mode so we get bytes one at a time without echo.
     let saved_termios = tty_enter_raw_mode();
+    let mut view = LineView::after_prompt(prompt);
 
-    let result = read_line_inner(&mut line, &mut cursor, prompt, history, state, &saved_termios);
+    let result = read_line_inner(&mut line, &mut cursor, prompt, history, state, &saved_termios, &mut view);
 
     // Restore cooked mode before returning.
     tty_restore_mode(&saved_termios);
@@ -659,7 +709,7 @@ fn read_line_interactive(prompt: &str, history: &[String], state: &mut ShellStat
 /// line is entered: the shell is between commands (§2.14). The action runs
 /// in the terminal mode commands expect, on a fresh row, and the prompt and
 /// the line typed so far are drawn again after it.
-fn read_key(state: &mut ShellState, prompt: &str, line: &[u8], cursor: usize, saved_termios: &Termios) -> Option<u8> {
+fn read_key(state: &mut ShellState, prompt: &str, line: &[u8], cursor: usize, saved_termios: &Termios, view: &mut LineView) -> Option<u8> {
     let mut buf = [0u8; 1];
     loop {
         let n = raw::raw_read(0, buf.as_mut_ptr(), 1);
@@ -668,11 +718,12 @@ fn read_key(state: &mut ShellState, prompt: &str, line: &[u8], cursor: usize, sa
                 tty_restore_mode(saved_termios);
                 // SGR 0 first: the action's error output is red again, as
                 // any command's (`read_command_line`, ESC[39m).
-                term_write(b"\x1b[m\n");
+                term_write(b"\x1b[m");
+                view.leave(line);
                 run_pending_traps(state);
                 tty_enter_raw_mode();
                 term_write(b"\x1b[39m");
-                redraw_line(prompt, line, cursor);
+                view.redraw(prompt, line, cursor);
             }
             continue;
         }
@@ -687,6 +738,7 @@ fn read_line_inner(
     history: &[String],
     state: &mut ShellState,
     saved_termios: &Termios,
+    view: &mut LineView,
 ) -> Option<String> {
     // `history.len()` stands for the line being typed, kept in `unsent_line`
     // while an older entry is shown.
@@ -694,7 +746,7 @@ fn read_line_inner(
     let mut unsent_line: Vec<u8> = Vec::new();
 
     loop {
-        let byte = match read_key(state, prompt, line, *pos, saved_termios) {
+        let byte = match read_key(state, prompt, line, *pos, saved_termios, view) {
             Some(b) => b,
             None => {
                 if line.is_empty() { return None; }
@@ -705,7 +757,7 @@ fn read_line_inner(
         match byte {
             // Enter — submit.
             b'\n' | b'\r' => {
-                term_write(b"\n");
+                view.leave(line);
                 return Some(String::from(core::str::from_utf8(line).unwrap_or("")));
             }
 
@@ -714,19 +766,15 @@ fn read_line_inner(
                 if line.is_empty() { return None; }
                 if *pos < line.len() {
                     line.remove(*pos);
-                    redraw_from_cursor(line, *pos);
+                    view.show(line, *pos, *pos);
                 }
             }
 
             // Ctrl+C — cancel line, and a command that spans lines (the
             // INTERRUPTED flag tells `read_command_line`).
-            // Move cursor to end, erase trailing text, then print ^C and newline.
+            // The line stays on screen as typed; the cursor goes below it.
             0x03 => {
-                let remaining = line.len() - *pos;
-                if remaining > 0 {
-                    cursor_forward(remaining);
-                }
-                term_write(b"\x1b[K\n");
+                view.leave(line);
                 mark_interrupted();
                 return Some(String::new());
             }
@@ -736,56 +784,52 @@ fn read_line_inner(
                 if *pos > 0 {
                     *pos -= 1;
                     line.remove(*pos);
-                    cursor_backward(1);
-                    redraw_from_cursor(line, *pos);
+                    view.show(line, *pos, *pos);
                 }
             }
 
             // Tab — complete the word before the cursor.
-            0x09 => complete_word(line, pos, prompt, state),
+            0x09 => complete_word(line, pos, prompt, state, view),
 
             // Ctrl+L — clear the screen and redraw the line.
             0x0C => {
                 term_write(b"\x1b[2J\x1b[H");
-                redraw_line(prompt, line, *pos);
+                view.redraw(prompt, line, *pos);
             }
 
             // Ctrl+A — home.
             0x01 => {
-                cursor_backward(*pos);
                 *pos = 0;
+                view.move_to(*pos);
             }
 
             // Ctrl+E — end.
             0x05 => {
-                cursor_forward(line.len() - *pos);
                 *pos = line.len();
+                view.move_to(*pos);
             }
 
             // Ctrl+B — left.
             0x02 => {
-                if *pos > 0 { *pos -= 1; cursor_backward(1); }
+                if *pos > 0 { *pos -= 1; view.move_to(*pos); }
             }
 
             // Ctrl+F — right.
             0x06 => {
-                if *pos < line.len() { *pos += 1; cursor_forward(1); }
+                if *pos < line.len() { *pos += 1; view.move_to(*pos); }
             }
 
             // Ctrl+U — kill entire line.
             0x15 => {
-                cursor_backward(*pos);
-                let len = line.len();
-                for _ in 0..len { term_write(b" "); }
-                cursor_backward(len);
                 line.clear();
                 *pos = 0;
+                view.show(line, 0, 0);
             }
 
             // Ctrl+K — kill to end of line.
             0x0B => {
                 line.truncate(*pos);
-                term_write(b"\x1b[K");
+                view.show(line, *pos, *pos);
             }
 
             // Ctrl+W — kill word backward.
@@ -794,10 +838,8 @@ fn read_line_inner(
                     let original = *pos;
                     while *pos > 0 && line[*pos - 1] == b' ' { *pos -= 1; }
                     while *pos > 0 && line[*pos - 1] != b' ' { *pos -= 1; }
-                    let removed = original - *pos;
                     line.drain(*pos..original);
-                    cursor_backward(removed);
-                    redraw_from_cursor(line, *pos);
+                    view.show(line, *pos, *pos);
                 }
             }
 
@@ -805,34 +847,34 @@ fn read_line_inner(
             0x1B => {
                 if let Some(b'[') = read_byte() {
                     match read_byte() {
-                        Some(b'C') => { if *pos < line.len() { *pos += 1; cursor_forward(1); } }
-                        Some(b'D') => { if *pos > 0 { *pos -= 1; cursor_backward(1); } }
+                        Some(b'C') => { if *pos < line.len() { *pos += 1; view.move_to(*pos); } }
+                        Some(b'D') => { if *pos > 0 { *pos -= 1; view.move_to(*pos); } }
                         Some(b'A') => {
                             if history_index > 0 {
                                 if history_index == history.len() { unsent_line = line.clone(); }
                                 history_index -= 1;
-                                replace_line(line, pos, history[history_index].as_bytes());
+                                replace_line(line, pos, history[history_index].as_bytes(), view);
                             }
                         }
                         Some(b'B') => {
                             if history_index < history.len() {
                                 history_index += 1;
                                 match history.get(history_index) {
-                                    Some(entry) => replace_line(line, pos, entry.as_bytes()),
-                                    None => replace_line(line, pos, &unsent_line),
+                                    Some(entry) => replace_line(line, pos, entry.as_bytes(), view),
+                                    None => replace_line(line, pos, &unsent_line, view),
                                 }
                             }
                         }
-                        Some(b'H') => { cursor_backward(*pos); *pos = 0; }
-                        Some(b'F') => { cursor_forward(line.len() - *pos); *pos = line.len(); }
+                        Some(b'H') => { *pos = 0; view.move_to(*pos); }
+                        Some(b'F') => { *pos = line.len(); view.move_to(*pos); }
                         Some(b'3') => {
                             if read_byte() == Some(b'~') && *pos < line.len() {
                                 line.remove(*pos);
-                                redraw_from_cursor(line, *pos);
+                                view.show(line, *pos, *pos);
                             }
                         }
-                        Some(b'1') => { if read_byte() == Some(b'~') { cursor_backward(*pos); *pos = 0; } }
-                        Some(b'4') => { if read_byte() == Some(b'~') { cursor_forward(line.len() - *pos); *pos = line.len(); } }
+                        Some(b'1') => { if read_byte() == Some(b'~') { *pos = 0; view.move_to(*pos); } }
+                        Some(b'4') => { if read_byte() == Some(b'~') { *pos = line.len(); view.move_to(*pos); } }
                         // Page Up / Page Down: consume the final '~'.
                         Some(b'5') | Some(b'6') => { read_byte(); }
                         _ => {}
@@ -844,10 +886,7 @@ fn read_line_inner(
             0x20..=0x7E => {
                 line.insert(*pos, byte);
                 *pos += 1;
-                term_write(&[byte]);
-                if *pos < line.len() {
-                    redraw_from_cursor(line, *pos);
-                }
+                view.show(line, *pos - 1, *pos);
             }
 
             _ => {}
@@ -855,44 +894,18 @@ fn read_line_inner(
     }
 }
 
-/// Redraw the line from `cursor` to end, clear trailing chars, restore cursor.
-///
-/// After inserting or deleting a character in the middle of the line, the
-/// characters from the cursor to the end need to be reprinted, and any
-/// leftover characters from a longer previous line must be erased.
-fn redraw_from_cursor(line: &[u8], cursor: usize) {
-    let tail = &line[cursor..];
-    if !tail.is_empty() {
-        term_write(tail);
-    }
-    // Erase anything beyond the new end of line.
-    term_write(b"\x1b[K");
-    // Move cursor back to its logical position.
-    let overshoot = tail.len();
-    cursor_backward(overshoot);
-}
-
 /// Replace the whole edited line, on screen and in the buffer.
-fn replace_line(line: &mut Vec<u8>, cursor: &mut usize, text: &[u8]) {
-    cursor_backward(*cursor);
-    term_write(text);
-    term_write(b"\x1b[K");
+fn replace_line(line: &mut Vec<u8>, cursor: &mut usize, text: &[u8], view: &mut LineView) {
     line.clear();
     line.extend_from_slice(text);
     *cursor = line.len();
-}
-
-/// Print the prompt and the line on a fresh row, cursor at its position.
-fn redraw_line(prompt: &str, line: &[u8], cursor: usize) {
-    term_write(prompt.as_bytes());
-    term_write(line);
-    cursor_backward(line.len() - cursor);
+    view.show(line, 0, *cursor);
 }
 
 /// Tab completion: a command name (built-ins and `PATH`) for the first word
 /// without a slash, a path otherwise. One match is completed; several are
 /// listed and the line is completed up to their common prefix.
-fn complete_word(line: &mut Vec<u8>, cursor: &mut usize, prompt: &str, state: &ShellState) {
+fn complete_word(line: &mut Vec<u8>, cursor: &mut usize, prompt: &str, state: &ShellState, view: &mut LineView) {
     let word_start = line[..*cursor].iter().rposition(|&byte| byte == b' ').map_or(0, |index| index + 1);
     let word = String::from_utf8_lossy(&line[word_start..*cursor]).into_owned();
     let is_command = !word.contains('/') && line[..word_start].iter().all(|&byte| byte == b' ');
@@ -940,21 +953,24 @@ fn complete_word(line: &mut Vec<u8>, cursor: &mut usize, prompt: &str, state: &S
     let mut insertion = String::from(&first[prefix.len()..common_length]);
     if candidates.len() == 1 && !first.ends_with('/') { insertion.push(' '); }
 
-    for byte in insertion.bytes() {
-        line.insert(*cursor, byte);
-        *cursor += 1;
-    }
+    // Several matches are listed below the line as it was typed.
     if candidates.len() > 1 {
-        term_write(b"\n");
+        view.leave(line);
         for candidate in &candidates {
             term_write(candidate.as_bytes());
             term_write(b"  ");
         }
         term_write(b"\n");
-        redraw_line(prompt, line, *cursor);
+    }
+    let insertion_start = *cursor;
+    for byte in insertion.bytes() {
+        line.insert(*cursor, byte);
+        *cursor += 1;
+    }
+    if candidates.len() > 1 {
+        view.redraw(prompt, line, *cursor);
     } else {
-        term_write(insertion.as_bytes());
-        redraw_from_cursor(line, *cursor);
+        view.show(line, insertion_start, *cursor);
     }
 }
 

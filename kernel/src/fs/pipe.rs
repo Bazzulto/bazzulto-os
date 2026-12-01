@@ -474,8 +474,11 @@ pub unsafe fn pipe_write_blocking(
 }
 
 /// Bytes left `buf`: wake a writer blocked on the full pipe, and any poller
-/// waiting for POLLOUT.
+/// waiting for POLLOUT. Key echo waiting for room in the terminal's display
+/// pipe goes in first (`drivers::tty`, "Echo when the display falls
+/// behind"), so a woken writer does not pass it.
 pub fn space_freed(buf: &PipeBuffer) {
+    unsafe { crate::drivers::tty::tty_flush_pending_echo() };
     if let Some(writer_pid) = buf.blocked_writer() {
         buf.set_blocked_writer(None);
         unsafe {

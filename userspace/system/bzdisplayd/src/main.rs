@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod cell_image_cache;
 mod framebuffer;
 mod pixel_format;
 mod scrollback;
@@ -319,10 +320,14 @@ impl Stream {
     /// byte. `final_byte` is the command character (e.g. `J`, `H`, `K`).
     ///
     ///   ESC [ 2 J          — erase entire display (clear screen)
+    ///   ESC [ J / 0 J      — erase from the cursor to the end of the display
+    ///   ESC [ 1 J          — erase from the top of the display to the cursor
     ///   ESC [ H            — cursor home (move to row 1, col 1)
     ///   ESC [ <r> ; <c> H  — cursor position (1-based; `f` is a synonym)
     ///   ESC [ K            — erase to end of line
+    ///   ESC [ <n> A / B    — cursor up / down, never scrolling
     ///   ESC [ <n> C / D    — cursor forward / backward
+    ///   ESC [ <n> G        — cursor to column n (1-based)
     ///   ESC [ <n> ; ... m  — colors and attributes (`sgr.rs`)
     ///   ESC [ ? 25 l / h   — hide / show the cursor
     ///   ESC [ ? 1049 h / l — switch to the alternate screen / back to the main one
@@ -330,6 +335,8 @@ impl Stream {
         let Terminal { renderer, cursor_enabled, .. } = terminal;
         match final_byte {
             b'J' if params == b"2" => renderer.clear_screen(),
+            b'J' if params.is_empty() || params == b"0" => renderer.erase_below(),
+            b'J' if params == b"1" => renderer.erase_above(),
             b'H' | b'f' => {
                 let mut fields = params.split(|&byte| byte == b';');
                 let row = parse_csi_number(fields.next().unwrap_or(b""));
@@ -347,8 +354,11 @@ impl Stream {
             b'h' if params == b"?1049" => renderer.enter_alternate_screen(),
             b'l' if params == b"?1049" => renderer.leave_alternate_screen(),
             b'K' => renderer.erase_to_end_of_line(),
+            b'A' => renderer.cursor_up(parse_csi_number(params)),
+            b'B' => renderer.cursor_down(parse_csi_number(params)),
             b'C' => renderer.cursor_forward(parse_csi_number(params)),
             b'D' => renderer.cursor_backward(parse_csi_number(params)),
+            b'G' => renderer.cursor_to_column(parse_csi_number(params)),
             // Unrecognised — silently discard.
             _ => {}
         }

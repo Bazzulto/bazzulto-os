@@ -31,7 +31,7 @@ Non-POSIX Bazzulto utilities (same binary):
 |---------|-------|
 | `reboot` | |
 | `shutdown` | |
-| `tput` | `clear`, `cup ROW COL`, `cols`, `lines`, `bold`, `sgr0`, `setaf N`, `setab N` (0-15), `el`, `civis`, `cnorm`, `smcup`, `rmcup`; no terminfo: emits only sequences bzdisplayd understands (POSIX lists `tput`, but its capabilities come from terminfo) |
+| `tput` | `clear`, `cup ROW COL`, `cols`, `lines`, `bold`, `sgr0`, `setaf N`, `setab N` (0-15), `el`, `ed`, `civis`, `cnorm`, `smcup`, `rmcup`, `cuu1`, `cud1`, `cuu N`, `cud N`, `hpa COL`; no terminfo: emits only sequences bzdisplayd understands (POSIX lists `tput`, but its capabilities come from terminfo) |
 
 ### Shell
 

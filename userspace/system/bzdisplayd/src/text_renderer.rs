@@ -44,12 +44,23 @@
 //! bold, foreground, background) and kept in `cell_images`: the glyph
 //! coverage blended between the two colors and packed in the framebuffer's
 //! pixel format. Painting a cell is `line_height` row copies; no color is
-//! blended or packed per pixel once the image exists.
+//! blended or packed per pixel once the image exists. The cache holds two
+//! screens of images and drops the least recently used first
+//! (`cell_image_cache.rs`).
+//!
+//! # Rows continued by a wrap
+//!
+//! `wrapped[r]` is true when row `r` was started by the deferred wrap
+//! (`draw_char`), not by a newline: it continues the text of row `r - 1`.
+//! A backspace at the left margin of such a row goes back to the last
+//! column of the row above (`backspace`), so the kernel's cooked-mode echo
+//! of an erase (`BS SPACE BS`) undoes a character that wrapped. On a row
+//! that a newline started, the left margin stops it, as on a VT100.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use bazzulto_display::font_manager::{FontId, FontManager, FontStyle, FontVariant, FontWeight};
+use crate::cell_image_cache::{capacity_for_screen, CellImageCache};
 use crate::framebuffer::FramebufferSurface;
 use crate::scrollback::Scrollback;
 use crate::sgr::{Color, DEFAULT_BACKGROUND, DEFAULT_FOREGROUND};
@@ -77,13 +88,6 @@ const SCREEN_MAX_ROWS: u32 = 128;
 
 /// Font family of the console text (`/system/fonts/JetBrainsMono/`).
 pub const FONT_FAMILY: &str = "JetBrainsMono";
-
-/// Cell images kept at most. A full cache is emptied and fills again with
-/// what is on screen (some 500 bytes an image at 32 bpp, 2 MiB in all).
-/// ponytail: emptying the whole cache is the simplest eviction; a screen
-/// with more than this many different (character, colors) cells would
-/// render images on every flush. Switch to LRU if that ever shows.
-const CELL_IMAGE_CAPACITY: usize = 4096;
 
 /// What a cell image is rendered from: character, bold, foreground and
 /// background as 0xRRGGBB.
@@ -120,6 +124,9 @@ pub struct TextRenderer {
     pen_erase_background: Color,
     /// The cells, row by row: cell (r, c) is `screen[r * columns + c]`.
     screen: Vec<Cell>,
+    /// One flag per row: started by a wrap (module comment, "Rows
+    /// continued by a wrap").
+    wrapped: Vec<bool>,
     /// The main screen, kept while a full-screen program draws on the
     /// alternate screen (`ESC[?1049h` ... `ESC[?1049l`). `None` on the main
     /// screen.
@@ -138,7 +145,7 @@ pub struct TextRenderer {
     /// setting it to 0 makes `flush` paint the changed cells instead.
     pending_scroll: u32,
     /// Rendered cells (module comment), keyed by `CellImageKey`.
-    cell_images: BTreeMap<CellImageKey, Vec<u8>>,
+    cell_images: CellImageCache<CellImageKey, Vec<u8>>,
 }
 
 /// What `ESC[?1049h` saves and `ESC[?1049l` puts back: the cells and the
@@ -146,6 +153,7 @@ pub struct TextRenderer {
 /// streams (`main.rs`), not to the screen, and is not part of it.
 struct SavedScreen {
     cells: Vec<Cell>,
+    wrapped: Vec<bool>,
     cursor_row: u32,
     cursor_col: u32,
 }
@@ -172,6 +180,7 @@ impl TextRenderer {
         let rows = (surface.height.saturating_sub(margin_top) / line_height).clamp(1, SCREEN_MAX_ROWS);
         let columns = (surface.width.saturating_sub(margin_left) / cell_width).clamp(1, SCREEN_MAX_COLS);
         let cells = (rows * columns) as usize;
+        let image_bytes = (cell_width * line_height) as usize * surface.format().bytes_per_pixel;
         TextRenderer {
             rows,
             columns,
@@ -189,12 +198,13 @@ impl TextRenderer {
             pen_bold: false,
             pen_erase_background: DEFAULT_BACKGROUND,
             screen: vec![BLANK; cells],
+            wrapped: vec![false; rows as usize],
             saved_screen: None,
             scrollback: Scrollback::for_screens(scrollback_screens, rows as usize, columns as usize, BLANK),
             view_offset: 0,
             shown: vec![None; cells],
             pending_scroll: 0,
-            cell_images: BTreeMap::new(),
+            cell_images: CellImageCache::new(capacity_for_screen(rows as usize, columns as usize, image_bytes)),
         }
     }
 
@@ -238,9 +248,18 @@ impl TextRenderer {
     /// echoes `\x08 \x08` (BS SPACE BS) for each erased character: the first
     /// BS moves the cursor back, the SPACE overwrites with background, the
     /// second BS repositions ready for new input.
+    ///
+    /// At the left margin of a row that a wrap started, the cell before is
+    /// the last one of the row above (module comment, "Rows continued by a
+    /// wrap"): the SPACE then leaves the cursor in the deferred wrap, and
+    /// the second BS brings it back onto that last column.
     pub fn backspace(&mut self) {
         if self.cursor_col == 0 {
-            return; // already at left margin — nothing to erase
+            if self.cursor_row == 0 || !self.wrapped[self.cursor_row as usize] {
+                return; // the left margin of a line: nothing before it
+            }
+            self.cursor_row -= 1;
+            self.cursor_col = self.columns;
         }
         self.cursor_col = self.cursor_col.min(self.columns) - 1;
         let index = self.cell_index(self.cursor_row, self.cursor_col);
@@ -257,6 +276,7 @@ impl TextRenderer {
         self.cursor_col = 0;
         let erased = self.erased_cell();
         self.screen.fill(erased);
+        self.wrapped.fill(false);
         self.pending_scroll = 0;
     }
 
@@ -270,6 +290,7 @@ impl TextRenderer {
         }
         self.saved_screen = Some(SavedScreen {
             cells: self.screen.clone(),
+            wrapped: self.wrapped.clone(),
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
         });
@@ -283,6 +304,7 @@ impl TextRenderer {
     pub fn leave_alternate_screen(&mut self) {
         let Some(saved) = self.saved_screen.take() else { return };
         self.screen = saved.cells;
+        self.wrapped = saved.wrapped;
         self.cursor_row = saved.cursor_row;
         self.cursor_col = saved.cursor_col;
         self.pending_scroll = 0;
@@ -297,6 +319,47 @@ impl TextRenderer {
         let end = self.cell_index(self.cursor_row, 0) + self.columns as usize;
         let erased = self.erased_cell();
         self.screen[start..end].fill(erased);
+    }
+
+    /// Erase from the cursor to the end of the screen (`ESC[J`,
+    /// `ESC[0J`): the rest of the cursor's row as `ESC[K` does, then every
+    /// row below. The cursor does not move.
+    pub fn erase_below(&mut self) {
+        self.erase_to_end_of_line();
+        let start = self.cell_index(self.cursor_row + 1, 0);
+        let erased = self.erased_cell();
+        self.screen[start..].fill(erased);
+        self.wrapped[self.cursor_row as usize + 1..].fill(false);
+    }
+
+    /// Erase from the top of the screen to the cursor, its cell included
+    /// (`ESC[1J`). The cursor does not move.
+    pub fn erase_above(&mut self) {
+        let end = self.cell_index(self.cursor_row, 0) + (self.cursor_col + 1).min(self.columns) as usize;
+        let erased = self.erased_cell();
+        self.screen[..end].fill(erased);
+    }
+
+    /// Move the cursor up `count` rows, to the top row at most, in the
+    /// same column (`ESC[<n>A`). It never scrolls. Like every cursor
+    /// movement, it ends a deferred wrap: the cursor stays on the last
+    /// column, as in xterm.
+    pub fn cursor_up(&mut self, count: u32) {
+        self.cursor_row = self.cursor_row.saturating_sub(count);
+        self.cursor_col = self.cursor_col.min(self.columns - 1);
+    }
+
+    /// Move the cursor down `count` rows, to the bottom row at most, in
+    /// the same column (`ESC[<n>B`). It never scrolls.
+    pub fn cursor_down(&mut self, count: u32) {
+        self.cursor_row = self.cursor_row.saturating_add(count).min(self.rows - 1);
+        self.cursor_col = self.cursor_col.min(self.columns - 1);
+    }
+
+    /// Move the cursor to 1-based column `column` of its row, clamped to
+    /// the grid (`ESC[<n>G`).
+    pub fn cursor_to_column(&mut self, column: u32) {
+        self.cursor_col = column.saturating_sub(1).min(self.columns - 1);
     }
 
     /// Move the cursor forward (right) by `count` cells, to the last
@@ -322,12 +385,15 @@ impl TextRenderer {
         self.cursor_col = 0;
         if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
+            self.wrapped[self.cursor_row as usize] = false;
             return;
         }
         if self.saved_screen.is_none() {
             self.scrollback.push(&self.screen[..self.columns as usize]);
         }
         self.screen.copy_within(self.columns as usize.., 0);
+        self.wrapped.copy_within(1.., 0);
+        self.wrapped[self.rows as usize - 1] = false;
         let last_row = self.cell_index(self.rows - 1, 0);
         let erased = self.erased_cell();
         self.screen[last_row..].fill(erased);
@@ -445,6 +511,7 @@ impl TextRenderer {
         // scroll; the next character wraps first.
         if self.cursor_col >= self.columns {
             self.newline();
+            self.wrapped[self.cursor_row as usize] = true;
         }
         let cell = Cell {
             character,
@@ -460,15 +527,14 @@ impl TextRenderer {
     /// Paint `cell` at screen position (row, col) by copying its image.
     fn paint_cell(&mut self, row: u32, col: u32, cell: Cell, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
         let key = (cell.character, cell.bold, rgb(cell.foreground), rgb(cell.background));
-        if !self.cell_images.contains_key(&key) {
-            if self.cell_images.len() >= CELL_IMAGE_CAPACITY {
-                self.cell_images.clear();
-            }
+        if self.cell_images.get(&key).is_none() {
             let image = self.render_cell(cell, font_manager, surface);
             self.cell_images.insert(key, image);
         }
         let (x, y) = (self.cell_x(col), self.cell_y(row));
-        surface.blit(x, y, self.cell_width, self.line_height, &self.cell_images[&key]);
+        if let Some(image) = self.cell_images.peek(&key) {
+            surface.blit(x, y, self.cell_width, self.line_height, image);
+        }
     }
 
     /// The pixels of one cell, packed for the framebuffer: the background,

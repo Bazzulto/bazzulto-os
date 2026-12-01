@@ -1,7 +1,8 @@
 // tput — terminal capabilities without terminfo
 //
 // tput clear | cup ROW COL | cols | lines | bold | sgr0 | setaf N | setab N
-//      | el | civis | cnorm | smcup | rmcup
+//      | el | ed | civis | cnorm | smcup | rmcup | cuu1 | cud1 | cuu N
+//      | cud N | hpa COL
 //
 // setaf and setab take a color 0-255: the 16 colors as 30-37/90-97
 // (40-47/100-107), and the rest of the 256 as 38;5;N (48;5;N).
@@ -51,12 +52,21 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, envp: *const *cons
         ("setaf", 1) => format!("\x1b[{}m", color(&operands[0], 30, 90, 38)),
         ("setab", 1) => format!("\x1b[{}m", color(&operands[0], 40, 100, 48)),
         ("el", 0) => String::from("\x1b[K"),
+        ("ed", 0) => String::from("\x1b[J"),
+        // xterm's terminfo has `cud1=^J`, which on bzdisplayd also returns
+        // to the left margin; `ESC[B` keeps the column, as terminfo means.
+        ("cuu1", 0) => String::from("\x1b[A"),
+        ("cud1", 0) => String::from("\x1b[B"),
+        ("cuu", 1) => format!("\x1b[{}A", number(&operands[0])),
+        ("cud", 1) => format!("\x1b[{}B", number(&operands[0])),
+        // terminfo `hpa` takes a zero-based column, as `cup` does.
+        ("hpa", 1) => format!("\x1b[{}G", number(&operands[0]) + 1),
         ("civis", 0) => String::from("\x1b[?25l"),
         ("cnorm", 0) => String::from("\x1b[?25h"),
         ("smcup", 0) => String::from("\x1b[?1049h"),
         ("rmcup", 0) => String::from("\x1b[?1049l"),
-        ("clear" | "cols" | "lines" | "bold" | "sgr0" | "el" | "civis" | "cnorm"
-            | "smcup" | "rmcup" | "cup" | "setaf" | "setab", _) => usage(),
+        ("clear" | "cols" | "lines" | "bold" | "sgr0" | "el" | "ed" | "civis" | "cnorm"
+            | "smcup" | "rmcup" | "cuu1" | "cud1" | "cuu" | "cud" | "hpa" | "cup" | "setaf" | "setab", _) => usage(),
         (other, _) => {
             write_stderr(&format!("tput: unknown terminfo capability '{}'\n", other));
             raw::raw_exit(4)
@@ -101,7 +111,7 @@ fn window_size() -> [u16; 4] {
 }
 
 fn usage() -> ! {
-    write_stderr("usage: tput clear | cup ROW COL | cols | lines | bold | sgr0 | setaf N | setab N | el | civis | cnorm | smcup | rmcup\n");
+    write_stderr("usage: tput clear | cup ROW COL | cols | lines | bold | sgr0 | setaf N | setab N | el | ed | civis | cnorm | smcup | rmcup | cuu1 | cud1 | cuu N | cud N | hpa COL\n");
     raw::raw_exit(2)
 }
 

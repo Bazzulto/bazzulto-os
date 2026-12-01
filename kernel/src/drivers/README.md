@@ -78,12 +78,15 @@ flowchart LR
     TW --> U["uart::putc (serial console)"]
     E --> U
     TW --> P["display pipe registered by bzdisplayd"]
-    E --> P
+    E --> Q["pending_echo (4 KiB)"]
+    Q -->|"room in the pipe"| P
     P --> D["bzdisplayd: drawn like stdout"]
+    D -->|"read: pipe::space_freed"| Q
 ```
 
 - A write to the terminal (`FileDescriptor::Tty` in `kernel/src/fs/vfs.rs`, or `DevTty` in `kernel/src/fs/devfs.rs`) calls `tty_write`. It sends every byte to `uart::putc`, then into the display pipe, waiting while that pipe is full like any pipe writer (`EINTR` if a signal comes first).
-- The echo of a typed key goes the same two ways (`tty_echo_bytes`), from the keyboard interrupt, which cannot wait: with the pipe full, the echo of that key is lost on screen.
+- The echo of a typed key goes the same two ways (`tty_echo_bytes`), from the keyboard interrupt, which cannot wait. On its way to the pipe it passes through `TtyState::pending_echo`, where it stays while the pipe is full (a program floods the screen faster than bzdisplayd draws). Every read of a pipe ends in `pipe::space_freed`, which calls `tty_flush_pending_echo` before it wakes a blocked writer, so the waiting echo enters the pipe as soon as there is room, ahead of the output that was blocked; `tty_write` flushes it first too. The queue holds 4096 bytes. A key whose echo (at most 4 bytes, `^C\r\n`) would not fit is refused, as a key typed into a full line buffer is, and the first refusal until the queue empties is reported on the UART; a key that sends a signal still sends it. See "Echo when the display falls behind" in `tty.rs`.
+- The cooked-mode echo of an erase is `BS SPACE BS`. The line discipline does not know which column the line started at, so it cannot tell when the erased character is on the row above; bzdisplayd knows which rows a wrap started and takes a backspace at their left margin back to the row above ([bzdisplayd README](../../../userspace/system/bzdisplayd/README.md), "Contracts").
 - The display pipe is the read end of bzdisplayd's stdout pipe, which it registers at start with the Bazzulto ioctl `BZ_TIOCSDISPLAYPIPE` ([syscall ABI spec](../../../docs/specs/syscall-abi.md)), allowed only with `CAP_DISPLAY`: whoever holds it sees what is typed. `TtyState::display_output` keeps the description, so the buffer lives as long as the registration. Until then (and on a machine without a display) terminal output goes to the UART only.
 - Why the stdout pipe: `su` and `passwd` ask for a password on `/dev/tty` (`userspace/programs/coreutils/src/password_prompt.rs`), and a prompt is not an error. bzdisplayd draws the stderr pipe in red.
 

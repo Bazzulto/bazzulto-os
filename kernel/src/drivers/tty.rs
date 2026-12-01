@@ -133,6 +133,12 @@ struct TtyState {
     /// (see "Display keys" below).
     display_keys: [u8; DISPLAY_KEY_CAPACITY],
     display_key_count: usize,
+    /// Echo that has not fit in the display pipe yet, oldest first (see
+    /// "Echo when the display falls behind" below).
+    pending_echo: [u8; PENDING_ECHO_CAPACITY],
+    pending_echo_length: usize,
+    /// A refused key was reported on the UART since the queue last emptied.
+    refused_key_reported: bool,
 }
 
 impl TtyState {
@@ -146,6 +152,9 @@ impl TtyState {
             display_output: None,
             display_keys: [0; DISPLAY_KEY_CAPACITY],
             display_key_count: 0,
+            pending_echo: [0; PENDING_ECHO_CAPACITY],
+            pending_echo_length: 0,
+            refused_key_reported: false,
         }
     }
 }
@@ -276,23 +285,13 @@ unsafe fn tty_input_ready() -> bool {
 ///   - FS  (0x1C): send SIGQUIT to the foreground process.
 ///   - All other printable bytes: append to buffer and echo.
 fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
+    if let Some((signal, echo)) = signal_key(byte) {
+        unsafe { deliver_signal_to_foreground(signal) };
+        // Shown like any echo, as Linux does with ECHOCTL.
+        tty_echo_bytes(state, echo);
+        return;
+    }
     match byte {
-        0x03 => {
-            // Ctrl+C: deliver SIGINT to the foreground process.
-            unsafe { deliver_signal_to_foreground(SIGINT) };
-            // Shown like any echo, as Linux does with ECHOCTL.
-            tty_echo_bytes(state, b"^C\r\n");
-        }
-        0x1A => {
-            // Ctrl+Z: deliver SIGTSTP to the foreground process.
-            unsafe { deliver_signal_to_foreground(SIGTSTP) };
-            tty_echo_bytes(state, b"^Z\r\n");
-        }
-        0x1C => {
-            // Ctrl+\: deliver SIGQUIT to the foreground process.
-            unsafe { deliver_signal_to_foreground(SIGQUIT) };
-            tty_echo_bytes(state, b"^\\\r\n");
-        }
         // Ctrl+D: hand over what was typed without a newline; an empty line
         // makes the read return 0, which is end of file.
         0x04 => state.line_ready = true,
@@ -323,6 +322,17 @@ fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
     }
 }
 
+/// The keys that send a signal in canonical mode, with the signal and
+/// the echo that shows them: Ctrl+C SIGINT, Ctrl+Z SIGTSTP, Ctrl+\ SIGQUIT.
+fn signal_key(byte: u8) -> Option<(u8, &'static [u8])> {
+    match byte {
+        0x03 => Some((SIGINT, b"^C\r\n")),
+        0x1A => Some((SIGTSTP, b"^Z\r\n")),
+        0x1C => Some((SIGQUIT, b"^\\\r\n")),
+        _ => None,
+    }
+}
+
 /// Write echo bytes to UART and, if one is registered, to the display pipe.
 ///
 /// Called for every character typed, in both modes. Nothing is echoed while
@@ -331,23 +341,93 @@ fn cooked_mode_process_byte(state: &mut TtyState, byte: u8) {
 /// what they want themselves.
 /// Writing directly to the pipe buffer avoids the scheduler and is safe
 /// here because IRQs are disabled (single-core invariant). This runs in
-/// the keyboard interrupt, which cannot wait for room: if bzdisplayd has
-/// fallen 64 KiB behind, the echo of the key is lost on screen.
+/// the keyboard interrupt, which cannot wait for room: what does not fit
+/// waits in `pending_echo` (see "Echo when the display falls behind").
 ///
 /// Reference: POSIX.1-2017 §11.2.5 "Local Modes" (ECHO).
-fn tty_echo_bytes(state: &TtyState, bytes: &[u8]) {
+fn tty_echo_bytes(state: &mut TtyState, bytes: &[u8]) {
     if state.termios.c_lflag & TERMIOS_ECHO == 0 {
         return;
     }
     for &b in bytes {
         crate::drivers::uart::putc(b);
     }
-    if let Some(crate::fs::vfs::FileDescriptor::Pipe(handle)) = state.display_output.as_deref() {
-        let buf = handle.buffer_mut();
-        buf.write_bytes(bytes);
-        // Wake a blocked reader (bzdisplayd) if there is one.
-        buf.wake_blocked_reader();
+    if state.display_output.is_none() {
+        return;
     }
+    // `tty_receive_char` refused the key unless its echo fits here.
+    let length = state.pending_echo_length;
+    let count = bytes.len().min(PENDING_ECHO_CAPACITY - length);
+    state.pending_echo[length..length + count].copy_from_slice(&bytes[..count]);
+    state.pending_echo_length += count;
+    flush_pending_echo(state);
+}
+
+// ---------------------------------------------------------------------------
+// Echo when the display falls behind
+// ---------------------------------------------------------------------------
+//
+// The echo of a key is written into bzdisplayd's stdout pipe from the
+// keyboard interrupt, which cannot sleep until the pipe has room. When a
+// program floods the screen faster than bzdisplayd draws, the pipe (64 KiB)
+// is full, and the echo waits in `pending_echo`, behind any echo already
+// waiting. It moves into the pipe as soon as bzdisplayd reads: every read
+// of a pipe ends in `pipe::space_freed`, which calls `tty_flush_pending_echo`
+// before it wakes a blocked writer, so the echo keeps its place before
+// whatever the program writes next.
+//
+//   key --> line discipline --echo--> pending_echo --(room?)--> display pipe
+//                                          ^                         |
+//                                          +--- space_freed <-- bzdisplayd reads
+//
+// The queue is bounded (`PENDING_ECHO_CAPACITY`). A key whose echo would
+// not fit is refused, like a key typed into a full line buffer: what the
+// program reads and what the screen shows stay the same. It is never
+// dropped silently: the first refusal until the queue empties is reported
+// on the UART. A key that sends a signal still sends it, so Ctrl-C can stop
+// the program that floods the screen.
+
+/// Echo bytes kept while the display pipe is full: about a thousand keys
+/// typed while bzdisplayd is 64 KiB behind.
+const PENDING_ECHO_CAPACITY: usize = 4096;
+
+/// The longest echo of one key (`^C\r\n`).
+const LONGEST_KEY_ECHO: usize = 4;
+
+/// Move as much of `pending_echo` as fits into the display pipe, and wake
+/// its reader if anything moved.
+fn flush_pending_echo(state: &mut TtyState) {
+    if state.pending_echo_length == 0 {
+        return;
+    }
+    let Some(crate::fs::vfs::FileDescriptor::Pipe(handle)) = state.display_output.as_deref() else { return };
+    let buffer = handle.buffer_mut();
+    let written = buffer.write_bytes(&state.pending_echo[..state.pending_echo_length]);
+    if written == 0 {
+        return;
+    }
+    state.pending_echo.copy_within(written..state.pending_echo_length, 0);
+    state.pending_echo_length -= written;
+    if state.pending_echo_length == 0 {
+        state.refused_key_reported = false;
+    }
+    buffer.wake_blocked_reader();
+}
+
+/// Called by `pipe::space_freed` after any pipe was read: if echo is
+/// waiting, the display pipe may have room for it now.
+///
+/// # Safety
+/// Must be called with IRQs disabled.
+pub unsafe fn tty_flush_pending_echo() {
+    flush_pending_echo(&mut *TTY.0.get());
+}
+
+/// False when the echo of one more key might not fit in `pending_echo`.
+fn echo_has_room(state: &TtyState) -> bool {
+    state.termios.c_lflag & TERMIOS_ECHO == 0
+        || state.display_output.is_none()
+        || PENDING_ECHO_CAPACITY - state.pending_echo_length >= LONGEST_KEY_ECHO
 }
 
 // ---------------------------------------------------------------------------
@@ -409,6 +489,10 @@ pub unsafe fn tty_write(bytes: &[u8]) -> i64 {
     for &byte in bytes {
         crate::drivers::uart::putc(byte);
     }
+    // Echo typed before this write goes first; if it does not all fit, the
+    // pipe is full and the write below waits, while `space_freed` moves
+    // the echo in ahead of it.
+    flush_pending_echo(&mut *TTY.0.get());
     let display = (*TTY.0.get()).display_output.clone();
     let Some(crate::fs::vfs::FileDescriptor::Pipe(handle)) = display.as_deref() else {
         return bytes.len() as i64;
@@ -436,6 +520,19 @@ pub unsafe fn tty_write(bytes: &[u8]) -> i64 {
 pub unsafe fn tty_receive_char(byte: u8) {
     let state = &mut *TTY.0.get();
     record_display_key(state, DISPLAY_KEY_OTHER);
+    if !echo_has_room(state) {
+        // See "Echo when the display falls behind".
+        if !state.refused_key_reported {
+            state.refused_key_reported = true;
+            crate::drivers::uart::puts("\r\ntty: the display is not reading its pipe; typed keys are refused\r\n");
+        }
+        if state.mode == TtyMode::Cooked {
+            if let Some((signal, _)) = signal_key(byte) {
+                deliver_signal_to_foreground(signal);
+            }
+        }
+        return;
+    }
     match state.mode {
         TtyMode::Raw => {
             // Raw mode: put byte directly in buffer, no editing or signals;

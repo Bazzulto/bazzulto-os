@@ -72,7 +72,7 @@ flowchart TD
 
 - `shown` is what each cell position shows on the framebuffer now. Only cells that differ are painted, so the blinking cursor costs two cells, and leaving the alternate screen or paging the scrollback costs the cells that differ.
 - `pending_scroll` counts the lines the live screen scrolled since the last flush. A burst of output that scrolls a hundred lines moves the pixels once, by the whole amount, instead of a hundred times.
-- A cell image is the cell's pixels, rendered once per (character, bold, foreground, background) and packed in the framebuffer's format: the background, and the glyph's coverage blended between the two colors (`blend`, with a sharpening curve) and cut to the cell. Painting a cell is `line_height` row copies (`FramebufferSurface::blit`); no color is blended or packed per pixel after that. Up to 4096 images are kept (`CELL_IMAGE_CAPACITY`; a full cache is emptied).
+- A cell image is the cell's pixels, rendered once per (character, bold, foreground, background) and packed in the framebuffer's format: the background, and the glyph's coverage blended between the two colors (`blend`, with a sharpening curve) and cut to the cell. Painting a cell is `line_height` row copies (`FramebufferSurface::blit`); no color is blended or packed per pixel after that. The cache (`src/cell_image_cache.rs`) holds two screens of images (`capacity_for_screen`: `2 × rows × columns`, at most 8 MiB, never less than one screen), so a screen where every cell differs still fits with the one before it. When it is full, a new image replaces one not used recently, chosen by CLOCK (second chance): every hit marks its slot, and the eviction hand clears marks until it finds an unmarked slot. The cells on screen are looked up on every repaint and stay; images nothing painted lately go first.
 - Because a glyph is cut to its cell, a cell never draws on its neighbours, and painting cells in any order gives the same pixels: the screen-kept and scrollback tests compare pixels drawn at different times.
 
 Measured in QEMU (TCG on an Apple M-series host, 800 x 600, 99 x 37 cells), by the guest's monotonic clock:
@@ -91,10 +91,13 @@ A CSI (Control Sequence Introducer) sequence is `ESC [`, parameter bytes, then o
 | Sequence | Effect | Handled by |
 |---|---|---|
 | `ESC[2J` | Clear the screen, in the current background color | `TextRenderer::clear_screen` |
+| `ESC[J` / `ESC[1J` | Erase from the cursor to the end of the screen / from the top to the cursor | `erase_below` / `erase_above` |
 | `ESC[H` | Cursor to row 1, column 1 | `TextRenderer::move_to` |
 | `ESC[<row>;<col>H` (also `f`) | Cursor to a 1-based position, clamped to the grid | `TextRenderer::move_to` |
 | `ESC[K` | Erase from the cursor to the end of the line, in the current background color | `TextRenderer::erase_to_end_of_line` |
+| `ESC[<n>A` / `ESC[<n>B` | Cursor up / down by n (default 1), stopping at the edge, never scrolling | `cursor_up` / `cursor_down` |
 | `ESC[<n>C` / `ESC[<n>D` | Cursor right / left by n (default 1) | `cursor_forward` / `cursor_backward` |
+| `ESC[<n>G` | Cursor to column n (1-based) of its row | `cursor_to_column` |
 | `ESC[<n>;...m` | Colors and attributes (see "Colors") | `sgr::Attributes::apply` |
 | `ESC[?25l` / `ESC[?25h` | Hide / show the cursor | `Terminal::cursor_enabled` |
 | `ESC[?1049h` / `ESC[?1049l` | Switch to the alternate screen / back to the main screen | `enter_alternate_screen` / `leave_alternate_screen` |
@@ -185,7 +188,8 @@ Why a file of its own and not a key in `bzdisplayd.service`: the service file is
 ## Contracts
 
 - **One writer.** Only a process with `CAP_DISPLAY` can map the framebuffer, and only `bzinit` can grant it. Other programs draw by writing text and escape sequences to stdout or stderr.
-- **Wrap is deferred, like a VT100.** A character written in the last column leaves the cursor past it; the next character wraps first (`TextRenderer::draw_char`). A full last row therefore does not scroll until something more is printed. `sh` line editing depends on this.
+- **Wrap is deferred, like a VT100.** A character written in the last column leaves the cursor past it; the next character wraps first (`TextRenderer::draw_char`). A full last row therefore does not scroll until something more is printed. A cursor movement ends the wait on the last column (`ESC[A` there goes to the last column of the row above, as in xterm). `sh` line editing depends on this: after text that ends at the margin it writes a newline, so its arithmetic of rows and columns holds (`userspace/programs/sh/src/line_layout.rs`).
+- **Backspace goes back over a wrap.** `TextRenderer` marks each row the deferred wrap started (`wrapped`). A backspace at the left margin of such a row moves to the last column of the row above, so the kernel's cooked-mode echo of an erase (`BS SPACE BS`) undoes a typed character that had wrapped. At the margin of a row a newline started, backspace does nothing, as on a VT100.
 - **Pixel format.** Nothing about the pixel is assumed. `PixelFormat::new` accepts 16, 24 and 32 bits per pixel with each channel 1 to 16 bits wide, inside the pixel and not overlapping; `pack` scales each 8-bit channel to the channel's size. Any other layout makes bzdisplayd exit with `unsupported framebuffer pixel format: <reason>` in its log, rather than draw garbage. Rows are `stride` bytes apart, which may be more than `width × bytes per pixel`.
 - **Every cell remembers how it is drawn** (`Cell`: character, colors, bold), and `shown` what the framebuffer shows, so `flush` can repaint any cell exactly and skip the ones that did not change. Nothing else writes the framebuffer: the kernel draws on it only for its panic screen.
 - **The grid size is reported once,** at start. A program that wants the size asks the TTY with `TIOCGWINSZ`.
@@ -200,14 +204,15 @@ Why a file of its own and not a key in `bzdisplayd.service`: the service file is
 | `src/sgr.rs` | `Color`, the 16-color `PALETTE`, `indexed_color` (the 256), `Ink`, `Attributes` (SGR parsing, the stream default, the erase background). Pure: host tests. |
 | `src/scrollback.rs` | `Scrollback` ring buffer and `screens_from_config`. Pure: host tests. |
 | `src/pixel_format.rs` | `PixelFormat`, `Channel`: checking a framebuffer layout and packing colors. Pure: host tests. |
-| `src/text_renderer.rs` | `TextRenderer`: cell grid (up to 128 x 256), cursor, pen, wrap, scroll, the saved main screen (`SavedScreen`), the scrollback view, `flush` with `shown` and the cell images. |
+| `src/text_renderer.rs` | `TextRenderer`: cell grid (up to 128 x 256), cursor, pen, wrap and the rows it started, scroll, the saved main screen (`SavedScreen`), the scrollback view, `flush` with `shown` and the cell images. |
+| `src/cell_image_cache.rs` | `CellImageCache`: the rendered cell images, sized from the screen, with CLOCK eviction. Pure: host tests. |
 | `src/framebuffer.rs` | `FramebufferSurface`: the mapped framebuffer and its primitives on packed pixels (`fill_rect`, `blit`, `scroll_up`). |
-| `../bzdisplayd-tests/` | Host unit tests of the three pure files, included with `#[path]` (`make test`). |
+| `../bzdisplayd-tests/` | Host unit tests of the four pure files, included with `#[path]` (`make test`). |
 
 ## Tests
 
-- Host (`cargo test --manifest-path userspace/Cargo.toml -p bzdisplayd-tests`): SGR parsing and colors, the 256 colors, `38`/`48` and their bad forms, the erase background (`tests/sgr.rs`), scrollback ring and sizing and the configuration value (`tests/scrollback.rs`), pixel packing and storing for XRGB8888, XBGR8888, RGB565, RGB555, 24 bpp and 10-bit channels and the refusals (`tests/pixel_format.rs`).
-- QEMU (`tests/run_qemu.py`, cases `display: *` and `tput: *`): palette pixels on a screendump, stderr red, an explicit color on stderr wins, stdout and stderr in write order, Shift-PgUp shows earlier lines and a key brings the live screen back (screendumps compared), no scrollback on the alternate screen, the prompts of `su`, `passwd` and the shell `su` starts are not red, `ESC[2J`/`ESC[K`/scrolled-in lines and the alternate screen take the background color, 256-color and true-color backgrounds, a 420 KB `cat` takes under 2 s, Shift-PgUp never reaches the program. QEMU's ramfb is 32 bpp, so 16 and 24 bpp are covered by the host tests only.
+- Host (`cargo test --manifest-path userspace/Cargo.toml -p bzdisplayd-tests`): SGR parsing and colors, the 256 colors, `38`/`48` and their bad forms, the erase background (`tests/sgr.rs`), scrollback ring and sizing and the configuration value (`tests/scrollback.rs`), pixel packing and storing for XRGB8888, XBGR8888, RGB565, RGB555, 24 bpp and 10-bit channels and the refusals (`tests/pixel_format.rs`), the cell image cache's size, its CLOCK eviction, a working set larger than a screen that keeps hitting and hot cells that survive a stream of new ones (`tests/cell_image_cache.rs`).
+- QEMU (`tests/run_qemu.py`, cases `display: *` and `tput: *`): palette pixels on a screendump, stderr red, an explicit color on stderr wins, stdout and stderr in write order, Shift-PgUp shows earlier lines and a key brings the live screen back (screendumps compared), no scrollback on the alternate screen, the prompts of `su`, `passwd` and the shell `su` starts are not red, `ESC[2J`/`ESC[K`/scrolled-in lines and the alternate screen take the background color, 256-color and true-color backgrounds, a 420 KB `cat` takes under 2 s, Shift-PgUp never reaches the program, `ESC[A`/`B`/`G`/`J` and `ESC[A` out of the deferred wrap draw the same pixels as the text printed plainly, a cooked-mode erase goes back over a wrap, and the echo of keys typed while bzdisplayd is stopped and its pipe full is on screen once it reads again. The case `sh: editing a line that wraps past the screen width` checks `sh`'s editing across a wrap on screendumps. QEMU's ramfb is 32 bpp, so 16 and 24 bpp are covered by the host tests only.
 
 ## Limitations
 
