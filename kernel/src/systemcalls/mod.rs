@@ -819,7 +819,7 @@ fn write_stat_times(out: &mut [u8], offset: usize, times: &[crate::fs::FileTime]
 }
 
 /// POSIX permission check of the calling process against an inode's stat.
-pub(super) unsafe fn current_process_may(stat: &crate::fs::InodeStat, access: u32) -> bool {
+pub(crate) unsafe fn current_process_may(stat: &crate::fs::InodeStat, access: u32) -> bool {
     crate::scheduler::with_scheduler(|scheduler| match scheduler.current_process() {
         Some(process) => crate::fs::vfs_check_access(
             stat, process.euid, process.egid,

@@ -1,0 +1,10 @@
+# Test fixture (tests/run_qemu.py, "services:" cases): a long-running
+# service that ignores SIGTERM, so `bzctl stop` must fall back to SIGKILL.
+# Dormant until `bzctl start test-sleeper`.
+[Service]
+name                 = "test-sleeper"
+binary               = "/system/bin/sh"
+arguments            = ["-c", "trap '' TERM; echo sleeper up; while :; do sleep 100; done"]
+restart              = "always"
+autostart            = "false"
+stop_timeout_seconds = "1"

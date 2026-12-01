@@ -14,6 +14,7 @@ members = [
     "system/fontmanager",
     "system/permissiond",
     "system/bzpermctl",
+    "system/bzinit-tests",
 
     # User programs — shell and POSIX utilities
     "programs/sh",

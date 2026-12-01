@@ -3,7 +3,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use bazzulto_system::capabilities;
-use crate::toml_parser::{parse, ParsedToml};
+use crate::service_policy::ServicePolicy;
+use crate::toml_parser::parse;
 
 // ---------------------------------------------------------------------------
 // Definition
@@ -11,20 +12,18 @@ use crate::toml_parser::{parse, ParsedToml};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartStrategy {
-    /// Never restart on crash.
+    /// `restart = "never"` (or no key): an exit leaves the service `failed`.
     Never,
-    /// Always restart immediately on crash.
+    /// `restart = "always"`: start it again after the backoff delay of
+    /// `service_policy`, until too many quick exits in a row.
     Always,
-    /// Restart with exponential backoff (1s, 2s, 4s, …).
-    ExponentialBackoff,
 }
 
 impl RestartStrategy {
     fn from_str(string_value: &str) -> RestartStrategy {
         match string_value {
-            "always"              => RestartStrategy::Always,
-            "exponential-backoff" => RestartStrategy::ExponentialBackoff,
-            _                     => RestartStrategy::Never,
+            "always" => RestartStrategy::Always,
+            _        => RestartStrategy::Never,
         }
     }
 }
@@ -34,22 +33,24 @@ impl RestartStrategy {
 pub struct ServiceDefinition {
     /// Short name (e.g. `"shell"`).
     pub name: String,
-    /// Absolute binary path in ramfs (e.g. `/system/bin/shell`).
+    /// Absolute binary path (e.g. `/system/bin/sh`).
     pub binary: String,
+    /// `arguments = ["-c", "..."]`: argv[1..] for the binary. A service with
+    /// arguments is started with fork + exec, since `spawn` passes none.
+    pub arguments: Vec<String>,
     /// Services that must be running before this one starts.
     pub after: Vec<String>,
-    /// Maximum number of restart attempts before giving up.
-    pub max_retries: u32,
     pub restart_strategy: RestartStrategy,
-    /// Alternative binary to try if `max_retries` is exhausted.
-    pub fallback: Option<String>,
+    /// Backoff, stop timeout, log size and `autostart` (`service_policy.rs`).
+    pub policy: ServicePolicy,
     /// Capability bitmask to grant the spawned process.
     ///
     /// Parsed from the `capabilities` array in the `.service` file.
     /// Example: `capabilities = ["display"]`
     pub capabilities: u64,
     /// If true, bzinit routes this service's stdout and stderr through the
-    /// display pipe so bzdisplayd renders its output on screen.
+    /// display pipe so bzdisplayd renders its output on screen. Otherwise
+    /// they go to `/data/logs/<name>.log`.
     ///
     /// Set `display_output = true` in the `[Service]` section.
     pub display_output: bool,
@@ -73,27 +74,15 @@ impl ServiceDefinition {
         let name    = toml.get_string("Service", "name")?;
         let binary  = toml.get_string("Service", "binary")?;
 
-        let after: Vec<String> = toml
-            .get_array("Service", "after")
-            .iter()
-            .cloned()
-            .collect();
-
-        let max_retries = toml
-            .get_string("Service", "max_retries")
-            .and_then(|string_value| string_value.parse::<u32>().ok())
-            .unwrap_or(3);
+        let after: Vec<String> = toml.get_array("Service", "after").to_vec();
+        let arguments: Vec<String> = toml.get_array("Service", "arguments").to_vec();
 
         let restart_strategy = RestartStrategy::from_str(
             toml.get_string("Service", "restart").unwrap_or("never"),
         );
 
-        let fallback = toml
-            .get_string("Service", "fallback")
-            .map(String::from);
-
         let capabilities = parse_capabilities(
-            &toml.get_array("Service", "capabilities"),
+            toml.get_array("Service", "capabilities"),
         );
 
         let display_output = toml
@@ -115,10 +104,10 @@ impl ServiceDefinition {
         Some(ServiceDefinition {
             name: String::from(name),
             binary: String::from(binary),
+            arguments,
             after,
-            max_retries,
             restart_strategy,
-            fallback,
+            policy: ServicePolicy::from_toml(&toml),
             capabilities,
             display_output,
             is_display_server,
@@ -132,36 +121,55 @@ impl ServiceDefinition {
 // Runtime state
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Where a service is in its life; the README draws the transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceStatus {
+    /// Loaded, not started yet (boot is still in progress).
     Pending,
-    Starting,
+    /// Its process is alive.
     Running,
+    /// It exited; bzinit starts it again at `ServiceState::restart_at`.
+    WaitingToRestart,
+    /// `bzctl stop`/`restart` sent SIGTERM; waiting for the exit, with
+    /// SIGKILL due at `ServiceState::kill_at`.
+    Stopping,
+    /// Too many quick exits, or `restart = "never"`: down until `bzctl start`.
     Failed,
+    /// Stopped by `bzctl stop` or `autostart = "false"`: down until `bzctl start`.
     Stopped,
 }
 
 impl ServiceStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
-            ServiceStatus::Pending  => "pending",
-            ServiceStatus::Starting => "starting",
-            ServiceStatus::Running  => "running",
-            ServiceStatus::Failed   => "failed",
-            ServiceStatus::Stopped  => "stopped",
+            ServiceStatus::Pending          => "pending",
+            ServiceStatus::Running          => "running",
+            ServiceStatus::WaitingToRestart => "waiting",
+            ServiceStatus::Stopping         => "stopping",
+            ServiceStatus::Failed           => "failed",
+            ServiceStatus::Stopped          => "stopped",
         }
     }
 }
 
-/// Runtime state for a single service managed by bzinit.
+/// Runtime state for a single service managed by bzinit. Times are
+/// milliseconds of the monotonic clock (`supervisor::now_milliseconds`).
 pub struct ServiceState {
     pub definition: ServiceDefinition,
     pub status: ServiceStatus,
     /// PID of the running process, or 0 if not running.
     pub pid: i32,
-    pub retry_count: u32,
-    /// Monotonic time (seconds) when the service was last started.
-    pub start_time_seconds: u64,
+    /// Quick exits in a row (`service_policy::decide_after_exit`); shown by
+    /// `bzctl status` as RETRIES.
+    pub quick_exits: u32,
+    /// When the current (or last) run started.
+    pub started_at: u64,
+    /// While `WaitingToRestart`: when to start it.
+    pub restart_at: Option<u64>,
+    /// While `Stopping`: when to send SIGKILL.
+    pub kill_at: Option<u64>,
+    /// While `Stopping`: start it again once it has exited (`bzctl restart`).
+    pub start_after_stop: bool,
 }
 
 impl ServiceState {
@@ -170,8 +178,11 @@ impl ServiceState {
             definition,
             status: ServiceStatus::Pending,
             pid: 0,
-            retry_count: 0,
-            start_time_seconds: 0,
+            quick_exits: 0,
+            started_at: 0,
+            restart_at: None,
+            kill_at: None,
+            start_after_stop: false,
         }
     }
 }

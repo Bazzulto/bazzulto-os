@@ -55,7 +55,7 @@ When a debt item is fixed, delete it from these files. Do not mark it "done": th
 | Shell (`sh`) | 8 | [shell.md](shell.md) |
 | Coreutils and the editor (`edit`) | 12 | [coreutils.md](coreutils.md) |
 | BSL and musl | 8 | [bsl-libc.md](bsl-libc.md) |
-| Init and services (`bzinit`) | 2 | [init-services.md](init-services.md) |
+| Init and services (`bzinit`) | 3 | [init-services.md](init-services.md) |
 | Build, release image and tests | 2 | [build-tests.md](build-tests.md) |
 
 Total: 106 items.

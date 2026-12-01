@@ -1,0 +1,14 @@
+[package]
+name    = "bzinit-tests"
+version = "0.1.0"
+edition = "2021"
+
+# No dependencies: the tests include bzinit's pure sources via #[path].
+
+[[test]]
+name = "service_policy"
+path = "tests/service_policy.rs"
+
+[[test]]
+name = "protocol"
+path = "tests/protocol.rs"
