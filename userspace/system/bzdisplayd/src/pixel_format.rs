@@ -90,4 +90,10 @@ impl PixelFormat {
     pub fn pack(&self, r: u8, g: u8, b: u8) -> u32 {
         self.red.place(r) | self.green.place(g) | self.blue.place(b)
     }
+
+    /// Write a packed pixel into `bytes` (exactly `bytes_per_pixel` long),
+    /// little-endian: the bytes as they go in memory.
+    pub fn store(&self, bytes: &mut [u8], pixel: u32) {
+        bytes.copy_from_slice(&pixel.to_le_bytes()[..self.bytes_per_pixel]);
+    }
 }

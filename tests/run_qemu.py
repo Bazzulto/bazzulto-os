@@ -226,6 +226,155 @@ def check_stdout_stderr_order(guest):
     return None if colored == expected else f"rows in the wrong order: {colored}"
 
 
+def is_text_edge(pixel):
+    """An anti-aliased edge pixel of white text on black: a gray. The
+    cursor block is pure white and has none."""
+    r, g, b = pixel
+    return r == g == b and 40 <= r <= 220
+
+
+def text_rows(screen):
+    """Indexes of the text rows that hold white text (edge pixels)."""
+    return [index for index, kinds in enumerate(row_kinds(screen, {"text": is_text_edge})) if kinds]
+
+
+def check_prompts_not_red(guest):
+    # su asks for the password on /dev/tty; the kernel draws it through
+    # bzdisplayd's stdout pipe, in white. The shell su starts (a nested
+    # interactive sh) and passwd's prompts must not be red either. Each
+    # prompt is awaited on the serial log first (a /dev/tty write reaches
+    # the UART as is), then on the screen.
+    def no_red_and_rows(screen, rows):
+        return not any(is_reddish(pixel) for pixel in pixels_of(screen)) and len(text_rows(screen)) >= rows
+    guest.mark()
+    guest.type("clear; su")
+    steps = (("the su password prompt", r"Password: ", 1, "system<ret>"),
+             ("the nested shell's prompt", r"Bazzulto sh[\s\S]*\$ ", 3, "passwd<ret>"),
+             ("the passwd prompt", r"New password: ", 5, "<ctrl-c>"))
+    for name, pattern, rows, keys in steps:
+        if not guest.wait_for(pattern, COMMAND_TIMEOUT, stdout_only=False):
+            return f"{name}: not on the serial log"
+        screen = settled_screen(guest, lambda screen: no_red_and_rows(screen, rows))
+        if screen is None or not no_red_and_rows(screen, rows):
+            red = 0 if screen is None else sum(1 for pixel in pixels_of(screen) if is_reddish(pixel))
+            return f"{name}: {red} red pixels, {0 if screen is None else len(text_rows(screen))} text rows"
+        guest.mark()
+        for key in key_sequence(keys):
+            guest.press(key)
+    time.sleep(1)
+    guest.type(f"exit")
+    guest.type(f"echo {MARKER} $?")
+    return None if guest.wait_for(MARKER + r" (\d+)", COMMAND_TIMEOUT) else "timeout"
+
+
+def pixel_at(screen, x, y):
+    width, _, data = screen
+    offset = (y * width + x) * 3
+    return tuple(data[offset:offset + 3])
+
+
+def row_middle(row):
+    return TEXT_TOP + row * LINE_HEIGHT + LINE_HEIGHT // 2
+
+
+BLUE, MAGENTA = (0, 0, 238), (205, 0, 205)
+
+
+def check_erase_uses_background(guest):
+    # ESC[2J after ESC[44m makes every cell blue; ESC[K after ESC[42m
+    # makes the rest of the row green (BCE, as xterm).
+    command = "clear; printf '\\033[44m\\033[2J\\033[H\\033[42mgreen\\033[K\\033[m\\n'"
+    error = run_case(guest, command, 0, [], ())
+    if error:
+        return error
+    width = guest.screendump()[0]
+    screen = settled_screen(guest, lambda screen: pixel_at(screen, width - 2, row_middle(0)) == GREEN)
+    if pixel_at(screen, width - 2, row_middle(0)) != GREEN:
+        return f"ESC[K: the end of the row is {pixel_at(screen, width - 2, row_middle(0))}, not green"
+    if pixel_at(screen, width // 2, row_middle(20)) != BLUE:
+        return f"ESC[2J: the middle of the screen is {pixel_at(screen, width // 2, row_middle(20))}, not blue"
+    # Lines scrolled in at the bottom take the background too: once seq
+    # scrolls, whole rows are magenta, not only the cells of the digits.
+    error = run_case(guest, "clear; printf '\\033[45m'; seq 80; printf '\\033[m\\n'", 0, [], ())
+    if error:
+        return error
+    screen = settled_screen(guest, lambda screen: pixel_at(screen, width - 2, row_middle(10)) == MAGENTA)
+    rows = sum(1 for row in range(30) if pixel_at(screen, width - 2, row_middle(row)) == MAGENTA)
+    return None if rows >= 25 else f"only {rows} scrolled-in rows are magenta to the edge"
+
+
+def check_alternate_screen_uses_background(guest):
+    guest.mark()
+    guest.type(f"clear; tput setab 4; tput smcup; sleep 4; tput rmcup; tput sgr0; echo {MARKER} $?")
+    time.sleep(2)
+    screen = guest.screendump()
+    width = screen[0]
+    if pixel_at(screen, width // 2, row_middle(20)) != BLUE:
+        return f"the alternate screen is {pixel_at(screen, width // 2, row_middle(20))}, not blue"
+    if not guest.wait_for(MARKER + r" (\d+)", COMMAND_TIMEOUT):
+        return "timeout"
+    # Back on the main screen, which was black.
+    screen = settled_screen(guest, lambda screen: pixel_at(screen, width // 2, row_middle(20)) == (0, 0, 0))
+    return None if pixel_at(screen, width // 2, row_middle(20)) == (0, 0, 0) else "the main screen did not come back"
+
+
+def check_extended_colors(guest):
+    # 48;5;208 is cube color (255, 135, 0); 48;2;10;20;30 that exact color.
+    command = "clear; printf '\\033[48;5;208m  \\033[48;2;10;20;30m  \\033[38;5;46;48;5;232m  \\033[m\\n'"
+    error = run_case(guest, command, 0, [], ())
+    if error:
+        return error
+    wanted = {(255, 135, 0): "48;5;208", (10, 20, 30): "48;2;10;20;30", (8, 8, 8): "48;5;232"}
+    screen = settled_screen(guest, lambda screen: set(wanted) <= set(pixels_of(screen)))
+    missing = [name for color, name in wanted.items() if color not in set(pixels_of(screen))]
+    return f"colors not on screen: {missing}" if missing else None
+
+
+def check_trap_redraws_the_line(guest):
+    # A trap action that prints while a line is being typed: its output
+    # starts on a row of its own (stdout white, stderr red), then the
+    # prompt and the text typed so far are drawn again, the same pixels as
+    # before, and Enter runs the line.
+    command = "clear; trap 'echo TRAPPED; echo TRAP-ERR >&2' USR1; (sleep 4; kill -USR1 $$) > /dev/null &"
+    error = run_case(guest, command, 0, [], ())
+    if error:
+        return error
+    guest.mark()
+    for key in key_sequence("echo partial"):
+        guest.press(key)
+    time.sleep(5)
+    screen = guest.screendump()
+    kinds = row_kinds(screen, {"red": is_reddish, "text": is_text_edge})
+    red_rows = [index for index, kind in enumerate(kinds) if "red" in kind]
+    if len(red_rows) != 1 or red_rows[0] < 3:
+        return f"rows with red: {red_rows} (only TRAP-ERR should be red)"
+    error_row = red_rows[0]
+    if "text" not in kinds[error_row - 1] or "red" in kinds[error_row + 1]:
+        return f"no white TRAPPED row before TRAP-ERR, or a red prompt after it: {kinds[:error_row + 2]}"
+    width, _, data = screen
+    # "$ echo partial" is 14 cells of 8 pixels after the 8-pixel margin.
+    def line(row):
+        return [data[((TEXT_TOP + row * LINE_HEIGHT + y) * width) * 3:((TEXT_TOP + row * LINE_HEIGHT + y) * width + 8 + 14 * 8) * 3]
+                for y in range(LINE_HEIGHT)]
+    if line(error_row + 1) != line(error_row - 2):
+        return "the prompt and the typed text were not drawn again the same"
+    guest.press("ret")
+    if not guest.wait_for(r"partial", COMMAND_TIMEOUT):
+        return "Enter did not run the redrawn line"
+    return run_case(guest, "trap - USR1", 0, [], ())
+
+
+def check_big_output_is_fast(guest):
+    # 420 KB of text, scrolling all the way. bzdisplayd draws it in about
+    # 0.3 s; drawing every scroll and every glyph pixel by pixel took 2.9 s.
+    # cat ends when the last 64 KiB are in the pipe, so its time is how fast
+    # bzdisplayd reads. The bound (2 s) is generous but fails the old way.
+    command = ("od -c /system/bin/sh | head -3000 > /home/user/wide; clear; "
+               "time cat /home/user/wide /home/user/wide 2> /home/user/took; set -- $(cat /home/user/took); "
+               "echo took-$2; [ ${2%%.*} -lt 2 ] && echo fast-enough")
+    return run_case(guest, command, 0, ["fast-enough"], ())
+
+
 CASES = [
     ("sh: sequence",          "echo alpha; echo beta", 0, ["alpha", "beta"], ()),
     ("sh: command subst",     "echo al$(echo pha)", 0, ["alpha"], ()),
@@ -666,17 +815,25 @@ CASES = [
     ("display: stdout and stderr in write order", check_stdout_stderr_order, 0, [], ()),
     ("display: Shift-PgUp shows the scrollback, a key returns", check_scrollback, 0, [], ()),
     ("display: no scrollback on the alternate screen", check_scrollback_off_in_alternate_screen, 0, [], ()),
+    ("display: su, passwd and a nested sh prompt are not red", check_prompts_not_red, 0, [], ()),
+    ("display: erase fills with the background color (BCE)", check_erase_uses_background, 0, [], ()),
+    ("display: the alternate screen is cleared in the background color", check_alternate_screen_uses_background, 0, [], ()),
+    ("display: 256-color and true-color backgrounds", check_extended_colors, 0, [], ()),
+    ("display: a big cat is drawn fast", check_big_output_is_fast, 0, [], ()),
+    ("sh: a trap that prints while typing redraws the prompt and line", check_trap_redraws_the_line, 0, [], ()),
     # Shift-PgUp/PgDn go to bzdisplayd, never to the program reading keys.
     ("display: Shift-PgUp is not delivered to the program", 'read -r x; echo "got[$x]"', 0, ["got[abc]"],
      ("keys:<shift-pgup><shift-pgdn>abc<ret>",)),
     ("tput: cols and lines match stty size", '[ "$(tput lines) $(tput cols)" = "$(stty size)" ] && echo tput-size-ok', 0, ["tput-size-ok"], ()),
     ("tput: escape sequences",
-     "for c in 'setaf 1' 'setaf 9' 'setab 4' 'setab 12' 'cup 2 3' bold sgr0 el civis cnorm smcup rmcup clear; do tput $c | od -An -c; done",
+     "for c in 'setaf 1' 'setaf 9' 'setab 4' 'setab 12' 'setaf 208' 'cup 2 3' bold sgr0 el civis cnorm smcup rmcup clear; do tput $c | od -An -c; done",
      0, ["033   [   3   1   m", "033   [   9   1   m", "033   [   4   4   m", "033   [   1   0   4   m",
+         "033   [   3   8   ;   5   ;   2   0   8   m",
          "033   [   3   ;   4   H", "033   [   1   m", "033   [   m", "033   [   K", "033   [   ?   2   5   l",
          "033   [   ?   2   5   h", "033   [   ?   1   0   4   9   h", "033   [   ?   1   0   4   9   l",
          "033   [   H 033   [   2   J"], ()),
-    ("tput: errors", "tput setaf 16; echo a$?; tput nosuch; echo b$?; tput cup 1; echo c$?", 0, ["a2", "b4", "c2"], ()),
+    ("tput: errors", "tput setaf 256; echo a$?; tput nosuch; echo b$?; tput cup 1; echo c$?", 0, ["a2", "b4", "c2"], ()),
+    ("sh: read with more names than fields", "printf '\\n' | { read a b; echo \"r[$a][$b]\"; }; echo x | { read a b c; echo \"s[$a][$b][$c]\"; }", 0, ["r[][]", "s[x][][]"], ()),
     ("sh: alive after tests", "echo still-alive", 0, ["still-alive"], ()),
     # Runs last before the reboot, so the high-water marks cover the whole suite; 48 KiB keeps
     # a quarter of the 64 KiB stacks as margin.

@@ -213,15 +213,24 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
 - **Display escape sequences**: `bzdisplayd` handles only `ESC[2J`,
   `ESC[H`, `ESC[<row>;<col>H`, `ESC[K`, `ESC[<n>C`/`D`, SGR `ESC[...m`
   (`0`, `1`/`22` bold, `7`/`27` inverse, `30`-`37`/`90`-`97`/`39`
-  foreground, `40`-`47`/`100`-`107`/`49` background, combined with `;`,
-  xterm's 16-color palette), `ESC[?25l`/`h` and `ESC[?1049h`/`l`
+  foreground, `40`-`47`/`100`-`107`/`49` background, `38;5;n`/`48;5;n`
+  (xterm's 256) and `38;2;r;g;b`/`48;2;r;g;b`, combined with `;`),
+  `ESC[?25l`/`h` and `ESC[?1049h`/`l`
   (alternate screen: `h` saves the text grid and cursor and shows a blank
   screen, `l` brings them back), wraps lines like a VT100 (deferred), and
-  drops everything else. `tput` emits only these. stdout and stderr reach
+  drops everything else. Erasing (`2J`, `K`, a line scrolled in, the
+  alternate screen) fills with the current SGR background (xterm BCE).
+  `tput` emits only these. stdout and stderr reach
   it on two pipes (its fd 0 and fd 3), drawn in write order (the kernel
   numbers pipe writes, ioctl `BZ_PIPE_OLDEST_WRITE`); stderr text is red
-  until its program sets a foreground, so interactive `sh` writes
-  `ESC[39m` before its prompt and `ESC[m` after the line is read.
+  until its program sets a foreground, so every interactive `sh` writes
+  `ESC[39m` before its prompt and job notices and `ESC[m` after. A prompt
+  that is not the shell's goes to `/dev/tty` (`su`, `passwd`): the kernel
+  puts terminal writes and key echo into the stdout display pipe that
+  bzdisplayd registers with `BZ_TIOCSDISPLAYPIPE` (`CAP_DISPLAY` only;
+  `drivers/tty.rs` "Terminal output"); the kernel never draws on the
+  framebuffer except the panic screen. bzdisplayd changes cells and
+  paints only what differs at the end of each round (`flush`).
   Shift-PgUp/PgDn never reach programs: the keyboard driver hands them to
   `tty_receive_display_key` for bzdisplayd's scrollback
   (`BZ_TIOCGDISPLAYKEYS`, `CAP_DISPLAY` only), which holds

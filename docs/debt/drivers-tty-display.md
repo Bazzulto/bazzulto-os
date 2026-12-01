@@ -3,14 +3,6 @@
 The terminal line discipline is `kernel/src/drivers/tty.rs` and `drivers/pty.rs` (start with the [drivers README](../../kernel/src/drivers/README.md)); terminal `ioctl`s are in `kernel/src/systemcalls/terminal.rs`; the screen is drawn by `userspace/system/bzdisplayd`.
 What counts as debt, and how to add an item: [README](README.md).
 
-### Kernel echo goes only to the UART
-
-- Where: `kernel/src/drivers/tty.rs` (cooked-mode echo of `^C` and of keys with no reader).
-- Limitation: the echo is written to the serial port, not to the screen.
-- Impact: on the window, Ctrl-C shows no `^C` and type-ahead is invisible.
-- Fix: send the echo through the same path as program output (to `bzdisplayd`).
-- Issue: none yet.
-
 ### Programs cannot tell the terminal from a pipe
 
 - Where: `userspace/system/bzinit` (stdout and stderr of interactive programs are pipes to `bzdisplayd`); `kernel/src/systemcalls/terminal.rs` (`TIOCGWINSZ` succeeds on any descriptor).
@@ -34,3 +26,19 @@ What counts as debt, and how to add an item: [README](README.md).
 - Impact: raw-mode programs cannot keep Ctrl-C as a signal; the editor recognises a lone Esc only when the next key arrives (no `VTIME`).
 - Fix: implement these flags in the line discipline (POSIX.1-2017 §11.2), then widen `stty`.
 - Issue: none yet (related: bz-8kt).
+
+### Key echo is dropped when the display pipe is full
+
+- Where: `kernel/src/drivers/tty.rs` `tty_echo_bytes`.
+- Limitation: the echo is written from the keyboard interrupt, which cannot wait, so when bzdisplayd has 64 KiB of unread output the echo of a key is lost on screen (the key still reaches the program, and the UART shows it).
+- Impact: only while a program floods the screen faster than bzdisplayd draws; the typed text may be missing from the screen.
+- Fix: keep a small echo queue in `TtyState` and move it into the pipe when the reader makes room (`pipe::space_freed`).
+- Issue: none yet.
+
+### bzdisplayd empties its whole cell image cache when it is full
+
+- Where: `userspace/system/bzdisplayd/src/text_renderer.rs` `TextRenderer::paint_cell`, `CELL_IMAGE_CAPACITY` (a `ponytail:` comment).
+- Limitation: past 4096 different (character, bold, colors) images the cache is cleared, not trimmed of its least used entries.
+- Impact: a screen with more than 4096 distinct colored characters (true-color art) renders cell images again on every flush; nothing is wrong on screen, only slower.
+- Fix: evict least recently used images.
+- Issue: none yet.

@@ -56,21 +56,46 @@ flowchart LR
 
 **Reading a complete command** (`parser.rs` `read_complete_list`). POSIX
 §2.10.1: the shell reads a whole command before it runs any of it, and a
-command may span lines. After each line the reader tokenizes and parses
-all the text read so far. If the lexer reports an "unterminated" error
+command may span lines. After each line the reader lexes and parses what
+it has. If the lexer reports an "unterminated" error
 (`lexer::is_unterminated`: an open quote, `${`, `$(`, backquote, `((` or a
 backslash-newline at the end) or the parser returns `ParseError::NeedMore`
 (an unfinished `if`, `while`, ..., or a trailing `|`, `&&`, `||`), it reads
 another line with PS2. Here-document bodies read on the way are appended
-to the text, so the next pass finds them in place. At the end of the input
-in the middle of a command it reports a syntax error. Ctrl-C at the PS2
-prompt abandons the command (`read_command_line` returns `None`).
+to the pending text, so the next pass finds them in place. At the end of
+the input in the middle of a command it reports a syntax error. Ctrl-C at
+the PS2 prompt abandons the command (`read_command_line` returns `None`).
+
+The reader does each line's work once, so a command of n lines costs
+time in proportion to n, not n² (a 20 000-line function is read in
+milliseconds, `long_compound_command_is_read_in_linear_time`):
+
+- **Lexing from the last safe point.** When the pending text lexes without
+  error it ends in a newline outside any quote, `${`, `$(` or `((`, with its
+  here-documents read: the lexer is back in its initial state, so the next
+  lines lexed alone give the tokens they would give after it. Those tokens
+  are kept and their text is dropped; only the lines since that point are
+  lexed again (the lines of one open quote, for example).
+- **Skipping a parse whose answer is known.** The parser starts from the
+  first token each time. When it last stopped because a list inside an open
+  compound command (`{`, `do`, `then`, a `case` clause...) wanted its next
+  command (`Parser::needs_more_commands`), and the new tokens are only
+  complete simple commands (`only_simple_commands`: no reserved word, no
+  `(`, `)` or `;;`, nothing left open), it would stop in the same place, so
+  it is not run. The closing `}` or `done` brings the parse back.
+
+`incremental_reader_matches_relexing_everything` compares the reader with
+the old one (lex and parse all the text after every line) on inputs that
+end in a syntax error, an open quote, a here-document and so on: same
+result, same lines asked for.
 
 ```mermaid
 flowchart TD
-    L["read a line, append it to the text"] --> T["tokenize the whole text"]
+    L["read a line, append it to the pending text"] --> T["tokenize the pending text"]
     T -->|"unterminated quote, ${, $(, ((, backslash-newline"| L
-    T --> P["parse_compound_list"]
+    T -->|"tokens: kept, pending text dropped"| K{"parser waiting for a command, and only simple commands came?"}
+    K -->|"yes"| L
+    K -->|"no"| P["parse all the tokens"]
     P -->|"NeedMore"| L
     P -->|"Ok"| X["run the list"]
     T -->|"other error"| E["syntax error"]
@@ -205,6 +230,18 @@ The kernel side of this contract (terminal ownership, SIGTTIN, stops acted on
 the way back to user mode) is described in the root `CLAUDE.md` under
 "Contracts that are easy to break".
 
+## The prompt on screen
+
+The prompt, the line being edited and the job notices (`[1] 42`,
+`[1] Stopped ...`, `[1] Done ...`) go to stderr, as in other shells.
+`bzdisplayd` draws stderr in red unless the writer picks a color, and
+these are the shell talking, not errors: every interactive shell, a nested
+`sh` or the one `su` starts as well as the first, writes `ESC[39m` (the
+terminal's default foreground) before them and `ESC[m` after
+(`read_command_line`, `builtins.rs` `write_notice`), so the commands'
+error output stays red. Password prompts are not the shell's: `su` and
+`passwd` write theirs to `/dev/tty`.
+
 ## Traps
 
 `trap action condition...` (`builtins.rs` `builtin_trap`) stores the action
@@ -217,7 +254,12 @@ shell is between commands, as POSIX §2.14 asks:
 - before each PS1 prompt;
 - while the shell waits for a line: the signal interrupts the read with
   EINTR, and `read_key` (interactive) or `read_line` (scripts) runs the
-  action at once, then redraws the prompt and the line typed so far;
+  action at once, on a new row and with the colors any command gets (its
+  stderr red), then draws the prompt and the line typed so far again,
+  with the cursor where it was (QEMU case `sh: a trap that prints while
+  typing redraws the prompt and line` compares the pixels). Output of the
+  action that does not end in a newline is followed by the prompt on the
+  same row, as after any command;
 - `wait` returns `128 + N` when a trapped signal arrives (§2.11), and the
   action runs after it.
 

@@ -2,7 +2,7 @@
 
 A one-file module that remembers where the boot framebuffer is, so that a userspace process can map it.
 The framebuffer is the region of RAM that the firmware scans out to the screen; Limine sets it up and gives the kernel its address.
-The kernel draws its own boot and panic text on it with [`../drivers/console.rs`](../drivers/README.md).
+The kernel draws on it only for its panic screen, with [`../drivers/console.rs`](../drivers/README.md); its boot log goes to the serial port.
 After boot, the graphical terminal is drawn by the userspace server `bzdisplayd`, which asks for the framebuffer with the `framebuffer_map` system call.
 This module does not draw anything, change the resolution, or manage several screens.
 

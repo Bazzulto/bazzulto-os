@@ -730,8 +730,9 @@ fn builtin_read(args: &[String], state: &mut ShellState) -> i32 {
         let value = if idx + 1 < var_names.len() {
             fields.get(idx).cloned().unwrap_or_default()
         } else {
-            // Last variable: join remaining fields.
-            fields[idx..].join(ifs.chars().next().map(|c| c.to_string()).unwrap_or(" ".into()).as_str())
+            // Last variable: join remaining fields (none when the line has
+            // fewer fields than there are names).
+            fields.get(idx..).unwrap_or(&[]).join(ifs.chars().next().map(|c| c.to_string()).unwrap_or(" ".into()).as_str())
         };
         let _ = state.vars.set(name, &value);
     }
@@ -856,12 +857,26 @@ fn write_job(write: fn(&str), job: &crate::Job, job_state: &str) {
     write("\n");
 }
 
+/// A job notice of the interactive shell (`[1] 42`, `[1] Stopped ...`).
+/// It goes to stderr, as in other shells, but it is the shell talking, not
+/// an error: SGR 39 keeps it out of the red bzdisplayd gives stderr, and
+/// SGR 0 gives the next writer the red back.
+pub(crate) fn write_notice(text: &str) {
+    write_err("\x1b[39m");
+    write_err(text);
+    write_err("\x1b[m");
+}
+
+fn job_notice(job: &crate::Job, job_state: &str) {
+    write_notice(&alloc::format!("[{}] {}  {}\n", job.id, job_state, job.command));
+}
+
 fn finished_state(status: i32) -> String {
     if status == 0 { String::from("Done") } else { alloc::format!("Exit {}", status) }
 }
 
 pub(crate) fn report_stopped(job: &crate::Job) {
-    write_job(write_err, job, "Stopped");
+    job_notice(job, "Stopped");
 }
 
 /// Tell the user about the jobs that finished since the last prompt.
@@ -870,7 +885,7 @@ pub fn report_finished_jobs(state: &mut ShellState) {
     if state.jobs.is_empty() { return; }
     for (job, status) in take_finished_jobs(state) {
         if state.is_interactive {
-            write_job(write_err, &job, &finished_state(status));
+            job_notice(&job, &finished_state(status));
         }
     }
 }

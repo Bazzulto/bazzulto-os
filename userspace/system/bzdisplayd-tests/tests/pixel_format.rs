@@ -70,3 +70,15 @@ fn unsupported_layouts_are_refused_with_a_reason() {
     assert_eq!(PixelFormat::new(32, channel(0, 16), rgb[1], rgb[2]), Err("a color channel is not 1 to 16 bits wide"));
     assert_eq!(PixelFormat::new(32, channel(8, 4), rgb[1], rgb[2]), Err("two color channels overlap"));
 }
+
+#[test]
+fn store_writes_the_pixel_bytes_little_endian() {
+    let format = PixelFormat::new(24, channel(8, 16), channel(8, 8), channel(8, 0)).unwrap();
+    let mut bytes = [0u8; 3];
+    format.store(&mut bytes, format.pack(0xAB, 0xCD, 0xEF));
+    assert_eq!(bytes, [0xEF, 0xCD, 0xAB]);
+    let format = PixelFormat::new(16, channel(5, 11), channel(6, 5), channel(5, 0)).unwrap();
+    let mut bytes = [0u8; 2];
+    format.store(&mut bytes, format.pack(255, 0, 0));
+    assert_eq!(bytes, [0x00, 0xF8]);
+}

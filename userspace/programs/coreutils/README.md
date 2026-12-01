@@ -56,12 +56,12 @@ Elsewhere `tput` looks a capability up in the terminfo entry of `$TERM`. Bazzult
 | `cup ROW COL` | `ESC[<ROW+1>;<COL+1>H` (terminfo is zero-based, CSI one-based) |
 | `cols`, `lines` | the window size from `TIOCGWINSZ` (stdout, then stdin, then stderr), as `stty size` |
 | `bold`, `sgr0` | `ESC[1m`, `ESC[m` |
-| `setaf N`, `setab N` | `ESC[3Nm` / `ESC[4Nm` for 0-7, `ESC[9(N-8)m` / `ESC[10(N-8)m` for 8-15 |
+| `setaf N`, `setab N` | `ESC[3Nm` / `ESC[4Nm` for 0-7, `ESC[9(N-8)m` / `ESC[10(N-8)m` for 8-15, `ESC[38;5;Nm` / `ESC[48;5;Nm` for 16-255 (as xterm-256color) |
 | `el` | `ESC[K` |
 | `civis`, `cnorm` | `ESC[?25l`, `ESC[?25h` |
 | `smcup`, `rmcup` | `ESC[?1049h`, `ESC[?1049l` |
 
-Exit status as ncurses `tput`: 2 for a missing or bad operand (a color outside 0-15), 4 for an unknown capability. Tested by the `tput: *` cases in `tests/run_qemu.py`.
+Exit status as ncurses `tput`: 2 for a missing or bad operand (a color outside 0-255), 4 for an unknown capability. Tested by the `tput: *` cases in `tests/run_qemu.py`.
 
 ## Shared helpers in `src/lib.rs`
 

@@ -177,19 +177,18 @@ impl Inode for DevTty {
     }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let bytes_read = unsafe { crate::drivers::tty::tty_read_bytes(buf) };
-        // ponytail: FsError has no "interrupted" variant, so a read of
-        // /dev/tty cut short by a signal reports 0 bytes instead of EINTR.
-        Ok(bytes_read.max(0) as usize)
+        match unsafe { crate::drivers::tty::tty_read_bytes(buf) } {
+            -4 => Err(FsError::Interrupted),
+            count if count < 0 => Err(FsError::IoError),
+            count => Ok(count as usize),
+        }
     }
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
-        for &byte in buf {
-            unsafe {
-                crate::drivers::uart::putc(byte);
-                crate::drivers::console::print_char(byte as char);
-            }
+        // SAFETY: called from system call context with IRQs masked.
+        match unsafe { crate::drivers::tty::tty_write(buf) } {
+            -4 => Err(FsError::Interrupted),
+            count => Ok(count as usize),
         }
-        Ok(buf.len())
     }
     fn truncate(&self, _size: u64) -> Result<(), FsError> { Ok(()) }
 

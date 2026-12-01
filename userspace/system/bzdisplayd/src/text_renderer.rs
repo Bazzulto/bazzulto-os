@@ -4,8 +4,8 @@
 //! # Separation of concerns
 //!
 //!   FontManager   → rasterizes fonts → produces coverage bitmaps
-//!   TextRenderer  → keeps the grid of cells, places bitmaps on screen,
-//!                   tracks the cursor, the alternate screen and scrollback
+//!   TextRenderer  → keeps the grid of cells, the cursor, the alternate
+//!                   screen and scrollback, and brings the pixels up to date
 //!   FramebufferSurface → writes pixels to the framebuffer
 //!
 //! The display driver never sees character data — only bitmaps.
@@ -14,13 +14,40 @@
 //!
 //! The screen is `rows × columns` cells of `cell_width × line_height`
 //! pixels, starting `margin_left`/`margin_top` pixels from the corner. Each
-//! `Cell` remembers its character and how it was drawn (colors, bold), so
-//! any cell can be painted again exactly: under the blinking cursor, when
-//! the alternate screen is left, and when the view moves through the
-//! scrollback. The cursor is a (row, column) position; column `columns`
-//! (one past the last) is the "deferred wrap" state described in
-//! `draw_char`.
+//! `Cell` remembers its character and how it is drawn (colors, bold). The
+//! cursor is a (row, column) position; column `columns` (one past the last)
+//! is the "deferred wrap" state described in `draw_char`.
+//!
+//! # Drawing is deferred
+//!
+//! The operations (`draw_str`, `newline`, `clear_screen`, the alternate
+//! screen, the scrollback view...) change only the cells. The pixels are
+//! brought up to date by `flush`, which `render_loop` calls once it has
+//! drawn everything that was waiting in the pipes:
+//!
+//! ```text
+//!   bytes ──> draw_str / newline / erase ... ──> screen (cells)
+//!                                                   │
+//!   flush:  for each cell on view, cursor applied ──┤
+//!           shown[i] == wanted?  skip               │
+//!           otherwise  blit its image  ─────────────┴──> framebuffer
+//! ```
+//!
+//! `shown` records what each cell position shows on the framebuffer right
+//! now, so `flush` paints only the cells that changed. A screen of output
+//! that scrolled is moved with one pixel copy (`pending_scroll`), not
+//! painted again. Leaving the alternate screen or paging through the
+//! scrollback repaints only the cells that differ, and a `cat` of a big
+//! file scrolls once per batch instead of once per line.
+//!
+//! Each cell is painted by copying its image, rendered once per (character,
+//! bold, foreground, background) and kept in `cell_images`: the glyph
+//! coverage blended between the two colors and packed in the framebuffer's
+//! pixel format. Painting a cell is `line_height` row copies; no color is
+//! blended or packed per pixel once the image exists.
 
+use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 use bazzulto_display::font_manager::{FontId, FontManager, FontStyle, FontVariant, FontWeight};
 use crate::framebuffer::FramebufferSurface;
@@ -51,6 +78,17 @@ const SCREEN_MAX_ROWS: u32 = 128;
 /// Font family of the console text (`/system/fonts/JetBrainsMono/`).
 pub const FONT_FAMILY: &str = "JetBrainsMono";
 
+/// Cell images kept at most. A full cache is emptied and fills again with
+/// what is on screen (some 500 bytes an image at 32 bpp, 2 MiB in all).
+/// ponytail: emptying the whole cache is the simplest eviction; a screen
+/// with more than this many different (character, colors) cells would
+/// render images on every flush. Switch to LRU if that ever shows.
+const CELL_IMAGE_CAPACITY: usize = 4096;
+
+/// What a cell image is rendered from: character, bold, foreground and
+/// background as 0xRRGGBB.
+type CellImageKey = (char, bool, u32, u32);
+
 pub struct TextRenderer {
     rows: u32,
     columns: u32,
@@ -78,6 +116,8 @@ pub struct TextRenderer {
     pen_foreground: Color,
     pen_background: Color,
     pen_bold: bool,
+    /// The background erased cells take (`sgr::Attributes::erase_background`).
+    pen_erase_background: Color,
     /// The cells, row by row: cell (r, c) is `screen[r * columns + c]`.
     screen: Vec<Cell>,
     /// The main screen, kept while a full-screen program draws on the
@@ -89,6 +129,16 @@ pub struct TextRenderer {
     /// How many lines the view is moved back into the scrollback; 0 shows
     /// the live screen.
     view_offset: usize,
+    /// What each cell position shows on the framebuffer, as painted (the
+    /// cursor's colors swapped); `None` when it is not known, which makes
+    /// `flush` paint it.
+    shown: Vec<Option<Cell>>,
+    /// Lines the live screen scrolled since the last `flush`, which moves
+    /// the pixels by as much before it compares cells. Only a shortcut:
+    /// setting it to 0 makes `flush` paint the changed cells instead.
+    pending_scroll: u32,
+    /// Rendered cells (module comment), keyed by `CellImageKey`.
+    cell_images: BTreeMap<CellImageKey, Vec<u8>>,
 }
 
 /// What `ESC[?1049h` saves and `ESC[?1049l` puts back: the cells and the
@@ -121,8 +171,7 @@ impl TextRenderer {
             .max(1);
         let rows = (surface.height.saturating_sub(margin_top) / line_height).clamp(1, SCREEN_MAX_ROWS);
         let columns = (surface.width.saturating_sub(margin_left) / cell_width).clamp(1, SCREEN_MAX_COLS);
-        let mut screen = Vec::new();
-        screen.resize((rows * columns) as usize, BLANK);
+        let cells = (rows * columns) as usize;
         TextRenderer {
             rows,
             columns,
@@ -138,10 +187,14 @@ impl TextRenderer {
             pen_foreground: DEFAULT_FOREGROUND,
             pen_background: DEFAULT_BACKGROUND,
             pen_bold: false,
-            screen,
+            pen_erase_background: DEFAULT_BACKGROUND,
+            screen: vec![BLANK; cells],
             saved_screen: None,
             scrollback: Scrollback::for_screens(scrollback_screens, rows as usize, columns as usize, BLANK),
             view_offset: 0,
+            shown: vec![None; cells],
+            pending_scroll: 0,
+            cell_images: BTreeMap::new(),
         }
     }
 
@@ -150,11 +203,13 @@ impl TextRenderer {
         (self.rows, self.columns)
     }
 
-    /// Colors and weight of the characters drawn from now on.
-    pub fn set_pen(&mut self, foreground: Color, background: Color, bold: bool) {
+    /// Colors and weight of the characters drawn from now on, and the
+    /// background of the cells erased from now on.
+    pub fn set_pen(&mut self, foreground: Color, background: Color, bold: bool, erase_background: Color) {
         self.pen_foreground = foreground;
         self.pen_background = background;
         self.pen_bold = bold;
+        self.pen_erase_background = erase_background;
     }
 
     /// Move the cursor to a zero-based (row, col), clamped to the grid.
@@ -167,12 +222,12 @@ impl TextRenderer {
     ///
     /// Handles `\n` as newline + carriage return and `\x08` as backspace.
     /// Wraps at the right edge of the grid.
-    pub fn draw_str(&mut self, text: &str, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+    pub fn draw_str(&mut self, text: &str) {
         for character in text.chars() {
             match character {
-                '\n' => self.newline(surface),
-                '\x08' => self.backspace(font_manager, surface),
-                _ => self.draw_char(character, font_manager, surface),
+                '\n' => self.newline(),
+                '\x08' => self.backspace(),
+                _ => self.draw_char(character),
             }
         }
     }
@@ -183,52 +238,33 @@ impl TextRenderer {
     /// echoes `\x08 \x08` (BS SPACE BS) for each erased character: the first
     /// BS moves the cursor back, the SPACE overwrites with background, the
     /// second BS repositions ready for new input.
-    pub fn backspace(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+    pub fn backspace(&mut self) {
         if self.cursor_col == 0 {
             return; // already at left margin — nothing to erase
         }
         self.cursor_col = self.cursor_col.min(self.columns) - 1;
         let index = self.cell_index(self.cursor_row, self.cursor_col);
-        self.screen[index] = BLANK;
-        self.paint_cell(self.cursor_row, self.cursor_col, BLANK, false, font_manager, surface);
-    }
-
-    /// Draw a block cursor: the cell under it with its colors swapped, as
-    /// the macOS Terminal does. Nothing while the view is in the scrollback.
-    pub fn draw_cursor(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
-        if self.view_offset == 0 {
-            let (row, col) = self.cursor_cell();
-            let cell = self.screen[self.cell_index(row, col)];
-            self.paint_cell(row, col, cell, true, font_manager, surface);
-        }
-    }
-
-    /// Erase the block cursor by painting the cell under it normally.
-    pub fn erase_cursor(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
-        if self.view_offset == 0 {
-            let (row, col) = self.cursor_cell();
-            let cell = self.screen[self.cell_index(row, col)];
-            self.paint_cell(row, col, cell, false, font_manager, surface);
-        }
+        self.screen[index] = self.erased_cell();
     }
 
     /// Clear the entire screen and reset the cursor to the home position.
     ///
     /// Called when the ANSI escape sequence `ESC[2J` is received. The
-    /// cleared lines do not go to the scrollback (as in xterm).
-    pub fn clear_screen(&mut self, surface: &mut FramebufferSurface) {
-        surface.fill_rect(0, 0, surface.width, surface.height,
-            DEFAULT_BACKGROUND.r, DEFAULT_BACKGROUND.g, DEFAULT_BACKGROUND.b);
+    /// cleared lines do not go to the scrollback (as in xterm). The cells
+    /// take the current background (BCE, `erased_cell`).
+    pub fn clear_screen(&mut self) {
         self.cursor_row = 0;
         self.cursor_col = 0;
-        self.screen.fill(BLANK);
+        let erased = self.erased_cell();
+        self.screen.fill(erased);
+        self.pending_scroll = 0;
     }
 
     /// `ESC[?1049h`: save the main screen and cursor, then show a blank
     /// alternate screen. A full-screen program (`edit`, `less`) draws there,
     /// so the shell's screen survives it. A second `h` saves nothing: the
     /// main screen is already put away.
-    pub fn enter_alternate_screen(&mut self, surface: &mut FramebufferSurface) {
+    pub fn enter_alternate_screen(&mut self) {
         if self.saved_screen.is_some() {
             return;
         }
@@ -237,30 +273,30 @@ impl TextRenderer {
             cursor_row: self.cursor_row,
             cursor_col: self.cursor_col,
         });
-        self.clear_screen(surface);
+        self.clear_screen();
     }
 
     /// `ESC[?1049l`: put back the main screen saved by
-    /// `enter_alternate_screen` and repaint it, with the cursor where it was.
-    /// Without a saved screen it does nothing, like xterm.
-    pub fn leave_alternate_screen(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+    /// `enter_alternate_screen`, with the cursor where it was. Without a
+    /// saved screen it does nothing, like xterm. The next `flush` paints
+    /// the cells that differ from the alternate screen.
+    pub fn leave_alternate_screen(&mut self) {
         let Some(saved) = self.saved_screen.take() else { return };
         self.screen = saved.cells;
         self.cursor_row = saved.cursor_row;
         self.cursor_col = saved.cursor_col;
-        self.repaint(font_manager, surface);
+        self.pending_scroll = 0;
     }
 
-    /// Erase from the cursor to the end of the current line.
+    /// Erase from the cursor to the end of the current line, in the
+    /// current background (BCE).
     ///
     /// Called when the ANSI escape sequence `ESC[K` is received.
-    pub fn erase_to_end_of_line(&mut self, surface: &mut FramebufferSurface) {
+    pub fn erase_to_end_of_line(&mut self) {
         let start = self.cell_index(self.cursor_row, 0) + self.cursor_col.min(self.columns) as usize;
         let end = self.cell_index(self.cursor_row, 0) + self.columns as usize;
-        self.screen[start..end].fill(BLANK);
-        let x = self.cell_x(self.cursor_col);
-        surface.fill_rect(x, self.cell_y(self.cursor_row), surface.width.saturating_sub(x), self.line_height,
-            DEFAULT_BACKGROUND.r, DEFAULT_BACKGROUND.g, DEFAULT_BACKGROUND.b);
+        let erased = self.erased_cell();
+        self.screen[start..end].fill(erased);
     }
 
     /// Move the cursor forward (right) by `count` cells, to the last
@@ -280,8 +316,9 @@ impl TextRenderer {
     /// top margin, and scrolling moves exactly that area, so the pixels left
     /// below the last row (height not a multiple of the cell) stay blank.
     /// On the main screen the row that leaves the top goes to the
-    /// scrollback; the alternate screen has none (as in xterm).
-    pub fn newline(&mut self, surface: &mut FramebufferSurface) {
+    /// scrollback; the alternate screen has none (as in xterm). The row
+    /// that comes in at the bottom takes the current background (BCE).
+    pub fn newline(&mut self) {
         self.cursor_col = 0;
         if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
@@ -290,65 +327,85 @@ impl TextRenderer {
         if self.saved_screen.is_none() {
             self.scrollback.push(&self.screen[..self.columns as usize]);
         }
-        surface.scroll_up(self.margin_top, self.rows * self.line_height, self.line_height);
         self.screen.copy_within(self.columns as usize.., 0);
         let last_row = self.cell_index(self.rows - 1, 0);
-        self.screen[last_row..].fill(BLANK);
+        let erased = self.erased_cell();
+        self.screen[last_row..].fill(erased);
+        self.pending_scroll = self.pending_scroll.saturating_add(1);
     }
 
     // -----------------------------------------------------------------------
     // Scrollback view
     // -----------------------------------------------------------------------
 
-    /// True when the live screen is shown (not the scrollback).
-    pub fn is_live(&self) -> bool {
-        self.view_offset == 0
-    }
-
     /// Shift-PgUp: show one screen further back. Nothing on the alternate
     /// screen, which has no scrollback.
-    pub fn page_up(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+    pub fn page_up(&mut self) {
         let offset = (self.view_offset + self.rows as usize).min(self.scrollback.len());
-        self.move_view(offset, font_manager, surface);
+        self.move_view(offset);
     }
 
     /// Shift-PgDn: show one screen further forward, at most the live screen.
-    pub fn page_down(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+    pub fn page_down(&mut self) {
         let offset = self.view_offset.saturating_sub(self.rows as usize);
-        self.move_view(offset, font_manager, surface);
+        self.move_view(offset);
     }
 
     /// Show the live screen again (any other key, or new output).
-    pub fn return_to_live(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
-        self.move_view(0, font_manager, surface);
+    pub fn return_to_live(&mut self) {
+        self.move_view(0);
     }
 
-    fn move_view(&mut self, offset: usize, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+    fn move_view(&mut self, offset: usize) {
         if self.saved_screen.is_some() || offset == self.view_offset {
             return;
         }
         self.view_offset = offset;
-        self.repaint(font_manager, surface);
+        self.pending_scroll = 0;
     }
 
-    /// Paint every row of the view from the cells. With the view moved
-    /// back by `view_offset` lines, the top `view_offset` rows come from the
-    /// scrollback (the newest line just above the live screen's first row)
-    /// and the live screen fills the rest. Cells are painted row by row,
-    /// left to right, the order in which `draw_char` first drew them, so
-    /// the pixels come back the same.
-    fn repaint(&mut self, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
-        surface.fill_rect(0, 0, surface.width, surface.height,
-            DEFAULT_BACKGROUND.r, DEFAULT_BACKGROUND.g, DEFAULT_BACKGROUND.b);
+    // -----------------------------------------------------------------------
+    // Bringing the pixels up to date
+    // -----------------------------------------------------------------------
+
+    /// Paint every cell of the view that differs from what the framebuffer
+    /// shows (`shown`), with the cursor drawn when `show_cursor` (a block:
+    /// the cell under it with its colors swapped, as the macOS Terminal
+    /// does; never while the view is in the scrollback).
+    ///
+    /// The view: with the view moved back by `view_offset` lines, the top
+    /// `view_offset` rows come from the scrollback (the newest line just
+    /// above the live screen's first row) and the live screen fills the
+    /// rest.
+    pub fn flush(&mut self, show_cursor: bool, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+        let columns = self.columns as usize;
+        if self.pending_scroll > 0 {
+            // The rows that are still on screen move up with one copy; the
+            // rows they leave behind are unknown and get painted below.
+            let lines = self.pending_scroll.min(self.rows);
+            surface.scroll_up(self.margin_top, self.rows * self.line_height, lines * self.line_height);
+            self.shown.copy_within(lines as usize * columns.., 0);
+            let vacated = (self.rows - lines) as usize * columns;
+            self.shown[vacated..].fill(None);
+            self.pending_scroll = 0;
+        }
         let offset = self.view_offset;
+        let cursor = if show_cursor && offset == 0 { Some(self.cursor_cell()) } else { None };
         for row in 0..self.rows {
             for col in 0..self.columns {
-                let cell = if (row as usize) < offset {
+                let mut cell = if (row as usize) < offset {
                     self.scrollback.line(offset - 1 - row as usize).map_or(BLANK, |line| line[col as usize])
                 } else {
                     self.screen[self.cell_index(row - offset as u32, col)]
                 };
-                self.paint_cell(row, col, cell, false, font_manager, surface);
+                if cursor == Some((row, col)) {
+                    core::mem::swap(&mut cell.foreground, &mut cell.background);
+                }
+                let index = self.cell_index(row, col);
+                if self.shown[index] != Some(cell) {
+                    self.paint_cell(row, col, cell, font_manager, surface);
+                    self.shown[index] = Some(cell);
+                }
             }
         }
     }
@@ -375,12 +432,19 @@ impl TextRenderer {
         (self.cursor_row, self.cursor_col.min(self.columns - 1))
     }
 
-    fn draw_char(&mut self, character: char, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+    /// What an erased cell becomes: a space in the current background, as
+    /// xterm's background color erase (BCE) does. The foreground is the
+    /// terminal's, so the cursor on an erased cell is a white block.
+    fn erased_cell(&self) -> Cell {
+        Cell { background: self.pen_erase_background, ..BLANK }
+    }
+
+    fn draw_char(&mut self, character: char) {
         // Deferred wrap (as on a VT100): a character written in the last
         // column leaves the cursor past it, so a full last row does not
         // scroll; the next character wraps first.
         if self.cursor_col >= self.columns {
-            self.newline(surface);
+            self.newline();
         }
         let cell = Cell {
             character,
@@ -390,45 +454,62 @@ impl TextRenderer {
         };
         let index = self.cell_index(self.cursor_row, self.cursor_col);
         self.screen[index] = cell;
-        self.paint_cell(self.cursor_row, self.cursor_col, cell, false, font_manager, surface);
         self.cursor_col += 1;
     }
 
-    /// Paint `cell` at screen position (row, col), colors swapped when
-    /// `inverted` (the cursor). The glyph bitmap does not cover the whole
-    /// cell: the cell is filled with the background first so nothing of the
-    /// previous character survives.
-    fn paint_cell(
-        &mut self,
-        row: u32,
-        col: u32,
-        cell: Cell,
-        inverted: bool,
-        font_manager: &mut FontManager,
-        surface: &mut FramebufferSurface,
-    ) {
-        let (foreground, background) = if inverted {
-            (cell.background, cell.foreground)
-        } else {
-            (cell.foreground, cell.background)
-        };
+    /// Paint `cell` at screen position (row, col) by copying its image.
+    fn paint_cell(&mut self, row: u32, col: u32, cell: Cell, font_manager: &mut FontManager, surface: &mut FramebufferSurface) {
+        let key = (cell.character, cell.bold, rgb(cell.foreground), rgb(cell.background));
+        if !self.cell_images.contains_key(&key) {
+            if self.cell_images.len() >= CELL_IMAGE_CAPACITY {
+                self.cell_images.clear();
+            }
+            let image = self.render_cell(cell, font_manager, surface);
+            self.cell_images.insert(key, image);
+        }
         let (x, y) = (self.cell_x(col), self.cell_y(row));
-        surface.fill_rect(x, y, self.cell_width, self.line_height, background.r, background.g, background.b);
+        surface.blit(x, y, self.cell_width, self.line_height, &self.cell_images[&key]);
+    }
+
+    /// The pixels of one cell, packed for the framebuffer: the background,
+    /// with the glyph's coverage blended over it in the foreground color.
+    /// The glyph is cut to the cell, so a cell never draws on its
+    /// neighbours and painting cells in any order gives the same pixels.
+    fn render_cell(&mut self, cell: Cell, font_manager: &mut FontManager, surface: &FramebufferSurface) -> Vec<u8> {
+        let format = *surface.format();
+        let bytes_per_pixel = format.bytes_per_pixel;
+        let (width, height) = (self.cell_width as i32, self.line_height as i32);
+        let background = format.pack(cell.background.r, cell.background.g, cell.background.b);
+        let mut image = vec![0u8; (width * height) as usize * bytes_per_pixel];
+        for pixel in image.chunks_exact_mut(bytes_per_pixel) {
+            format.store(pixel, background);
+        }
         if cell.character == ' ' {
-            return;
+            return image;
         }
         let font = if cell.bold { self.bold_font(font_manager) } else { self.regular_font };
-        let ascender = font_manager.ascender_pixels(font, self.point_size);
-        if let Some(bitmap) = font_manager.rasterize(font, cell.character, self.point_size) {
-            let glyph_x = (x as i32 + bitmap.x_offset).max(0) as u32;
-            let glyph_top = (y as i32 + ascender as i32 - bitmap.y_offset - bitmap.height as i32 + 1).max(0) as u32;
-            surface.draw_bitmap(
-                glyph_x, glyph_top,
-                &bitmap.coverage, bitmap.width, bitmap.height,
-                foreground.r, foreground.g, foreground.b,
-                background.r, background.g, background.b,
-            );
+        let ascender = font_manager.ascender_pixels(font, self.point_size) as i32;
+        let Some(bitmap) = font_manager.rasterize(font, cell.character, self.point_size) else { return image };
+        // Where the bitmap's top-left corner falls inside the cell.
+        let left = bitmap.x_offset;
+        let top = ascender - bitmap.y_offset - bitmap.height as i32 + 1;
+        for bitmap_row in 0..bitmap.height as i32 {
+            let y = top + bitmap_row;
+            if y < 0 || y >= height {
+                continue;
+            }
+            for bitmap_col in 0..bitmap.width as i32 {
+                let x = left + bitmap_col;
+                let coverage = bitmap.coverage[(bitmap_row * bitmap.width as i32 + bitmap_col) as usize];
+                if x < 0 || x >= width || coverage == 0 {
+                    continue;
+                }
+                let color = blend(coverage, cell.foreground, cell.background);
+                let start = (y * width + x) as usize * bytes_per_pixel;
+                format.store(&mut image[start..start + bytes_per_pixel], format.pack(color.r, color.g, color.b));
+            }
         }
+        image
     }
 
     /// The bold face, loaded on first use; the regular face if there is
@@ -439,5 +520,39 @@ impl TextRenderer {
         *self.bold_font.get_or_insert_with(|| {
             font_manager.load_font(FONT_FAMILY, FontVariant { weight: FontWeight::Bold, style: FontStyle::Normal }).ok()
         }).as_ref().unwrap_or(&regular)
+    }
+}
+
+fn rgb(color: Color) -> u32 {
+    (color.r as u32) << 16 | (color.g as u32) << 8 | color.b as u32
+}
+
+// ---------------------------------------------------------------------------
+// Alpha blending (coverage × foreground + (1−coverage) × background)
+// ---------------------------------------------------------------------------
+
+/// Blend: `sharpened_coverage/255 × fg + (1 − sharpened_coverage/255) × bg`.
+///
+/// fontdue outputs linear greyscale coverage (0=transparent, 255=opaque).
+/// On a low-DPI framebuffer the mid-grey anti-alias pixels look blurry, so we
+/// apply a "screen"-mode sharpening curve before blending:
+///
+///   sharpened = 2c − c²/255     (equivalent to 1 − (1−c)²)
+///
+/// This maps:  0→0, 64→112, 128→192, 192→240, 255→255
+/// Mid-grey values are pushed toward white, tightening the glyph edge and
+/// reducing the blurry halo without eliminating anti-aliasing entirely.
+///
+/// Uses integer arithmetic only — no floating-point. Runs only when a cell
+/// image is rendered, never when one is painted.
+fn blend(coverage: u8, foreground: Color, background: Color) -> Color {
+    let c = coverage as u32;
+    let alpha = ((2 * c * 255 - c * c) / 255).min(255);
+    let inverse = 255 - alpha;
+    let mix = |f: u8, b: u8| ((f as u32 * alpha + b as u32 * inverse) / 255) as u8;
+    Color {
+        r: mix(foreground.r, background.r),
+        g: mix(foreground.g, background.g),
+        b: mix(foreground.b, background.b),
     }
 }
