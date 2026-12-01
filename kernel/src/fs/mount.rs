@@ -431,6 +431,21 @@ where
     with_vfs(|table| table.for_each_mount(callback));
 }
 
+/// Flush every mounted file system: `fsync` on the root of each mount, which
+/// for a file system that keeps changes in memory (Btrfs) commits the whole
+/// volume. Used by sync(2) and before the machine powers off or reboots.
+/// The roots are collected first so no flush runs under the mount table lock.
+///
+/// # Safety
+/// Must be called with IRQs disabled.
+pub unsafe fn vfs_sync_all() {
+    let mut roots: Vec<Arc<dyn Inode>> = Vec::new();
+    vfs_for_each_mount(|_, _, _, root| roots.push(Arc::clone(root)));
+    for root in roots {
+        let _ = root.fsync();
+    }
+}
+
 /// Resolve an absolute path to its canonical path and inode, following a
 /// final symbolic link. `chdir` stores that path as the working directory,
 /// and `open` remembers it for a directory (`fchdir`).

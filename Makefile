@@ -107,6 +107,7 @@ DISK_FILES := \
 	tests/libc/test_ipcintr:/data/test/test_ipcintr \
 	tests/libc/test_bpmnotty:/data/test/test_bpmnotty \
 	tests/libc/test_special:/data/test/test_special \
+	tests/libc/test_sync:/data/test/test_sync \
 	tests/dynlink/test_dynamic:/data/test/test_dynamic \
 	tests/dynlink/test_dynprocess:/data/test/test_dynprocess \
 	tests/dynlink/test_bsl:/data/test/test_bsl \

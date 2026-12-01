@@ -6,6 +6,7 @@
 //   meminfo               — system memory statistics.
 //   cpuinfo               — CPU description from MIDR_EL1.
 //   uptime                — seconds since boot.
+//   btrfs                 — per Btrfs volume: commit= interval, commits, dirty.
 
 extern crate alloc;
 
@@ -44,6 +45,7 @@ pub fn procfs_open(path: &str) -> Option<ProcSnapshot> {
         "cpuinfo" => return procfs_cpuinfo(),
         "uptime"  => return procfs_uptime(),
         "kstack"  => return procfs_kstack(),
+        "btrfs"   => return procfs_btrfs(),
         _ => {}
     }
 
@@ -150,6 +152,17 @@ fn procfs_meminfo() -> Option<ProcSnapshot> {
         free_kb,
     );
     Some(ProcSnapshot { data: text.into_bytes(), position: 0 })
+}
+
+// ---------------------------------------------------------------------------
+// /proc/btrfs
+// ---------------------------------------------------------------------------
+
+/// One line per mounted Btrfs volume, e.g. `BAZZULTO commit=5 commits=3 dirty=0`:
+/// the `commit=` interval in seconds, superblock commits since mount, and
+/// whether changes are waiting in memory for the next commit.
+fn procfs_btrfs() -> Option<ProcSnapshot> {
+    Some(ProcSnapshot { data: crate::fs::btrfs::proc_status().into_bytes(), position: 0 })
 }
 
 // ---------------------------------------------------------------------------
@@ -330,6 +343,7 @@ impl Inode for ProcfsRootInode {
             "cpuinfo" => procfs_cpuinfo(),
             "uptime"  => procfs_uptime(),
             "kstack"  => procfs_kstack(),
+            "btrfs"   => procfs_btrfs(),
             _ => None,
         };
         if let Some(snap) = snapshot {

@@ -18,7 +18,7 @@ What counts as debt, and how to add an item: [README](README.md).
 - Where: Btrfs read path, `kernel/src/fs/btrfs/ops.rs` `read_file`.
 - Limitation: behaves like `noatime`.
 - Impact: tools that look at access times (`find -atime`) see creation or last-write times.
-- Fix: `relatime` semantics, batched with the write cache (bz-5d3) so reads do not commit.
+- Fix: `relatime` semantics; with the write cache an atime update is an in-memory change committed with the others, not a disk write per read.
 - Issue: none yet.
 
 ### `access()` ignores the requested mode
@@ -36,14 +36,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Impact: `openat`-based code (musl `fstatat(fd, "", AT_EMPTY_PATH)`, `nftw`, `find` implementations) misbehaves.
 - Fix: put a relative path after the canonical path the `dirfd` descriptor keeps (`InoFile::directory_path`, as `fchdir` does) and resolve that; a walk from the inode would not enter mounts.
 - Issue: bz-65y.
-
-### There is no `sync` system call
-
-- Where: `userspace/programs/coreutils/src/bin/sync.rs` (calls `raw_fsync` on each mount root).
-- Limitation: `sync` is emulated with one `fsync` per mount.
-- Impact: works only because every Btrfs operation already commits; it will stop being enough with a write cache (bz-5d3).
-- Fix: a `sync` system call that flushes every mounted volume.
-- Issue: none yet.
 
 ### `chmod` and `chown` are no-ops off Btrfs
 
@@ -127,13 +119,13 @@ What counts as debt, and how to add an item: [README](README.md).
 - Fix: a deferred-work queue that runs the cleanup outside the drop path.
 - Issue: none yet.
 
-### One superblock commit per operation, I/O under the volume lock
+### Disk I/O under the volume lock
 
-- Where: `kernel/src/fs/btrfs/tree.rs` `apply`; `fs/btrfs/write.rs` `commit_superblock`.
-- Limitation: there is no write cache; every operation commits the superblock, and disk I/O happens with the volume spinlock held.
-- Impact: slow writes; other processes spin while one does I/O.
-- Fix: batch commits (periodic, or on `fsync`/`sync`) and drop the spinlock around I/O, keeping crash consistency.
-- Issue: bz-5d3.
+- Where: `kernel/src/fs/btrfs/tree.rs` `commit`; `fs/btrfs/ops.rs` `store_piece` (data blocks).
+- Limitation: data writes and the whole commit (every dirty node, then the superblock) run with the volume spinlock held.
+- Impact: other processes that touch the volume spin while one writes data or commits.
+- Fix: snapshot the dirty nodes and the new superblock under the lock, write them without it, and make a second commit wait for the first.
+- Issue: bz-3x0.
 
 ### Checksums are not verified on read; item offsets may differ from Linux
 

@@ -356,6 +356,8 @@ pub(super) unsafe fn sys_alarm(seconds: u64) -> i64 {
 /// # Safety
 /// Terminates all execution unconditionally.
 pub(super) unsafe fn sys_machine_reboot() -> i64 {
+    // Changes the file systems keep in memory reach the disk first.
+    crate::fs::vfs_sync_all();
     // PSCI_SYSTEM_RESET = 0x84000009 (SMC32 calling convention, function ID).
     // x0 = function ID; HVC #0.
     // MOVZ x0, #0x0009          → x0[15:0]  = 0x0009
@@ -378,6 +380,7 @@ pub(super) unsafe fn sys_machine_reboot() -> i64 {
 /// # Safety
 /// Terminates all execution unconditionally.
 pub(super) unsafe fn sys_machine_poweroff() -> i64 {
+    crate::fs::vfs_sync_all();
     // PSCI_SYSTEM_OFF = 0x84000008.
     // MOVZ x0, #0x0008          → x0[15:0]  = 0x0008
     // MOVK x0, #0x8400, lsl #16 → x0[31:16] = 0x8400  → x0 = 0x84000008

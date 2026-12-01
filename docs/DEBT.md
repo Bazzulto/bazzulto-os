@@ -128,7 +128,6 @@ pasar sus buffers al heap.
   número de extents).
 - Los nodos nunca se fusionan al vaciarse, y el árbol no reduce su altura.
 - `rename` son dos o tres transacciones (enlazar, desenlazar), no una.
-- Toda operación hace commit del superbloque: no hay caché de escritura.
 - El I/O se hace con el spinlock del volumen tomado.
 
 ---

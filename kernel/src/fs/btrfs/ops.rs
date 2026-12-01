@@ -541,7 +541,7 @@ impl BtrfsVolume {
                 self.delete_inode(key.offset, &mut changes);
             }
         }
-        self.commit_changes(changes)
+        self.apply_changes(changes)
     }
 
     /// Give an existing inode another name (POSIX link(2)).

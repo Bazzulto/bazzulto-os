@@ -219,6 +219,7 @@ abi_frozen!(BPM_RESPOND      == 169);
 
 abi_frozen!(UTIMENSAT      == 170);
 abi_frozen!(SETHOSTNAME     == 171);
+abi_frozen!(SYNC            == 172);
 
 // Verify the SVC encoding formula produces the correct instruction.
 const _: () = {
@@ -229,9 +230,9 @@ const _: () = {
     }
 };
 
-// Verify slot count covers the highest syscall number (SETHOSTNAME = 171).
+// Verify slot count covers the highest syscall number (SYNC = 172).
 const _: () = {
-    if VDSO_SLOT_COUNT <= 171 {
-        panic!("VDSO_SLOT_COUNT must be > 171 (SETHOSTNAME)");
+    if VDSO_SLOT_COUNT <= 172 {
+        panic!("VDSO_SLOT_COUNT must be > 172 (SYNC)");
     }
 };
