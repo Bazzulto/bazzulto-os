@@ -30,9 +30,10 @@ pub use crate::process::MAX_OPEN_FILE_DESCRIPTORS;
 // FileDescriptor
 // ---------------------------------------------------------------------------
 
-/// The offset of an open file. Descriptors that come from the same `open`
-/// (through `dup` or `fork`) share one, so a child's writes advance the
-/// position its parent continues from (POSIX "open file description").
+/// The offset of an open file. Every descriptor of one open file description
+/// (`dup`, `fork`, SCM_RIGHTS) reaches the same `FileDescriptor` through an
+/// `Arc`, so they all share it (POSIX "open file description"). It is an
+/// atomic so that the I/O path can advance it without any lock held.
 #[derive(Clone)]
 pub struct FileOffset(alloc::sync::Arc<core::sync::atomic::AtomicU64>);
 
@@ -50,14 +51,24 @@ impl FileOffset {
     }
 }
 
-/// A concrete open file.
+/// The canonical path an open directory remembers for `fchdir` and `*at`
+/// calls. Shared by every descriptor of the open directory, and rewritten in
+/// place by `rename` (`systemcalls::vfs::follow_renamed_directories`).
+pub type DirectoryPath = Arc<crate::sync::SpinLock<alloc::string::String>>;
+
+/// An open file description (Linux `struct file`): what `open`, `pipe` or
+/// `socket` creates. The descriptor table holds it through an `Arc`, and so
+/// does every system call that works on it: a call takes its own reference
+/// under the table lock, lets the lock go, and only then does I/O that may
+/// sleep (see `FileDescriptorTable`). Everything here that changes is
+/// therefore reached through `&self` (atomics, the pipe buffer, the inode).
 pub enum FileDescriptor {
     /// A file in the read-only ramfs.
     RamFsFile {
         /// Static byte slice — the file's data.
         data: &'static [u8],
         /// Current byte position within the file.
-        position: usize,
+        position: FileOffset,
     },
     /// One end of a kernel pipe.
     Pipe(PipeHandle),
@@ -79,58 +90,35 @@ pub enum FileDescriptor {
         /// itself: it has no parent pointer, and the walk that found it
         /// knew which mounts it crossed. `rename` keeps it up to date when
         /// the directory or one above it moves
-        /// (`systemcalls::vfs::follow_renamed_directory`), so it follows
+        /// (`systemcalls::vfs::follow_renamed_directories`), so it follows
         /// the directory, not its old name. `None` for everything else.
-        directory_path: Option<alloc::string::String>,
+        directory_path: Option<DirectoryPath>,
     },
 }
 
 impl FileDescriptor {
-    /// Clone this descriptor for use by dup() / fork().
-    ///
-    /// For pipes, increments the appropriate reference count.
-    /// For RamFsFile, the slice pointer is duplicated.
-    pub fn dup(&self) -> Option<FileDescriptor> {
+    /// The remembered path of an open directory (see `InoFile`).
+    pub fn directory_path(&self) -> Option<alloc::string::String> {
         match self {
-            FileDescriptor::RamFsFile { data, position } => {
-                Some(FileDescriptor::RamFsFile { data, position: *position })
-            }
-            FileDescriptor::Pipe(handle) => {
-                let cloned = match handle.end() {
-                    PipeEnd::ReadEnd => PipeHandle::clone_read_end(handle),
-                    PipeEnd::WriteEnd => PipeHandle::clone_write_end(handle),
-                };
-                Some(FileDescriptor::Pipe(cloned))
-            }
-            FileDescriptor::Tty => Some(FileDescriptor::Tty),
-            FileDescriptor::ProcFile(snapshot) => {
-                Some(FileDescriptor::ProcFile(ProcSnapshot {
-                    data: snapshot.data.clone(),
-                    position: snapshot.position,
-                }))
-            }
-            FileDescriptor::InoFile { inode, position, directory_path } => {
-                Some(FileDescriptor::InoFile {
-                    inode: inode.clone(),
-                    position: position.clone(),
-                    directory_path: directory_path.clone(),
-                })
-            }
+            FileDescriptor::InoFile { directory_path: Some(path), .. } => Some(path.lock().clone()),
+            _ => None,
         }
     }
 
     /// Read up to `destination.len()` bytes.
     ///
+    /// May sleep (a pipe, a socket, the disk): call it with no lock held,
+    /// on an `Arc` taken out of the descriptor table.
+    ///
     /// # Safety
-    /// Must be called with IRQs disabled when the descriptor is a Pipe
-    /// (may block via the scheduler).
-    pub unsafe fn read(&mut self, destination: &mut [u8]) -> i64 {
+    /// Must be called from system call context (IRQs masked).
+    pub unsafe fn read(&self, destination: &mut [u8]) -> i64 {
         match self {
             FileDescriptor::RamFsFile { data, position } => {
-                let available = data.len().saturating_sub(*position);
-                let to_read = destination.len().min(available);
-                destination[..to_read].copy_from_slice(&data[*position..*position + to_read]);
-                *position += to_read;
+                let start = (position.get() as usize).min(data.len());
+                let to_read = destination.len().min(data.len() - start);
+                destination[..to_read].copy_from_slice(&data[start..start + to_read]);
+                position.set((start + to_read) as u64);
                 to_read as i64
             }
             FileDescriptor::Pipe(handle) => {
@@ -158,11 +146,11 @@ impl FileDescriptor {
         }
     }
 
-    /// Write `source` bytes.
+    /// Write `source` bytes. May sleep, like `read`.
     ///
     /// # Safety
-    /// Must be called with IRQs disabled when the descriptor is a Pipe.
-    pub unsafe fn write(&mut self, source: &[u8]) -> i64 {
+    /// Must be called from system call context (IRQs masked).
+    pub unsafe fn write(&self, source: &[u8]) -> i64 {
         match self {
             FileDescriptor::RamFsFile { .. } => {
                 -9 // EBADF — read-only file
@@ -201,41 +189,25 @@ impl FileDescriptor {
         }
     }
 
-    /// Seek within the file.  Returns new position or -1 on error.
-    ///
-    /// Only meaningful for RamFsFile; pipes and TTY return -1 (ESPIPE).
-    pub fn seek(&mut self, offset: i64, whence: i32) -> i64 {
-        match self {
-            FileDescriptor::RamFsFile { data, position } => {
-                let file_length = data.len() as i64;
-                let new_position: i64 = match whence {
-                    0 => offset,               // SEEK_SET
-                    1 => *position as i64 + offset, // SEEK_CUR
-                    2 => file_length + offset,  // SEEK_END
-                    _ => return -22,            // EINVAL
-                };
-                if new_position < 0 || new_position > file_length {
-                    return -22; // EINVAL
-                }
-                *position = new_position as usize;
-                new_position as i64
-            }
-            FileDescriptor::InoFile { inode, position, .. } => {
-                let file_size = inode.stat().size as i64;
-                let new_pos: i64 = match whence {
-                    0 => offset,
-                    1 => position.get() as i64 + offset,
-                    2 => file_size + offset,
-                    _ => return -22,
-                };
-                if new_pos < 0 {
-                    return -22;
-                }
-                position.set(new_pos as u64);
-                new_pos
-            }
-            _ => -29, // ESPIPE — not seekable
+    /// Seek within the file. Returns the new position or a negative errno.
+    pub fn seek(&self, offset: i64, whence: i32) -> i64 {
+        let (position, file_length) = match self {
+            FileDescriptor::RamFsFile { data, position } => (position, data.len() as i64),
+            FileDescriptor::ProcFile(snapshot) => (&snapshot.position, snapshot.data.len() as i64),
+            FileDescriptor::InoFile { inode, position, .. } => (position, inode.stat().size as i64),
+            _ => return -29, // ESPIPE — not seekable
+        };
+        let new_position: i64 = match whence {
+            0 => offset,                          // SEEK_SET
+            1 => position.get() as i64 + offset,  // SEEK_CUR
+            2 => file_length + offset,            // SEEK_END
+            _ => return -22,                      // EINVAL
+        };
+        if new_position < 0 {
+            return -22; // EINVAL
         }
+        position.set(new_position as u64);
+        new_position
     }
 }
 
@@ -243,19 +215,26 @@ impl FileDescriptor {
 // FileDescriptorTable
 // ---------------------------------------------------------------------------
 
-/// Per-process file descriptor table.
+/// Per-process file descriptor table: descriptor numbers to open file
+/// descriptions.
 ///
 /// Slot 0 = stdin (TTY), slot 1 = stdout (TTY), slot 2 = stderr (TTY)
 /// by convention.  The table is initialised with TTY descriptors in those
 /// three slots and None in the rest.
 ///
-/// Stored as a heap-allocated Vec of Options to avoid a large fixed-size array
-/// on the kernel stack.
-///
 /// Shared between all threads in a thread group via `Arc<SpinLock<FileDescriptorTable>>`.
 /// POSIX requires all threads in a group to share the same file descriptor table.
+///
+/// Locking rule: the table's spinlock is held only to look up, install or
+/// remove a slot, never across anything that may sleep. A system call that
+/// does I/O takes the `Arc<FileDescriptor>` out with `get_shared` (Linux
+/// `fdget`), drops the lock and then reads or writes. Holding the spinlock
+/// while a pipe or the disk put the task to sleep would leave a sibling
+/// thread spinning on it with IRQs masked, and the single CPU would stop
+/// (bz-7fk). A descriptor closed meanwhile stays alive until that call
+/// drops its reference, as on Linux.
 pub struct FileDescriptorTable {
-    slots: Vec<Option<FileDescriptor>>,
+    slots: Vec<Option<Arc<FileDescriptor>>>,
     /// Bitmask of file descriptors with O_CLOEXEC set (bit N = fd N).
     ///
     /// Stored as 16 × u64 words to cover up to 1024 file descriptors without
@@ -272,9 +251,9 @@ impl FileDescriptorTable {
     /// Create a new table with stdin/stdout/stderr wired to the TTY.
     pub fn new_with_tty() -> Self {
         let mut slots = Vec::with_capacity(8);
-        slots.push(Some(FileDescriptor::Tty)); // fd 0: stdin
-        slots.push(Some(FileDescriptor::Tty)); // fd 1: stdout
-        slots.push(Some(FileDescriptor::Tty)); // fd 2: stderr
+        for _ in 0..3 {
+            slots.push(Some(Arc::new(FileDescriptor::Tty))); // fd 0, 1, 2
+        }
         Self { slots, cloexec_mask: [0u64; 16], nonblock_mask: [0u64; 16] }
     }
 
@@ -283,80 +262,95 @@ impl FileDescriptorTable {
         Self { slots: Vec::new(), cloexec_mask: [0u64; 16], nonblock_mask: [0u64; 16] }
     }
 
-    /// Deep-clone all descriptors for fork().
-    ///
-    /// The child receives an independent copy of the parent's FD table with
-    /// duplicated pipe reference counts.  POSIX fork() semantics.
+    /// The child's table for fork() and spawn: the same open file
+    /// descriptions under the same numbers (POSIX fork: "the child's file
+    /// descriptors refer to the same open file descriptions").
     pub fn clone_for_fork(&self) -> Self {
-        let mut new_slots = Vec::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            new_slots.push(slot.as_ref().and_then(|fd| fd.dup()));
+        Self { slots: self.slots.clone(), cloexec_mask: self.cloexec_mask, nonblock_mask: self.nonblock_mask }
+    }
+
+    /// Close every descriptor marked FD_CLOEXEC, as exec (and spawn, which
+    /// is fork + exec in one call) does. Returns the descriptions taken
+    /// out, for the caller to drop once the table is unlocked.
+    pub fn close_on_exec(&mut self) -> Vec<Arc<FileDescriptor>> {
+        let mut closed = Vec::new();
+        for fd in 0..self.slots.len() {
+            if Self::mask_test(&self.cloexec_mask, fd) {
+                if let Some(description) = self.slots[fd].take() {
+                    closed.push(description);
+                }
+            }
         }
-        Self { slots: new_slots, cloexec_mask: self.cloexec_mask, nonblock_mask: self.nonblock_mask  }
+        self.cloexec_mask = [0u64; 16];
+        closed
     }
 
     /// Allocate the lowest free file descriptor and install `descriptor`.
     ///
     /// Returns the new file descriptor number or -1 if the table is full.
     pub fn install(&mut self, descriptor: FileDescriptor) -> i32 {
-        // Search for an existing None slot first.
-        for (index, slot) in self.slots.iter_mut().enumerate() {
-            if slot.is_none() {
-                *slot = Some(descriptor);
-                return index as i32;
-            }
-        }
-        // No free slot found; grow the table if under the limit.
-        if self.slots.len() >= MAX_OPEN_FILE_DESCRIPTORS {
-            return -1;
-        }
-        let fd = self.slots.len() as i32;
-        self.slots.push(Some(descriptor));
-        fd
+        self.install_shared(Arc::new(descriptor))
     }
 
-    /// Install `descriptor` at a specific file descriptor number.
-    ///
-    /// If a descriptor is already present at `fd`, it is closed first.
-    /// Returns `fd` on success or -1 if `fd` is out of range.
-    pub fn install_at(&mut self, fd: usize, descriptor: FileDescriptor) -> i32 {
+    /// `install` for an open file description that is already shared
+    /// (SCM_RIGHTS hands one over from another process).
+    pub fn install_shared(&mut self, description: Arc<FileDescriptor>) -> i32 {
+        match self.slots.iter().position(Option::is_none) {
+            Some(index) => self.install_at(index, description),
+            None => self.install_at(self.slots.len(), description),
+        }
+    }
+
+    /// Install `description` at a specific file descriptor number, replacing
+    /// (closing) what was there. Returns `fd`, or -1 if `fd` is out of range.
+    /// The flags of `fd` are cleared: a new descriptor has neither
+    /// FD_CLOEXEC nor O_NONBLOCK until its caller sets them.
+    pub fn install_at(&mut self, fd: usize, description: Arc<FileDescriptor>) -> i32 {
         if fd >= MAX_OPEN_FILE_DESCRIPTORS {
             return -1;
         }
-        // Grow the table if needed.
         while self.slots.len() <= fd {
             self.slots.push(None);
         }
-        self.slots[fd] = Some(descriptor);
+        self.slots[fd] = Some(description);
+        Self::mask_clear(&mut self.cloexec_mask, fd);
+        Self::mask_clear(&mut self.nonblock_mask, fd);
         fd as i32
     }
 
     /// Get a shared reference to the descriptor at `fd`, or `None` if closed/out of range.
+    /// The reference lives only as long as the lock: for I/O use `get_shared`.
     pub fn get(&self, fd: usize) -> Option<&FileDescriptor> {
-        self.slots.get(fd)?.as_ref()
+        self.slots.get(fd)?.as_deref()
+    }
+
+    /// Take a reference to the open file description at `fd`, to use after
+    /// the table lock is released (Linux `fdget`).
+    pub fn get_shared(&self, fd: usize) -> Option<Arc<FileDescriptor>> {
+        self.slots.get(fd)?.clone()
     }
 
     /// Call `update` on the remembered path of every open directory
     /// (`InoFile::directory_path`); `rename` uses it to keep them current.
-    pub fn for_each_directory_path(&mut self, mut update: impl FnMut(&mut alloc::string::String)) {
-        for slot in self.slots.iter_mut() {
-            if let Some(FileDescriptor::InoFile { directory_path: Some(path), .. }) = slot {
+    /// A description reached through several descriptors is passed once per
+    /// descriptor: the caller skips the ones it has seen.
+    pub fn for_each_directory_path(&self, mut update: impl FnMut(&DirectoryPath)) {
+        for slot in self.slots.iter().flatten() {
+            if let FileDescriptor::InoFile { directory_path: Some(path), .. } = &**slot {
                 update(path);
             }
         }
     }
 
-    /// Close the file descriptor `fd`, dropping the descriptor.
-    ///
-    /// Returns true if closed, false if fd was already None or out of range.
-    pub fn close(&mut self, fd: usize) -> bool {
-        match self.slots.get_mut(fd) {
-            Some(slot) if slot.is_some() => {
-                *slot = None;
-                true
-            }
-            _ => false,
-        }
+    /// Close the file descriptor `fd`. Returns the description it named, or
+    /// `None` if `fd` was not open. The caller drops it after unlocking the
+    /// table: dropping the last reference closes the file, which may wake
+    /// other tasks (a pipe's reader sees end of file).
+    pub fn close(&mut self, fd: usize) -> Option<Arc<FileDescriptor>> {
+        let description = self.slots.get_mut(fd)?.take()?;
+        Self::mask_clear(&mut self.cloexec_mask, fd);
+        Self::mask_clear(&mut self.nonblock_mask, fd);
+        Some(description)
     }
 
     /// Return the word index and bit mask for `fd` within a 1024-bit mask array.
@@ -387,50 +381,40 @@ impl FileDescriptorTable {
     /// Test a flag bit for `fd` in `mask`.
     #[inline]
     pub fn mask_test(mask: &[u64; 16], fd: usize) -> bool {
+        if fd >= MAX_OPEN_FILE_DESCRIPTORS {
+            return false;
+        }
         let (word, bit) = Self::fd_mask_pos(fd);
         mask[word] & bit != 0
     }
 
-    /// Close all open file descriptors (called on process exit).
-    pub fn close_all(&mut self) {
-        for slot in self.slots.iter_mut() {
-            *slot = None;
-        }
-    }
-
-    /// Get a mutable reference to an open descriptor.
-    pub fn get_mut(&mut self, fd: usize) -> Option<&mut FileDescriptor> {
-        self.slots.get_mut(fd)?.as_mut()
+    /// Close all open file descriptors (process exit). Returns them for the
+    /// caller to drop once the table is unlocked, as `close` does.
+    pub fn close_all(&mut self) -> Vec<Option<Arc<FileDescriptor>>> {
+        self.cloexec_mask = [0u64; 16];
+        self.nonblock_mask = [0u64; 16];
+        core::mem::take(&mut self.slots)
     }
 
     /// Duplicate `source_fd` into `destination_fd` (dup2 semantics).
     ///
     /// If `source_fd == destination_fd` and source is open, returns success
-    /// without doing anything.
+    /// without doing anything. The old description at `destination_fd`, if
+    /// any, is dropped here, under the lock: dup2 is not a sleeping path in
+    /// practice, but see `close` for the general rule.
     ///
     /// Returns `destination_fd` on success, negative errno on failure.
     pub fn dup2(&mut self, source_fd: usize, destination_fd: usize) -> i32 {
-        if source_fd >= self.slots.len() || self.slots[source_fd].is_none() {
-            return -9; // EBADF
-        }
+        let Some(description) = self.get_shared(source_fd) else { return -9 }; // EBADF
         if source_fd == destination_fd {
             return destination_fd as i32;
         }
-        let new_descriptor = match &self.slots[source_fd] {
-            Some(descriptor) => descriptor.dup(),
-            None => return -9,
-        };
-        let new_descriptor = match new_descriptor {
-            Some(descriptor) => descriptor,
-            None => return -9,
-        };
-        let result = self.install_at(destination_fd, new_descriptor);
-        if result >= 0 {
-            // POSIX.1-2017 dup2(2): "The FD_CLOEXEC flag associated with the
-            // new file descriptor shall be cleared to keep the file descriptor
-            // open across calls to one of the exec functions."
-            // O_NONBLOCK is inherited from the source fd's nonblock_mask.
-            Self::mask_clear(&mut self.cloexec_mask, destination_fd);
+        // POSIX.1-2017 dup2(2): "The FD_CLOEXEC flag associated with the new
+        // file descriptor shall be cleared" (install_at clears it).
+        let nonblocking = Self::mask_test(&self.nonblock_mask, source_fd);
+        let result = self.install_at(destination_fd, description);
+        if result >= 0 && nonblocking {
+            Self::mask_set(&mut self.nonblock_mask, destination_fd);
         }
         result
     }
@@ -439,14 +423,7 @@ impl FileDescriptorTable {
     ///
     /// Returns the new file descriptor number or negative errno on failure.
     pub fn dup(&mut self, source_fd: usize) -> i32 {
-        let new_descriptor = match self.slots.get(source_fd) {
-            Some(Some(descriptor)) => match descriptor.dup() {
-                Some(new_descriptor) => new_descriptor,
-                None => return -9,
-            },
-            _ => return -9, // EBADF
-        };
-        self.install(new_descriptor)
+        self.dup_at_or_above(source_fd, 0)
     }
 
     /// Duplicate `source_fd` into the lowest available fd that is >= `min_fd`.
@@ -454,32 +431,23 @@ impl FileDescriptorTable {
     /// This implements the F_DUPFD semantics from fcntl(2):
     ///   "Find the lowest numbered available file descriptor >= arg and make it
     ///    be a copy of fd."
+    /// The new descriptor shares the open file description, so it keeps its
+    /// O_NONBLOCK (a file status flag), but not FD_CLOEXEC.
     ///
-    /// Returns the new fd number on success, or -9 (EBADF) on failure.
+    /// Returns the new fd number, -9 (EBADF) when `source_fd` is not open, or
+    /// -1 when the table is full.
     ///
     /// Reference: POSIX.1-2017 fcntl(2) F_DUPFD.
     pub fn dup_at_or_above(&mut self, source_fd: usize, min_fd: usize) -> i32 {
-        let new_descriptor = match self.slots.get(source_fd) {
-            Some(Some(descriptor)) => match descriptor.dup() {
-                Some(new_descriptor) => new_descriptor,
-                None => return -9,
-            },
-            _ => return -9, // EBADF
-        };
-        // Find the lowest free slot at or above min_fd.
+        let Some(description) = self.get_shared(source_fd) else { return -9 };
         let target_slot = (min_fd..self.slots.len())
-            .find(|&slot_index| {
-                self.slots.get(slot_index).map(|s| s.is_none()).unwrap_or(false)
-            })
-            .or_else(|| {
-                // If no free slot exists in the current range, append.
-                Some(self.slots.len())
-            });
-        match target_slot {
-            Some(slot_index) => {
-                self.install_at(slot_index, new_descriptor)
-            }
-            None => -9,
+            .find(|&slot_index| self.slots[slot_index].is_none())
+            .unwrap_or(self.slots.len().max(min_fd));
+        let nonblocking = Self::mask_test(&self.nonblock_mask, source_fd);
+        let result = self.install_at(target_slot, description);
+        if result >= 0 && nonblocking {
+            Self::mask_set(&mut self.nonblock_mask, target_slot);
         }
+        result
     }
 }

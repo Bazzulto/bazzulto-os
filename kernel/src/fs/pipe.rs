@@ -134,6 +134,7 @@ impl PipeBuffer {
                 });
             }
         }
+        crate::fs::poll::readiness_changed();
     }
 
     pub fn set_blocked_writer(&self, pid: Option<crate::process::Pid>) {
@@ -156,7 +157,10 @@ pub enum PipeEnd {
     WriteEnd,
 }
 
-/// A cloneable handle to one end of a kernel pipe.
+/// A handle to one end of a kernel pipe. Each end exists once, inside the
+/// open file description `pipe` creates; descriptors share it through its
+/// `Arc` (`fs::vfs::FileDescriptor`), so an end is closed when its last
+/// descriptor goes.
 ///
 /// Dropping a handle decrements the appropriate reference count on the buffer.
 /// When both read-end count and write-end count reach zero the buffer is freed.
@@ -179,22 +183,6 @@ impl PipeHandle {
 
     pub fn buffer_mut(&self) -> &mut PipeBuffer {
         unsafe { &mut *self.raw }
-    }
-
-    /// Clone the read end (increments read_end_count).
-    pub fn clone_read_end(read_handle: &PipeHandle) -> PipeHandle {
-        assert_eq!(read_handle.end, PipeEnd::ReadEnd);
-        let buf = unsafe { &*read_handle.raw };
-        buf.read_end_count.fetch_add(1, Ordering::AcqRel);
-        PipeHandle { raw: read_handle.raw, end: PipeEnd::ReadEnd }
-    }
-
-    /// Clone the write end (increments write_end_count).
-    pub fn clone_write_end(write_handle: &PipeHandle) -> PipeHandle {
-        assert_eq!(write_handle.end, PipeEnd::WriteEnd);
-        let buf = unsafe { &*write_handle.raw };
-        buf.write_end_count.fetch_add(1, Ordering::AcqRel);
-        PipeHandle { raw: write_handle.raw, end: PipeEnd::WriteEnd }
     }
 }
 
@@ -230,6 +218,10 @@ impl Drop for PipeHandle {
                 }
             }
         }
+
+        // The other end now sees end of file (POLLHUP) or a broken pipe
+        // (POLLERR).
+        crate::fs::poll::readiness_changed();
 
         // Free the buffer only when BOTH ends are fully closed.
         let write_count = buf.write_end_count.load(Ordering::Acquire);
@@ -275,13 +267,7 @@ pub unsafe fn pipe_read_blocking(
         let avail = buf.available_to_read();
         if avail > 0 {
             let bytes_read = buf.read_bytes(destination);
-            // Wake a blocked writer that was waiting for space.
-            if let Some(writer_pid) = buf.blocked_writer() {
-                buf.set_blocked_writer(None);
-                crate::scheduler::with_scheduler(|scheduler| {
-                    scheduler.unblock(writer_pid);
-                });
-            }
+            space_freed(buf);
             return bytes_read as i64;
         }
         // Fast-path EOF: safe here because the TOCTOU-safe check below covers
@@ -360,13 +346,8 @@ pub unsafe fn pipe_write_blocking(
         if written > 0 {
             total_written += written;
             remaining = &remaining[written..];
-            // Wake a blocked reader.
-            if let Some(reader_pid) = buf.blocked_reader() {
-                buf.set_blocked_reader(None);
-                crate::scheduler::with_scheduler(|scheduler| {
-                    scheduler.unblock(reader_pid);
-                });
-            }
+            // Wake a blocked reader, and any poller waiting for POLLIN.
+            buf.wake_blocked_reader();
         } else {
             // Buffer full: block until a reader drains some data.
             crate::scheduler::with_scheduler(|scheduler| {
@@ -374,6 +355,49 @@ pub unsafe fn pipe_write_blocking(
                 handle.buffer_mut().set_blocked_writer(Some(current_pid));
                 scheduler.block_current();
             });
+        }
+    }
+}
+
+/// Bytes left `buf`: wake a writer blocked on the full pipe, and any poller
+/// waiting for POLLOUT.
+pub fn space_freed(buf: &PipeBuffer) {
+    if let Some(writer_pid) = buf.blocked_writer() {
+        buf.set_blocked_writer(None);
+        unsafe {
+            crate::scheduler::with_scheduler(|scheduler| {
+                scheduler.unblock(writer_pid);
+            });
+        }
+    }
+    crate::fs::poll::readiness_changed();
+}
+
+/// `poll` events of one end of a pipe (Linux fs/pipe.c `pipe_poll`):
+/// the read end is readable while bytes wait, and hangs up (POLLHUP) once
+/// every write end is closed; the write end is writable while a write of
+/// `PIPE_BUF` bytes fits without blocking, and reports POLLERR once every
+/// read end is closed.
+pub fn poll_events(handle: &PipeHandle) -> u32 {
+    use crate::fs::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+    /// POSIX PIPE_BUF on Linux: writes up to this size are atomic.
+    const PIPE_BUF: usize = 4096;
+    let buf = handle.buffer_mut();
+    match handle.end() {
+        PipeEnd::ReadEnd => {
+            let mut events = 0;
+            if buf.available_to_read() > 0 { events |= POLLIN; }
+            if buf.is_write_closed() { events |= POLLHUP; }
+            events
+        }
+        PipeEnd::WriteEnd => {
+            if buf.is_read_closed() {
+                POLLERR
+            } else if buf.available_to_write() >= PIPE_BUF {
+                POLLOUT
+            } else {
+                0
+            }
         }
     }
 }

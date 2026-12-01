@@ -104,43 +104,10 @@ pub(super) unsafe fn sys_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
 /// # Safety
 /// Must be called with IRQs disabled (scheduler access).
 unsafe fn pty_master_index_for_fd(fd: i32) -> Option<usize> {
-    if fd < 0 {
-        return None;
+    match &*current_file(fd)? {
+        crate::fs::vfs::FileDescriptor::InoFile { inode, .. } => inode.pty_master_index(),
+        _ => None,
     }
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    })?;
-    let guard = fd_table_arc.lock();
-    match guard.get(fd as usize)? {
-            crate::fs::vfs::FileDescriptor::InoFile { inode, .. } => {
-                // Downcast: check if inode_type is CharDevice and the inode's
-                // stat inode_number matches one of our PTY master inodes.
-                // Since we cannot use Any in no_std, we store a sentinel in
-                // the inode_number encoding.  Instead, we rely on the fact
-                // that only PtyMasterInode exposes a `pty_index` field.
-                // We use a type-erased check: call a zero-size probe.
-                //
-                // Approach: cast the fat pointer to *const () to get the
-                // vtable; then check a known method behaviour. Since that is
-                // fragile, use the canonical no_std approach: wrap the inode
-                // in our own enum or use a marker trait.
-                //
-                // For now, we use the naming convention: PTY master inodes
-                // are the only CharDevice inodes that return a stat with
-                // mode 0o020666 AND size 0. All other CharDevices do too, so
-                // this does not work cleanly.
-                //
-                // Best practical approach without Any: expose a `pty_index()`
-                // method on the Inode trait with a default returning None.
-                // Until the trait is extended, we skip PTY-specific TIOCGWINSZ
-                // on non-PTY fds gracefully by returning None here, and the
-                // caller falls back to the global TTY window size.
-                let _ = inode;
-                None
-            }
-            _ => None,
-        }
 }
 
 /// `tcgetattr(fd, termios_ptr)` — get terminal attributes.

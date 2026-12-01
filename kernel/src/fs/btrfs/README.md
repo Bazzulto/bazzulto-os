@@ -166,7 +166,7 @@ Consequence: Linux `btrfs check` would see an extent tree that does not match th
 | `chunk.rs` | `ChunkMap`, `parse_sys_chunk_array`, `load_chunk_tree`. |
 | `btree.rs` | Raw node accessors (`get_item_data`, `get_keyptr`) and the mount-time `search_slot` / `search_first_ge`. |
 | `tree.rs` | Logical I/O, node cache and dirty nodes, `range`/`get` queries, operations (`apply`, `update_node`, `end_operation`), the transaction (`commit`), `scan_used_space`. |
-| `ops.rs` | Files and directories as change lists: `read_file`, `write_file`, `truncate_file`, `create_node`, `unlink` (orphans), `link`, `rename`, `lookup_entry`, `entries`. |
+| `ops.rs` | Files and directories as change lists: `read_file`, `write_file`, `truncate_file`, `create_node`, `unlink` (orphans), `link`, `rename` (with renameat2's `RENAME_NOREPLACE`, checked under the volume lock, and `RENAME_EXCHANGE`: two entries removed and re-added crosswise in one transaction), `lookup_entry`, `entries`. |
 | `write.rs` | `ChunkAllocator` (in-memory free space), `build_leaf`, `build_internal`, `seal_node`, `commit_superblock`. |
 | `ondisk.rs` | `#[repr(C, packed)]` on-disk structures and constants. |
 | `crc32c.rs` | CRC32C checksum (`btrfs_checksum`). |

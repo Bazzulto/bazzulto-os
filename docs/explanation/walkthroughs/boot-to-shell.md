@@ -181,7 +181,7 @@ Where: [`kernel/src/fs/mount.rs`](../../../kernel/src/fs/mount.rs) `vfs_init`.
 
 What happens:
 The virtual file system (VFS) starts with a tmpfs (in-memory filesystem) at `/` holding `tmp`, `mnt`, `bin` and `etc`.
-`devfs` is mounted at `/dev` and `procfs` at `/proc`.
+`devfs` is mounted at `/dev`, `procfs` at `/proc`, and a second tmpfs at `/run` for runtime sockets (bzinit's control socket), empty at every boot.
 The random device is seeded from the CPU counter `CNTPCT_EL0`.
 
 Why it is done this way: `/dev` and `/proc` are separate mounts so they survive when the disk replaces the tmpfs at `/` in the next step.
@@ -375,7 +375,7 @@ When the shell reads the terminal, `sys_read` points the terminal echo at the sh
 Where: [`userspace/system/bzinit/src/main.rs`](../../../userspace/system/bzinit/src/main.rs) `main` (main loop); [`userspace/system/bzinit/src/supervisor.rs`](../../../userspace/system/bzinit/src/supervisor.rs) `reap_children`, `run_due_timers`, `write_state`; [`userspace/system/bzinit/src/control.rs`](../../../userspace/system/bzinit/src/control.rs) `start_control_socket`.
 
 What happens:
-`bzinit` writes `/data/logs/services.state`, opens its control socket `/system/run/bzinit.sock` on a second thread (for `bzctl start`, `stop` and `restart`), and loops: reap exited children without blocking, start the services whose restart delay has passed, then sleep until the next deadline (at most 100 ms).
+`bzinit` writes `/data/logs/services.state`, opens its control socket `/run/bzinit.sock` (for `bzctl start`, `stop` and `restart`; `/run` is the tmpfs the kernel mounted in `vfs_init`) and a child-exit pipe that its SIGCHLD handler writes to, and loops: reap exited children without blocking, start the services whose restart delay has passed, then sleep in `poll` on the pipe and the socket until the next deadline, or with no time limit when none is due.
 When a service exits, `handle_child_exit` applies its `restart` policy; all three shipped services use `always`, so typing `exit` in the shell brings a new shell after 1 s. A service that keeps dying within 10 s of its start waits 1, 2, 4, 8 s between attempts and is marked `failed` at the fifth exit ([bzinit README](../../../userspace/system/bzinit/README.md#the-life-of-a-service)).
 
 ## Where to go next

@@ -84,6 +84,13 @@ Always RAM. Always lost on reboot. Cannot be remounted to disk.
 //ram:/dev/               → virtual devices (see below)
 ```
 
+**Today:** the kernel resolves only POSIX paths (and `//proc:` in `open`), so
+the runtime directory exists under its POSIX name, `/run`: a tmpfs the kernel
+mounts at boot (`kernel/src/fs/mount.rs` `vfs_init`), owned by root with
+mode 0755, empty at every boot, never written to disk (FHS 3.0 §3.15). It is
+what `//ram:/run/` describes; bzinit's control socket is `/run/bzinit.sock`.
+`//ram:` itself is not yet a path the kernel resolves (RFC 0003 is a draft).
+
 ### `//dev:` — Hardware and virtual devices
 
 All physical and virtual devices live under `//dev:` with an explicit type and
@@ -419,6 +426,7 @@ standard Unix paths to Bazzulto schemes transparently:
 | Unix path | Bazzulto equivalent |
 |---|---|
 | `/tmp/` | `//ram:/tmp/` |
+| `/run/` | `//ram:/run/` (exists today as a RAM file system, see `//ram:`) |
 | `/home/<user>/` | `//home:<user>/` |
 | `~/` | `//user:/` |
 | `/dev/null` | `//ram:/dev/null` |

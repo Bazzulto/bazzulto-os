@@ -56,8 +56,9 @@ unsafe fn terminate_current_process(exit_code: i32) -> i64 {
             .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
     });
     if let Some(arc) = fd_table_arc {
-        let mut guard = arc.lock();
-        guard.close_all();
+        // Dropped after the lock: a last close may wake a pipe's reader.
+        let closed = arc.lock().close_all();
+        drop(closed);
     }
     crate::scheduler::with_scheduler::<_, ()>(|scheduler| {
         scheduler.exit_group(exit_code);
@@ -172,6 +173,19 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
     // re-entrant access to the physical allocator via GlobalAlloc.
     let loaded_page_table = alloc::boxed::Box::new(loaded.page_table);
 
+    // The child's descriptors: the parent's, less those marked FD_CLOEXEC.
+    // spawn is fork + exec in one call, so it closes them exactly as exec
+    // does (POSIX posix_spawn: "file descriptors that have FD_CLOEXEC set
+    // are closed"); without this a service would inherit bzinit's
+    // listening control socket. Built here, outside the scheduler lock:
+    // the table lock is never taken inside it on this path, and the
+    // descriptions dropped are still the parent's, so no close happens.
+    let child_descriptor_table = super::current_descriptor_table().map(|table| {
+        let mut child_table = table.lock().clone_for_fork();
+        drop(child_table.close_on_exec());
+        child_table
+    });
+
     // Create the new process.
     let child_pid = crate::scheduler::with_scheduler(|scheduler| {
         let parent_pid = scheduler.current_pid();
@@ -192,20 +206,14 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
             }
         }
 
-        // Clone the parent's current fd table so the child inherits open fds
-        // (including any pipe ends that bzinit redirected via dup2 before spawn).
-        let (parent_fd_table_clone, parent_identity, parent_bpm) = match scheduler.current_process() {
+        let (parent_identity, parent_bpm) = match scheduler.current_process() {
             Some(p) => {
-                let fd_clone = {
-                    let guard = p.file_descriptor_table.lock();
-                    guard.clone_for_fork()
-                };
                 let identity = (p.uid, p.gid, p.euid, p.egid, p.suid, p.sgid,
                                 p.supplemental_groups, p.ngroups);
                 let bpm = (p.granted_permissions.clone(), p.granted_actions.clone());
-                (Some(fd_clone), Some(identity), Some(bpm))
+                (Some(identity), Some(bpm))
             }
-            None => (None, None, None),
+            None => (None, None),
         };
 
         let child_pid = match scheduler.create_process(Some(parent_pid)) {
@@ -256,9 +264,11 @@ pub(super) unsafe fn sys_spawn(name_ptr: *const u8, capability_mask: u64) -> i64
             child.ngroups = ngroups;
         }
 
-        // Replace the fresh fd table with the parent's clone (inheriting pipes).
-        if let Some(fd_clone) = parent_fd_table_clone {
-            *child.file_descriptor_table.lock() = fd_clone;
+        // Replace the fresh fd table with the inherited one (pipe ends that
+        // bzinit redirected with dup2 before spawn among them). The fresh
+        // table holds only terminal descriptors, whose drop does nothing.
+        if let Some(table) = child_descriptor_table {
+            *child.file_descriptor_table.lock() = table;
         }
 
         // Binary Permission Model — resolve tier and apply to child.
@@ -726,26 +736,23 @@ pub(super) unsafe fn sys_exec(
     // access to the physical allocator via GlobalAlloc.
     let loaded_page_table = alloc::boxed::Box::new(loaded.page_table);
 
-    // Close cloexec FDs before replacing the address space.
-    // Do this outside the scheduler lock to avoid holding two locks simultaneously.
+    // Close the FD_CLOEXEC descriptors before replacing the address space
+    // (POSIX.1-2017 exec: "file descriptors open in the calling process
+    // image shall remain open in the new process image, except for those
+    // whose close-on-exec flag FD_CLOEXEC is set"). Outside the scheduler
+    // lock: a last close may wake another task.
     let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
         scheduler.current_process()
             .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
     });
     if let Some(arc) = fd_table_arc {
-        let mut guard = arc.lock();
-        // Iterate all 16 words of the cloexec bitmask and close every marked fd.
-        for word_index in 0..16usize {
-            let mut word = guard.cloexec_mask[word_index];
-            while word != 0 {
-                let bit_pos = word.trailing_zeros() as usize;
-                let fd_number = word_index * 64 + bit_pos;
-                guard.close(fd_number);
-                word &= word - 1;
-            }
-        }
-        guard.cloexec_mask = [0u64; 16];
-        guard.nonblock_mask = [0u64; 16];
+        let closed = {
+            let mut guard = arc.lock();
+            let closed = guard.close_on_exec();
+            guard.nonblock_mask = [0u64; 16];
+            closed
+        };
+        drop(closed);
     }
 
     // Setuid/setgid on exec: check inode mode bits and adjust identity.

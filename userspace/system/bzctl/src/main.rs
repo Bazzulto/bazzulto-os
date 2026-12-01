@@ -112,8 +112,8 @@ fn exchange(socket: i32, line: &str) -> Result<String, RequestError> {
     if raw::raw_write(socket, message.as_ptr(), message.len()) != message.len() as i64 {
         return Err(RequestError::Incomplete);
     }
-    // Read up to the closing `ok` / `error` line, not to end of file: a
-    // service started meanwhile may hold bzinit's end open (protocol.rs).
+    // Read up to the closing `ok` / `error` line (protocol.rs): the reply is
+    // complete there, whatever bzinit does with the connection next.
     let mut reply: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 512];
     loop {

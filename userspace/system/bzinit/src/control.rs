@@ -2,23 +2,21 @@
 //! service, or for the state of all of them.
 //!
 //! bzinit listens on `protocol::CONTROL_SOCKET_PATH`, an `AF_UNIX` stream
-//! socket whose file is owned by root with mode 0600. The kernel checks
-//! write permission on the socket file in `connect` (`ipc/socket.rs`), so
-//! only root gets a connection: that is the whole access check, because the
-//! kernel has no `SO_PEERCRED` to tell bzinit who is on the other end.
+//! socket in `/run`, the kernel's RAM file system for runtime state (empty
+//! at every boot), whose file is owned by root with mode 0600. The kernel
+//! checks write permission on the socket file in `connect`
+//! (`ipc/socket.rs`), so only root gets a connection: that is the whole
+//! access check, because the kernel has no `SO_PEERCRED` to tell bzinit who
+//! is on the other end.
 //!
-//! A thread of its own serves the socket. `accept` and `read` block, and the
-//! kernel's `poll` reports every descriptor as ready at once, so the main
-//! loop could not wait for a connection and a child at the same time.
-//! The thread never spawns: it changes states under the service table lock
-//! and the main loop acts on them (see `supervisor.rs`).
+//! The main loop (`main.rs`) polls the listening socket together with the
+//! child-exit pipe and calls `serve_one` when a connection waits. One
+//! request is answered at a time, on the main thread, which is also the
+//! only one that spawns and reaps.
 
 use alloc::string::String;
-use alloc::sync::Arc;
-use bazzulto_concurrency::Mutex;
+use alloc::vec::Vec;
 use bazzulto_system::raw;
-use bazzulto_system::thread::Thread;
-use bazzulto_system::time::Duration;
 use bazzulto_io::stream::stderr;
 use crate::protocol::{parse_request, Command, CONTROL_SOCKET_PATH, MAXIMUM_REQUEST_BYTES};
 use crate::service::ServiceState;
@@ -26,12 +24,19 @@ use crate::supervisor::{apply_command, now_milliseconds, status_line, write_stat
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
+/// Close the listening socket in every service bzinit starts (Linux value).
+const SOCK_CLOEXEC: i32 = 0x80000;
 /// `struct sockaddr_un`: a 2-byte family, then a 108-byte NUL-terminated path.
 /// Reference: POSIX.1-2017 <sys/un.h>, Linux include/uapi/linux/un.h.
 const SOCKADDR_UN_SIZE: usize = 110;
 const SOCKET_FILE_MODE: u32 = 0o600;
 const BACKLOG: i32 = 8;
-const RUNTIME_DIRECTORY: &str = "/system/run";
+/// How long a client may take to send its request line. bzinit answers on
+/// its main thread, so a client that connects and says nothing must not
+/// hold back the restarts and reaping that thread does.
+const REQUEST_TIMEOUT_MILLISECONDS: i32 = 1000;
+/// `struct pollfd` events bit (Linux value).
+const POLLIN: i16 = 0x1;
 
 /// Build a `sockaddr_un` for `path`. Shared shape with `bzctl`.
 fn socket_address(path: &str) -> [u8; SOCKADDR_UN_SIZE] {
@@ -42,53 +47,59 @@ fn socket_address(path: &str) -> [u8; SOCKADDR_UN_SIZE] {
     address
 }
 
-/// Create the socket and start the thread that serves it. A failure is
-/// reported and boot goes on without a control socket: the services matter
-/// more than the ability to steer them.
-pub fn start_control_socket(services: Arc<Mutex<alloc::vec::Vec<ServiceState>>>) {
-    let error_output = stderr();
-    let _ = bazzulto_io::create_dir_all(RUNTIME_DIRECTORY);
-    let Ok(path) = bazzulto_system::c_string(CONTROL_SOCKET_PATH) else { return };
-    // The root volume is Btrfs: the name bound at the previous boot is still
-    // on disk, a dead socket that would make bind fail with EADDRINUSE.
-    raw::raw_unlink(path.as_ptr());
-
-    let listener = raw::raw_socket(AF_UNIX, SOCK_STREAM, 0) as i32;
+/// Create the listening socket. A failure is reported and boot goes on
+/// without one: the services matter more than the ability to steer them.
+pub fn open_control_socket() -> Option<i32> {
+    let Ok(path) = bazzulto_system::c_string(CONTROL_SOCKET_PATH) else { return None };
+    let listener = raw::raw_socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0) as i32;
     let address = socket_address(CONTROL_SOCKET_PATH);
     if listener < 0
         || raw::raw_bind(listener, address.as_ptr(), address.len()) < 0
         || raw::raw_chmod(path.as_ptr(), SOCKET_FILE_MODE) < 0
         || raw::raw_listen(listener, BACKLOG) < 0
     {
-        let _ = error_output.write_line("bzinit: warn: no control socket; bzctl start/stop/restart will not work");
-        return;
+        let _ = stderr().write_line("bzinit: warn: no control socket; bzctl start/stop/restart will not work");
+        return None;
     }
-    if Thread::spawn(move || serve(listener, services)).is_err() {
-        let _ = error_output.write_line("bzinit: warn: cannot start the control thread");
-    }
+    Some(listener)
 }
 
-fn serve(listener: i32, services: Arc<Mutex<alloc::vec::Vec<ServiceState>>>) {
+/// Accept the waiting connection on `listener`, answer its one request and
+/// close it. The main loop calls this only when `poll` reported the
+/// listener readable, so `accept` does not block.
+pub fn serve_one(listener: i32, services: &mut Vec<ServiceState>) {
+    let client = raw::raw_accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
+    if client < 0 {
+        return;
+    }
+    let client = client as i32;
+    let reply = match read_request(client) {
+        Some(line) => answer(&line, services),
+        None => String::from("error request too long, too slow or not UTF-8\n"),
+    };
+    write_all(client, reply.as_bytes());
+    raw::raw_close(client);
+}
+
+/// True when `fd` has something to read within the request timeout.
+fn readable_soon(fd: i32) -> bool {
+    /// A SIGCHLD (a service exited) interrupts the wait; the main loop
+    /// reaps after this request.
+    const EINTR: i64 = -4;
+    // struct pollfd { fd: i32, events: i16, revents: i16 }
+    let mut entry = [0u8; 8];
+    entry[0..4].copy_from_slice(&fd.to_le_bytes());
+    entry[4..6].copy_from_slice(&POLLIN.to_le_bytes());
     loop {
-        let client = raw::raw_accept(listener, core::ptr::null_mut(), core::ptr::null_mut());
-        if client < 0 {
-            // EINTR or a full descriptor table: wait a little instead of
-            // spinning on the error.
-            let _ = Thread::sleep(Duration::ms(100));
-            continue;
+        match raw::raw_poll(entry.as_mut_ptr(), 1, REQUEST_TIMEOUT_MILLISECONDS) {
+            EINTR => continue,
+            ready => return ready > 0,
         }
-        let client = client as i32;
-        let reply = match read_request(client) {
-            Some(line) => answer(&line, &services),
-            None => String::from("error request too long or not UTF-8\n"),
-        };
-        write_all(client, reply.as_bytes());
-        raw::raw_close(client);
     }
 }
 
 /// Read up to the first `\n`, or end of file. `None` for a line longer than
-/// `MAXIMUM_REQUEST_BYTES` or not UTF-8.
+/// `MAXIMUM_REQUEST_BYTES`, not UTF-8, or not complete within the timeout.
 fn read_request(client: i32) -> Option<String> {
     let mut buffer = [0u8; MAXIMUM_REQUEST_BYTES];
     let mut length = 0;
@@ -96,7 +107,7 @@ fn read_request(client: i32) -> Option<String> {
         if let Some(end) = buffer[..length].iter().position(|&byte| byte == b'\n') {
             return core::str::from_utf8(&buffer[..end]).ok().map(String::from);
         }
-        if length == buffer.len() {
+        if length == buffer.len() || !readable_soon(client) {
             return None;
         }
         let count = raw::raw_read(client, buffer[length..].as_mut_ptr(), buffer.len() - length);
@@ -107,12 +118,11 @@ fn read_request(client: i32) -> Option<String> {
     }
 }
 
-fn answer(line: &str, services: &Mutex<alloc::vec::Vec<ServiceState>>) -> String {
+fn answer(line: &str, table: &mut Vec<ServiceState>) -> String {
     let request = match parse_request(line) {
         Ok(request) => request,
         Err(message) => return alloc::format!("error {}\n", message),
     };
-    let mut table = services.lock();
     if request.command == Command::Status {
         let mut reply = String::new();
         for service_state in table.iter() {
@@ -129,9 +139,9 @@ fn answer(line: &str, services: &Mutex<alloc::vec::Vec<ServiceState>>) -> String
         return reply;
     }
     let name = request.service.unwrap_or("");
-    match apply_command(&mut table, request.command, name, now_milliseconds()) {
+    match apply_command(table, request.command, name, now_milliseconds()) {
         Ok(()) => {
-            write_state(&table);
+            write_state(table);
             String::from("ok\n")
         }
         Err(message) => alloc::format!("error {}\n", message),

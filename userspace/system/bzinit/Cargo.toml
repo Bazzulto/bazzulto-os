@@ -10,7 +10,6 @@ path = "src/main.rs"
 [dependencies]
 bazzulto-system = { path = "../../libraries/bsl/Bazzulto.System" }
 bazzulto-io     = { path = "../../libraries/bsl/Bazzulto.IO" }
-bazzulto-concurrency = { path = "../../libraries/bsl/Bazzulto.Concurrency" }
 
 [profile.release]
 panic = "abort"

@@ -86,6 +86,12 @@ CASES = [
     ("btrfs: another process runs during a long disk write", "/data/test/test_diskwait", 0, ["PASS test_diskwait"], ("yes",)),
     ("btrfs: sync command commits", "sync; echo cached > /home/user/sc; grep -c 'BZZUTHOME.*dirty=1' /proc/btrfs; sync; grep -c 'BZZUTHOME.*dirty=0' /proc/btrfs; cat /home/user/sc; rm /home/user/sc", 0, ["1", "1", "cached"], ()),
     ("libc: signals interrupt IPC waits", "/data/test/test_ipcintr", 0, ["PASS test_ipcintr"], ("yes",)),
+    ("libc: poll, ppoll, select, pselect, epoll really wait", "/data/test/test_poll", 0, ["PASS test_poll"], ("yes",)),
+    ("libc: a thread asleep in I/O does not hold the descriptor table", "/data/test/test_fdthreads", 0, ["PASS test_fdthreads"], ("yes",)),
+    # "always": the program spawns itself, and spawn asks again otherwise.
+    ("libc: spawn closes FD_CLOEXEC descriptors", "/data/test/test_spawnfd", 0, ["PASS test_spawnfd"], ("always",)),
+    ("libc: renameat2 NOREPLACE and EXCHANGE", "/data/test/test_rename2", 0, ["PASS test_rename2"], ("yes",)),
+    ("libc: statx of a pipe, socket, terminal", "/data/test/test_statx", 0, ["PASS test_statx"], ("yes",)),
     ("libc: fp state",        "/data/test/test_fpstate", 0, ["PASS test_fpstate"], ("yes",)),
     ("libc: process, signals", "/data/test/test_process", 0, ["PASS test_process"], ("yes",)),
     ("dynlink: libc.so",      "/data/test/test_dynamic", 0, ["PASS test_dynamic"], ("yes",)),
@@ -131,8 +137,15 @@ CASES = [
      "printf 'system\\nbzctl start test-slow\\n' | su; sleep 12; bzctl status test-slow | grep -q failed || echo not-failed; (( $(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in 1 s') >= 2 )) && echo restarted-twice; echo longer$(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in [2-9]'); printf 'system\\nbzctl stop test-slow\\n' | su; sleep 1; bzctl status test-slow",
      0, ["not-failed", "restarted-twice", "longer0", "test-slow           stopped"], ()),
     ("services: bzctl without a control socket",
-     "printf 'system\\nmv /system/run/bzinit.sock /system/run/moved.sock\\nbzctl stop test-sleeper 2>&1 | cat\\nbzctl stop test-sleeper 2> /dev/null\\necho x$?\\nmv /system/run/moved.sock /system/run/bzinit.sock\\nbzctl stop test-sleeper\\necho y$?\\n' | su; sleep 2; bzctl status test-sleeper",
-     0, ["cannot reach bzinit at /system/run/bzinit.sock", "x1", "y0", "test-sleeper        stopped"], ()),
+     "printf 'system\\nmv /run/bzinit.sock /run/moved.sock\\nbzctl stop test-sleeper 2>&1 | cat\\nbzctl stop test-sleeper 2> /dev/null\\necho x$?\\nmv /run/moved.sock /run/bzinit.sock\\nbzctl stop test-sleeper\\necho y$?\\n' | su; sleep 2; bzctl status test-sleeper",
+     0, ["cannot reach bzinit at /run/bzinit.sock", "x1", "y0", "test-sleeper        stopped"], ()),
+    # The control socket is in /run, the kernel's RAM file system, and
+    # bzinit sleeps in poll with no timeout when no deadline is due
+    # (blocked; a capped sleep would show "sleeping"). Any pipe write wakes
+    # every poller to rescan, so bzinit may be caught "ready": look a few times.
+    ("services: control socket in /run, bzinit blocks in poll",
+     "ls /run; for i in 1 2 3 4 5; do grep -q 'State:.blocked' /proc/1/status && echo init-blocked && break; sleep 1; done; printf 'system\\ntouch /run/t && echo root-writes\\nrm /run/t\\n' | su; touch /run/u 2> /dev/null || echo user-refused",
+     0, ["bzinit.sock", "init-blocked", "root-writes", "user-refused"], ()),
     ("services: bzinit recreates a missing /data/logs",
      "printf 'system\\nmv /data/logs /data/temp/logs-before\\nbzctl start test-sleeper\\n' | su; sleep 1; ls /data/logs; bzctl logs test-sleeper; printf 'system\\nbzctl stop test-sleeper\\n' | su",
      0, ["bazzulto.log", "services.state", "test-sleeper.log", "sleeper up"], ()),
@@ -392,9 +405,9 @@ CASES = [
     # Runs last before the reboot, so the high-water marks cover the whole suite; 48 KiB keeps
     # a quarter of the 64 KiB stacks as margin.
     ("kernel: stack high-water", "cat /proc/kstack; while read name used; do case $name in *_used) [ $used -gt 0 ] && [ $used -lt 49152 ] && echo ok-$name;; esac; done < /proc/kstack", 0, ["ok-boot_stack_used", "ok-process_stack_used"], ()),
-    # After the high-water case, which must see the whole suite. The control
-    # socket bound at the first boot is still on the Btrfs root: bzinit must
-    # remove that dead name and bind a live one, or bzctl cannot reach it.
+    # After the high-water case, which must see the whole suite. /run starts
+    # empty at every boot, so bzinit binds its socket again without meeting
+    # the name of the first boot.
     ("services: control socket works after a reboot",
      "printf 'system\\nreboot\\n' | su\nprintf 'system\\nbzctl status shell\\nbzctl start test-sleeper\\necho started$?\\n' | su; sleep 1; bzctl status test-sleeper",
      0, ["shell               running", "started0", "test-sleeper        running"], ("reboot",)),

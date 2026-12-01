@@ -244,10 +244,10 @@ impl Inode for BtrfsInode {
         self.volume.lock().unlink(self.btrfs_objectid, name)
     }
 
-    fn rename_child(&self, name: &str, new_parent: &Arc<dyn Inode>, new_name: &str) -> Result<(), FsError> {
+    fn rename_child(&self, name: &str, new_parent: &Arc<dyn Inode>, new_name: &str, flags: u32) -> Result<(), FsError> {
         match new_parent.btrfs_identity() {
             Some((volume, new_directory)) if volume == self.volume_identity() => {
-                self.volume.lock().rename(self.btrfs_objectid, name, new_directory, new_name)
+                self.volume.lock().rename(self.btrfs_objectid, name, new_directory, new_name, flags)
             }
             _ => Err(FsError::NotSupported),
         }

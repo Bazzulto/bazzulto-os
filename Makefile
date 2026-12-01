@@ -67,6 +67,7 @@ BSL_DIRS := \
 	DIR:/data/test \
 	DIR:/dev \
 	DIR:/proc \
+	DIR:/run \
 	DIR:/apps \
 
 # All file mappings for the disk image: host_path:target_path
@@ -110,6 +111,11 @@ DISK_FILES := \
 	tests/libc/test_sync:/data/test/test_sync \
 	tests/libc/test_diskwait:/data/test/test_diskwait \
 	tests/libc/test_atcalls:/data/test/test_atcalls \
+	tests/libc/test_poll:/data/test/test_poll \
+	tests/libc/test_fdthreads:/data/test/test_fdthreads \
+	tests/libc/test_spawnfd:/data/test/test_spawnfd \
+	tests/libc/test_rename2:/data/test/test_rename2 \
+	tests/libc/test_statx:/data/test/test_statx \
 	tests/dynlink/test_dynamic:/data/test/test_dynamic \
 	tests/dynlink/test_dynprocess:/data/test/test_dynprocess \
 	tests/dynlink/test_bsl:/data/test/test_bsl \

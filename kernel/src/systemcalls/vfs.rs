@@ -3,7 +3,7 @@
 // Syscalls: chdir, getcwd, umask, mkdir, rmdir, rename, getdents64,
 //           truncate_fd, fsync, mkfifo, mount, getmounts
 // Helpers:  resolve_to_absolute, resolve_to_absolute_at, copy_user_path_at,
-//           change_working_directory, follow_renamed_directory
+//           change_working_directory, follow_renamed_directories
 
 use super::*;
 
@@ -157,7 +157,7 @@ unsafe fn starting_directory(dirfd: i32) -> Result<alloc::string::String, i64> {
         match table.get(dirfd as usize) {
             None => Err(EBADF),
             // `open` records a path only for a directory.
-            Some(crate::fs::vfs::FileDescriptor::InoFile { directory_path: Some(path), .. }) => Ok(path.clone()),
+            Some(crate::fs::vfs::FileDescriptor::InoFile { directory_path: Some(path), .. }) => Ok(path.lock().clone()),
             // A directory opened by a `//scheme:` path has no path in the
             // tree to start from, as for fchdir.
             Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. })
@@ -194,37 +194,42 @@ fn join_path(parent_path: &str, name: &str) -> alloc::string::String {
     }
 }
 
-/// After the directory at canonical path `old_path` was renamed to
-/// `new_path`, rewrite every path that went through it: the working
-/// directory of every process and the path remembered by every open
-/// directory (`FileDescriptor::InoFile::directory_path`). Without this a
-/// process inside the directory, or holding it open for fchdir, would keep
-/// the old name, which no longer exists or is now another file. POSIX:
-/// the working directory and an open directory follow the directory.
+/// After directories moved, rewrite every path that went through them: the
+/// working directory of every process and the path remembered by every
+/// open directory (`FileDescriptor::InoFile::directory_path`). Without this
+/// a process inside the directory, or holding it open for fchdir, would
+/// keep the old name, which no longer exists or is now another file.
+/// POSIX: the working directory and an open directory follow the directory.
 ///
-/// Threads of one process share a descriptor table, so each table is
-/// rewritten once (a second pass could rewrite a path twice when the new
-/// name starts with the old one).
-unsafe fn follow_renamed_directory(old_path: &str, new_path: &str) {
+/// `moves` holds (old canonical path, new canonical path) pairs: one for a
+/// rename, two for RENAME_EXCHANGE, where each directory takes the other's
+/// name. A path is rewritten by the first pair it lies under, and only
+/// once: threads share a descriptor table, and descriptors share an open
+/// directory (`dup`, `fork`), so the same path is reached several times,
+/// and a second rewrite would undo an exchange.
+unsafe fn follow_renamed_directories(moves: &[(&str, &str)]) {
     let rename_in = |path: &mut alloc::string::String| {
-        let below = path.len() > old_path.len()
-            && path.starts_with(old_path)
-            && path.as_bytes()[old_path.len()] == b'/';
-        if path.as_str() == old_path || below {
-            *path = alloc::format!("{}{}", new_path, &path[old_path.len()..]);
+        for &(old_path, new_path) in moves {
+            let below = path.len() > old_path.len()
+                && path.starts_with(old_path)
+                && path.as_bytes()[old_path.len()] == b'/';
+            if path.as_str() == old_path || below {
+                *path = alloc::format!("{}{}", new_path, &path[old_path.len()..]);
+                return;
+            }
         }
     };
     crate::scheduler::with_scheduler(|scheduler| {
-        let mut tables_done: alloc::vec::Vec<*const ()> = alloc::vec::Vec::new();
+        let mut paths_done: alloc::vec::Vec<*const ()> = alloc::vec::Vec::new();
         for process in scheduler.processes_mut() {
             rename_in(&mut process.cwd_path);
-            let table = &process.file_descriptor_table;
-            let table_address = alloc::sync::Arc::as_ptr(table) as *const ();
-            if tables_done.contains(&table_address) {
-                continue;
-            }
-            tables_done.push(table_address);
-            table.lock().for_each_directory_path(|path| rename_in(path));
+            process.file_descriptor_table.lock().for_each_directory_path(|path| {
+                let address = alloc::sync::Arc::as_ptr(path) as *const ();
+                if !paths_done.contains(&address) {
+                    paths_done.push(address);
+                    rename_in(&mut path.lock());
+                }
+            });
         }
     });
 }
@@ -395,7 +400,16 @@ pub(super) unsafe fn sys_rename(
     old_ptr: *const u8,
     new_dirfd: i32,
     new_ptr: *const u8,
+    flags: u32,
 ) -> i64 {
+    use crate::fs::inode::{RENAME_EXCHANGE, RENAME_NOREPLACE};
+    // renameat2(2): unknown flags, or both of the two that exclude each
+    // other, are EINVAL (RENAME_WHITEOUT is an overlayfs flag: unknown here).
+    if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0
+        || flags == RENAME_NOREPLACE | RENAME_EXCHANGE
+    {
+        return EINVAL;
+    }
     let (old_path_abs, new_path_abs) = match (copy_user_path_at(old_dirfd, old_ptr), copy_user_path_at(new_dirfd, new_ptr)) {
         (Ok(old_path), Ok(new_path)) => (old_path, new_path),
         (Err(error), _) | (_, Err(error)) => return error,
@@ -407,8 +421,7 @@ pub(super) unsafe fn sys_rename(
         Ok(inode) => inode,
         Err(err) => return err.to_errno(),
     };
-
-    let is_directory = source_inode.inode_type() == crate::fs::InodeType::Directory;
+    let source_is_directory = source_inode.inode_type() == crate::fs::InodeType::Directory;
 
     // Resolve source parent to unlink.
     let (old_parent, old_name) = match crate::fs::vfs_resolve_parent(old_path) {
@@ -430,10 +443,35 @@ pub(super) unsafe fn sys_rename(
         return EACCES;
     }
 
-    // One atomic step where the filesystem offers it (Btrfs); otherwise
-    // link at the new name, then unlink the old one.
-    match old_parent.rename_child(&old_name, &new_parent, &new_name) {
+    // What the new name holds now. RENAME_EXCHANGE needs it (ENOENT if
+    // there is nothing to exchange with); RENAME_NOREPLACE refuses it.
+    let existing = new_parent.lookup(&new_name);
+    let target_is_directory = existing.as_ref()
+        .is_some_and(|inode| inode.inode_type() == crate::fs::InodeType::Directory);
+    if flags & RENAME_EXCHANGE != 0 && existing.is_none() {
+        return ENOENT;
+    }
+    if flags & RENAME_NOREPLACE != 0 && existing.is_some() {
+        return EEXIST;
+    }
+
+    // One atomic step where the filesystem offers it (Btrfs, which also
+    // checks the flags again under its volume lock); otherwise link and
+    // unlink, which cannot be interrupted on tmpfs: its operations never
+    // sleep, so nothing else runs between the check above and the change.
+    match old_parent.rename_child(&old_name, &new_parent, &new_name, flags) {
         Ok(()) => {}
+        Err(crate::fs::FsError::NotSupported) if flags & RENAME_EXCHANGE != 0 => {
+            let Some(target_inode) = existing else { return ENOENT };
+            // Each name now leads to the other inode. A file system that
+            // cannot link an inode by reference has no way to do this.
+            if let Err(err) = new_parent.link_child(&new_name, source_inode) {
+                return if err == crate::fs::FsError::NotSupported { EINVAL } else { err.to_errno() };
+            }
+            if let Err(err) = old_parent.link_child(&old_name, target_inode) {
+                return err.to_errno();
+            }
+        }
         Err(crate::fs::FsError::NotSupported) => {
             match new_parent.link_child(&new_name, source_inode) {
                 Ok(()) => {}
@@ -450,8 +488,11 @@ pub(super) unsafe fn sys_rename(
     // old_path and new_path are canonical up to their last name
     // (resolve_to_absolute), which is how cwd_path and remembered
     // directory paths spell them.
-    if is_directory {
-        follow_renamed_directory(old_path, new_path);
+    match (source_is_directory, flags & RENAME_EXCHANGE != 0 && target_is_directory) {
+        (true, true) => follow_renamed_directories(&[(old_path, new_path), (new_path, old_path)]),
+        (true, false) => follow_renamed_directories(&[(old_path, new_path)]),
+        (false, true) => follow_renamed_directories(&[(new_path, old_path)]),
+        (false, false) => {}
     }
     0
 }
@@ -479,21 +520,15 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
         Err(error) => return error,
     };
 
-    // Get the inode and current position from the InoFile descriptor.
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let maybe = fd_table_arc.as_ref().and_then(|arc| {
-        let guard = arc.lock();
-        if let Some(crate::fs::vfs::FileDescriptor::InoFile { inode, position, .. }) =
-            guard.get(fd as usize)
-        {
+    // Get the inode and current position from the InoFile descriptor; the
+    // directory is read (possibly from disk) with no table lock held.
+    let description = current_file(fd);
+    let maybe = match description.as_deref() {
+        Some(crate::fs::vfs::FileDescriptor::InoFile { inode, position, .. }) => {
             Some((inode.clone(), position.get() as usize))
-        } else {
-            None
         }
-    });
+        _ => None,
+    };
 
     let (inode, start_index) = match maybe {
         Some(pair) => pair,
@@ -552,13 +587,8 @@ pub(super) unsafe fn sys_getdents64(fd: i32, buf_ptr: *mut u8, buf_len: usize) -
     }
 
     // Update position in the FD table.
-    if let Some(arc) = fd_table_arc {
-        let mut guard = arc.lock();
-        if let Some(crate::fs::vfs::FileDescriptor::InoFile { position, .. }) =
-            guard.get_mut(fd as usize)
-        {
-            position.set(index as u64);
-        }
+    if let Some(crate::fs::vfs::FileDescriptor::InoFile { position, .. }) = description.as_deref() {
+        position.set(index as u64);
     }
 
     written as i64

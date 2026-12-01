@@ -11,13 +11,14 @@
 //! ```
 //!
 //! The last line, `ok` or `error ...`, ends the reply. The client stops
-//! reading there and does not wait for end of file (a service started while
-//! the connection is open may inherit its descriptor and keep it open).
+//! reading there; bzinit closes the connection right after it.
 //! The full description is in `userspace/system/bzinit/README.md`.
 
-/// Where bzinit listens. A file mode of 0600 owned by root makes it a
-/// root-only door: the kernel refuses `connect` without write permission.
-pub const CONTROL_SOCKET_PATH: &str = "/system/run/bzinit.sock";
+/// Where bzinit listens: `/run`, the kernel's RAM file system for runtime
+/// state, so no dead name is left from an earlier boot. A file mode of 0600
+/// owned by root makes it a root-only door: the kernel refuses `connect`
+/// without write permission.
+pub const CONTROL_SOCKET_PATH: &str = "/run/bzinit.sock";
 
 /// Longest request line bzinit reads; a longer one is refused.
 pub const MAXIMUM_REQUEST_BYTES: usize = 256;

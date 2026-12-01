@@ -167,6 +167,10 @@ impl Inode for DevTty {
     fn inode_type(&self) -> InodeType { InodeType::CharDevice }
     fn is_terminal(&self) -> bool { true }
     fn stat(&self) -> InodeStat { InodeStat::char_device(self.inode_number) }
+    fn poll_events(&self) -> u32 {
+        // SAFETY: called from system call context with IRQs masked.
+        unsafe { crate::drivers::tty::tty_poll_events() }
+    }
 
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let bytes_read = unsafe { crate::drivers::tty::tty_read_bytes(buf) };

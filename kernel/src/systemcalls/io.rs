@@ -66,21 +66,33 @@ unsafe fn write_kernel_buffer(fd: i32, source_slice: &[u8], requested_length: us
         crate::uart::puts("\n");
     }
 
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let fd_table_arc = match fd_table_arc {
-        Some(arc) => arc,
-        None => return EBADF,
+    // The description is taken out of the table first: the write may sleep
+    // (a full pipe, the disk) and the table lock must not be held then.
+    let Some(table) = current_descriptor_table() else { return EBADF };
+    let (description, is_nonblock) = {
+        let guard = table.lock();
+        let Some(description) = guard.get_shared(fd as usize) else { return EBADF };
+        (description, crate::fs::vfs::FileDescriptorTable::mask_test(&guard.nonblock_mask, fd as usize))
     };
-    let mut guard = fd_table_arc.lock();
-    let result = if let Some(descriptor) = guard.get_mut(fd as usize) {
-        descriptor.write(source_slice)
-    } else {
-        return EBADF;
+    let result = match &*description {
+        // O_NONBLOCK on a pipe: write what fits, EAGAIN when nothing does
+        // (POSIX.1-2017 write(2)), instead of sleeping until a reader drains it.
+        crate::fs::vfs::FileDescriptor::Pipe(handle)
+            if is_nonblock && handle.end() == crate::fs::pipe::PipeEnd::WriteEnd =>
+        {
+            let buf = handle.buffer_mut();
+            if buf.is_read_closed() {
+                i64::MIN // broken pipe, below
+            } else if buf.available_to_write() == 0 {
+                EAGAIN
+            } else {
+                let count = buf.write_bytes(source_slice);
+                buf.wake_blocked_reader();
+                count as i64
+            }
+        }
+        _ => description.write(source_slice),
     };
-    drop(guard);
 
     // i64::MIN is the sentinel returned by FileDescriptor::write when the
     // read end of a pipe is closed.  POSIX.1-2017 write(2) requires:
@@ -128,76 +140,56 @@ pub(super) unsafe fn sys_read(fd: i32, buffer_ptr: *mut u8, length: usize) -> i6
 
 /// One read() into kernel memory; the caller copies the bytes out.
 unsafe fn read_into_kernel_buffer(fd: i32, destination_slice: &mut [u8]) -> i64 {
-
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let fd_table_arc = match fd_table_arc {
-        Some(arc) => arc,
-        None => return EBADF,
-    };
-    let mut guard = fd_table_arc.lock();
-    let is_nonblock = crate::fs::vfs::FileDescriptorTable::mask_test(&guard.nonblock_mask, fd as usize);
-
-    // If reading from the TTY (fd == stdin or any TTY fd), wire up the
-    // echo sink before acquiring the mutable descriptor reference so we
-    // avoid a simultaneous borrow of `guard`.
-    //
-    // Strategy: check fd 1 (stdout) now while we have a shared borrow,
-    // grab its raw PipeBuffer pointer if it is a write-end pipe, then do
-    // the mutable get_mut below.  The PipeBuffer is heap-allocated and
-    // lives as long as any handle to the pipe exists, so the raw pointer
-    // is stable for the duration of this syscall.
-    let is_tty_read = matches!(guard.get(fd as usize),
-        Some(crate::fs::vfs::FileDescriptor::Tty));
-    let echo_buf: *mut crate::fs::pipe::PipeBuffer = if is_tty_read {
-        if let Some(crate::fs::vfs::FileDescriptor::Pipe(stdout_handle)) = guard.get(1) {
-            use crate::fs::pipe::PipeEnd;
-            if stdout_handle.end() == PipeEnd::WriteEnd {
-                stdout_handle.buffer_mut() as *mut _
-            } else {
-                core::ptr::null_mut()
-            }
-        } else {
-            core::ptr::null_mut()
-        }
-    } else {
-        core::ptr::null_mut()
+    // Take the description (and, for a TTY read, the one on fd 1) out of
+    // the table, then read with no lock held: the read may sleep.
+    let Some(table) = current_descriptor_table() else { return EBADF };
+    let (description, standard_output, is_nonblock) = {
+        let guard = table.lock();
+        let Some(description) = guard.get_shared(fd as usize) else { return EBADF };
+        let is_nonblock = crate::fs::vfs::FileDescriptorTable::mask_test(&guard.nonblock_mask, fd as usize);
+        (description, guard.get_shared(1), is_nonblock)
     };
 
+    // A TTY read echoes what is typed. When fd 1 is the write end of a pipe
+    // (bzdisplayd's display pipe), the echo goes there too, so it shows on
+    // the screen. `standard_output` holds that pipe's description until the
+    // read ends, so the buffer the TTY driver points to cannot be freed by a
+    // sibling thread closing fd 1 meanwhile.
+    let is_tty_read = matches!(*description, crate::fs::vfs::FileDescriptor::Tty);
     if is_tty_read {
+        let echo_buf: *mut crate::fs::pipe::PipeBuffer = match standard_output.as_deref() {
+            Some(crate::fs::vfs::FileDescriptor::Pipe(stdout_handle))
+                if stdout_handle.end() == crate::fs::pipe::PipeEnd::WriteEnd => stdout_handle.buffer_mut(),
+            _ => core::ptr::null_mut(),
+        };
         crate::drivers::tty::tty_set_echo_sink(echo_buf);
     }
 
-    let result = if let Some(descriptor) = guard.get_mut(fd as usize) {
-        // Check O_NONBLOCK: if set and the descriptor is a pipe, attempt a
-        // non-blocking read and return EAGAIN instead of blocking.
-        if is_nonblock {
-            if let crate::fs::vfs::FileDescriptor::Pipe(handle) = descriptor {
-                use crate::fs::pipe::PipeEnd;
-                if handle.end() != PipeEnd::ReadEnd {
-                    return EAGAIN;
-                }
+    // O_NONBLOCK on a pipe: EAGAIN instead of blocking on an empty buffer.
+    let result = match &*description {
+        crate::fs::vfs::FileDescriptor::Pipe(handle) if is_nonblock => {
+            if handle.end() != crate::fs::pipe::PipeEnd::ReadEnd {
+                EBADF
+            } else {
                 let buf = handle.buffer_mut();
                 if buf.available_to_read() == 0 {
-                    if buf.is_write_closed() {
-                        return 0; // EOF
-                    }
-                    return EAGAIN;
+                    if buf.is_write_closed() { 0 } else { EAGAIN }
+                } else {
+                    let count = buf.read_bytes(destination_slice);
+                    // Space was freed: a writer blocked on the full pipe, or a
+                    // poller waiting for POLLOUT, may go on.
+                    crate::fs::pipe::space_freed(buf);
+                    count as i64
                 }
-                return buf.read_bytes(destination_slice) as i64;
             }
         }
-        descriptor.read(destination_slice)
-    } else {
-        EBADF
+        _ => description.read(destination_slice),
     };
 
     if is_tty_read {
         crate::drivers::tty::tty_clear_echo_sink();
     }
-
+    drop(standard_output);
     result
 }
 
@@ -302,7 +294,7 @@ pub(super) unsafe fn sys_openat(dirfd: i32, name_ptr: *const u8, flags: i32, mod
         // Absolute path: try ramfs first (service files, ELFs embedded at build
         // time), then fall back to VFS (tmpfs / devfs).
         if let Some(data) = crate::fs::ramfs_find(name) {
-            crate::fs::vfs::FileDescriptor::RamFsFile { data, position: 0 }
+            crate::fs::vfs::FileDescriptor::RamFsFile { data, position: crate::fs::vfs::FileOffset::new(0) }
         } else {
             match crate::fs::vfs_resolve(name) {
                 Ok(inode) => {
@@ -371,7 +363,7 @@ pub(super) unsafe fn sys_openat(dirfd: i32, name_ptr: *const u8, flags: i32, mod
     } else {
         // Bare name: try ramfs first, then VFS relative to cwd.
         if let Some(data) = crate::fs::ramfs_find(name) {
-            crate::fs::vfs::FileDescriptor::RamFsFile { data, position: 0 }
+            crate::fs::vfs::FileDescriptor::RamFsFile { data, position: crate::fs::vfs::FileOffset::new(0) }
         } else {
             match crate::fs::vfs_resolve(name) {
                 Ok(inode) => {
@@ -450,7 +442,8 @@ pub(super) unsafe fn sys_openat(dirfd: i32, name_ptr: *const u8, flags: i32, mod
         crate::fs::vfs::FileDescriptor::InoFile { inode, position, .. }
             if inode.inode_type() == crate::fs::InodeType::Directory && name.starts_with('/') =>
         {
-            let directory_path = crate::fs::vfs_resolve_with_path(name).ok().map(|(path, _)| path);
+            let directory_path = crate::fs::vfs_resolve_with_path(name).ok()
+                .map(|(path, _)| alloc::sync::Arc::new(crate::sync::SpinLock::new(path)));
             crate::fs::vfs::FileDescriptor::InoFile { inode, position, directory_path }
         }
         other => other,
@@ -535,15 +528,19 @@ pub(super) unsafe fn sys_pipe(fd_pair_ptr: *mut i32) -> i64 {
     }
     let write_fd = guard.install(write_descriptor);
     if write_fd < 0 {
-        guard.close(read_fd as usize);
+        let read_end = guard.close(read_fd as usize);
+        drop(guard);
+        drop(read_end);
         return EMFILE as i64;
     }
     drop(guard);
     // Like Linux, a pair the caller cannot receive is closed again.
     if let Err(error) = put_user(fd_pair_ptr as *mut [i32; 2], [read_fd, write_fd]) {
-        let mut guard = fd_table_arc.lock();
-        guard.close(read_fd as usize);
-        guard.close(write_fd as usize);
+        let closed = {
+            let mut guard = fd_table_arc.lock();
+            [guard.close(read_fd as usize), guard.close(write_fd as usize)]
+        };
+        drop(closed);
         return error;
     }
     0
@@ -666,6 +663,30 @@ pub(super) unsafe fn sys_unlink(dirfd: i32, name_ptr: *const u8) -> i64 {
 // Reference: patches/musl/arch/aarch64/kstat.h (frozen ABI).
 // ---------------------------------------------------------------------------
 
+/// What fstat reports for any open descriptor: (stat, st_dev, [atime,
+/// mtime, ctime]). Pipes and the terminal have no inode, so their type
+/// bits are made up here, as Linux reports S_IFIFO for a pipe and S_IFCHR
+/// for a terminal. Call it with no lock held: `stat()` may read the disk.
+pub(super) fn descriptor_stat(description: &crate::fs::vfs::FileDescriptor)
+    -> (crate::fs::InodeStat, u64, [crate::fs::FileTime; 3])
+{
+    let synthetic = |mode: u64, size: u64| crate::fs::InodeStat {
+        inode_number: 0, size, mode, nlinks: 1, uid: 0, gid: 0,
+    };
+    match description {
+        crate::fs::vfs::FileDescriptor::InoFile { inode, .. } => {
+            (inode.stat(), super::device_number(&**inode), inode.times())
+        }
+        // S_IFREG | r--r--r--.
+        crate::fs::vfs::FileDescriptor::RamFsFile { data, .. } => (synthetic(0o100444, data.len() as u64), 0, [(0, 0); 3]),
+        crate::fs::vfs::FileDescriptor::ProcFile(snapshot) => (synthetic(0o100444, snapshot.data.len() as u64), 0, [(0, 0); 3]),
+        // S_IFIFO, rw-------: the mode Linux gives the inode of pipe(2).
+        crate::fs::vfs::FileDescriptor::Pipe(_) => (synthetic(0o010600, 0), 0, [(0, 0); 3]),
+        // S_IFCHR | rw-rw-rw-.
+        crate::fs::vfs::FileDescriptor::Tty => (synthetic(0o020666, 0), 0, [(0, 0); 3]),
+    }
+}
+
 pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
     if fd < 0 {
         return EBADF;
@@ -676,53 +697,7 @@ pub(super) unsafe fn sys_fstat(fd: i32, stat_ptr: *mut u8) -> i64 {
         return EFAULT;
     }
 
-    // Retrieve stat from the fd table entry, outside the scheduler lock:
-    // stat() may sleep on the disk.
-    let fd_table = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process().map(|process| alloc::sync::Arc::clone(&process.file_descriptor_table))
-    });
-    let inode_stat = fd_table.and_then(|fd_table| {
-        let table = fd_table.lock();
-        match table.get(fd as usize) {
-            Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. }) => {
-                Some((inode.stat(), super::device_number(&**inode), inode.times()))
-            }
-            Some(crate::fs::vfs::FileDescriptor::RamFsFile { data, .. }) => {
-                Some((crate::fs::InodeStat {
-                    inode_number: 0,
-                    size: data.len() as u64,
-                    // S_IFREG = 0o100000 | r--r--r-- = 0o444.
-                    mode: 0o100444,
-                    nlinks: 1,
-                    uid: 0,
-                    gid: 0,
-                }, 0, [(0, 0); 3]))
-            }
-            Some(crate::fs::vfs::FileDescriptor::Pipe(_)) => {
-                Some((crate::fs::InodeStat {
-                    inode_number: 0,
-                    size: 0,
-                    // S_IFIFO = 0o010000 (Linux/POSIX named pipe file type bit).
-                    mode: 0o010000,
-                    nlinks: 1,
-                    uid: 0,
-                    gid: 0,
-                }, 0, [(0, 0); 3]))
-            }
-            Some(crate::fs::vfs::FileDescriptor::Tty) => {
-                Some((crate::fs::InodeStat {
-                    inode_number: 0,
-                    size: 0,
-                    // S_IFCHR = 0o020000 (character device) | rw-rw-rw- = 0o666.
-                    mode: 0o020666,
-                    nlinks: 1,
-                    uid: 0,
-                    gid: 0,
-                }, 0, [(0, 0); 3]))
-            }
-            _ => None,
-        }
-    });
+    let inode_stat = current_file(fd).map(|description| descriptor_stat(&description));
 
     let (stat, device, times) = match inode_stat {
         Some(s) => s,
@@ -775,13 +750,15 @@ pub(super) unsafe fn sys_close(fd: i32) -> i64 {
         Some(arc) => arc,
         None => return ESRCH,
     };
-    let mut guard = fd_table_arc.lock();
-    if guard.close(fd as usize) {
-        crate::fs::vfs::FileDescriptorTable::mask_clear(&mut guard.cloexec_mask, fd as usize);
-        crate::fs::vfs::FileDescriptorTable::mask_clear(&mut guard.nonblock_mask, fd as usize);
-        0
-    } else {
-        EBADF
+    // The description is dropped after the table is unlocked: closing the
+    // last end of a pipe or socket wakes the other side.
+    let closed = fd_table_arc.lock().close(fd as usize);
+    match closed {
+        Some(description) => {
+            drop(description);
+            0
+        }
+        None => EBADF,
     }
 }
 
@@ -793,18 +770,9 @@ pub(super) unsafe fn sys_seek(fd: i32, offset: i64, whence: i32) -> i64 {
     if fd < 0 {
         return EBADF;
     }
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let fd_table_arc = match fd_table_arc {
-        Some(arc) => arc,
-        None => return ESRCH,
-    };
-    let mut guard = fd_table_arc.lock();
-    if let Some(descriptor) = guard.get_mut(fd as usize) {
-        descriptor.seek(offset, whence)
-    } else {
-        EBADF
+    // seek reads the size of an inode, which may need the disk.
+    match current_file(fd) {
+        Some(description) => description.seek(offset, whence),
+        None => EBADF,
     }
 }

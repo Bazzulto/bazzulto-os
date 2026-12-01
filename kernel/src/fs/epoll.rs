@@ -11,9 +11,11 @@
 //
 // Design:
 //   - EpollInstance implements Inode; installed as a FileDescriptor::InoFile.
-//   - Readiness is checked synchronously — no kernel wait-queue wiring yet.
-//   - On timeout_ms > 0 the kernel yields and retries in a busy loop up to
-//     the deadline. This is correct for a single-core, IRQ-driven kernel.
+//   - Readiness is level-triggered: every epoll_wait asks each watched
+//     descriptor (`fs::poll::descriptor_events`); EPOLLET and EPOLLONESHOT
+//     are not implemented.
+//   - epoll_wait sleeps in `fs::poll::wait_for_change`, like poll: woken by
+//     any readiness change, the deadline or a signal.
 //
 // Reference:
 //   Linux fs/eventpoll.c.
@@ -31,11 +33,8 @@ use crate::fs::inode::{alloc_inode_number, DirEntry, FsError, Inode, InodeStat, 
 // epoll event flag constants (Linux ABI values)
 // ---------------------------------------------------------------------------
 
-/// EPOLLIN — fd is ready for reading.
-pub const EPOLLIN: u32 = 0x0001;
-
-/// EPOLLOUT — fd is ready for writing.
-pub const EPOLLOUT: u32 = 0x0004;
+// EPOLLIN (0x1) and EPOLLOUT (0x4) have the values of POLLIN and POLLOUT,
+// so `fs::poll::descriptor_events` answers in epoll's terms too.
 
 /// EPOLLERR — error condition on fd.
 pub const EPOLLERR: u32 = 0x0008;
@@ -182,8 +181,9 @@ impl EpollInstance {
 
     /// Fill `output_events` with ready events, up to `max_events` entries.
     ///
-    /// Returns the number of events written.  The caller must pass a slice of
-    /// at least `max_events` `EpollEvent` structs.
+    /// Returns the number of events written, and whether a watched
+    /// descriptor needs a scan every tick (`fs::poll::needs_periodic_scan`).
+    /// The caller must pass a slice of at least `max_events` `EpollEvent`s.
     ///
     /// # Safety
     /// Must be called with IRQs disabled.
@@ -191,15 +191,22 @@ impl EpollInstance {
         &self,
         output_events: &mut [EpollEvent],
         max_events: usize,
-    ) -> usize {
+    ) -> (usize, bool) {
         let inner = &*self.inner.get();
         let mut count = 0usize;
+        let mut periodic = false;
 
         for interest in &inner.interests {
             if count >= max_events {
                 break;
             }
-            let ready_events = check_fd_readiness(interest.watched_fd, interest.event_mask);
+            // A descriptor closed since epoll_ctl reports nothing (Linux
+            // drops the registration when the file goes).
+            let Some(description) = crate::systemcalls::current_file(interest.watched_fd) else { continue };
+            periodic |= crate::fs::poll::needs_periodic_scan(&description);
+            // EPOLLERR and EPOLLHUP are always reported (epoll_ctl(2)).
+            let ready_events = crate::fs::poll::descriptor_events(&description)
+                & (interest.event_mask | EPOLLERR | EPOLLHUP);
             if ready_events != 0 {
                 // Use core::ptr::write to work around the packed struct field
                 // alignment restriction (Rust rejects direct assignment via reference).
@@ -212,7 +219,7 @@ impl EpollInstance {
                 count += 1;
             }
         }
-        count
+        (count, periodic)
     }
 }
 
@@ -233,87 +240,4 @@ impl Inode for EpollInstance {
     fn create(&self, _name: &str) -> Result<Arc<dyn Inode>, FsError> { Err(FsError::NotDirectory) }
     fn mkdir(&self, _name: &str) -> Result<Arc<dyn Inode>, FsError> { Err(FsError::NotDirectory) }
     fn unlink(&self, _name: &str) -> Result<(), FsError> { Err(FsError::NotDirectory) }
-}
-
-// ---------------------------------------------------------------------------
-// Readiness checking
-// ---------------------------------------------------------------------------
-
-/// Check which of the requested `event_mask` flags are currently satisfied
-/// by file descriptor `fd` in the current process.
-///
-/// Returns a bitmask of ready events (subset of `event_mask`).
-///
-/// Rules:
-///   - Regular files and unknown inodes: always EPOLLIN | EPOLLOUT.
-///   - Pipes: EPOLLIN if bytes available, EPOLLOUT always.
-///   - PTY master: EPOLLIN if slave_to_master has bytes, EPOLLOUT always.
-///   - Invalid fd: EPOLLERR.
-///
-/// # Safety
-/// Must be called with IRQs disabled (scheduler and PTY table access).
-unsafe fn check_fd_readiness(fd: i32, event_mask: u32) -> u32 {
-    if fd < 0 {
-        return EPOLLERR & event_mask;
-    }
-
-    let fd_index = fd as usize;
-
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let fd_table_arc = match fd_table_arc {
-        Some(arc) => arc,
-        None => return EPOLLERR & event_mask,
-    };
-    let mut guard = fd_table_arc.lock();
-
-    let descriptor = match guard.get_mut(fd_index) {
-        Some(descriptor) => descriptor,
-        None => return EPOLLERR & event_mask,
-    };
-
-    let mut ready: u32 = 0;
-
-    match descriptor {
-        crate::fs::vfs::FileDescriptor::Pipe(pipe_handle) => {
-            use crate::fs::pipe::PipeEnd;
-            match pipe_handle.end() {
-                PipeEnd::ReadEnd => {
-                    let bytes_available = pipe_handle.buffer_mut().available_to_read();
-                    if bytes_available > 0 {
-                        ready |= EPOLLIN;
-                    }
-                }
-                PipeEnd::WriteEnd => {
-                    ready |= EPOLLOUT;
-                }
-            }
-        }
-        crate::fs::vfs::FileDescriptor::InoFile { .. } => {
-            // Without Any-based downcasting (not available in no_std), we
-            // cannot distinguish PTY master inodes from other CharDevice
-            // inodes at this layer. Treat all inode-backed fds as always
-            // ready — correct for regular files and a conservative
-            // approximation for devices.
-            ready |= EPOLLIN | EPOLLOUT;
-        }
-        // All other descriptor types are always ready.
-        _ => {
-            ready |= EPOLLIN | EPOLLOUT;
-        }
-    }
-
-    ready & event_mask
-}
-
-/// Public wrapper around `check_fd_readiness` for use by the `select(2)` syscall.
-///
-/// Returns a bitmask of ready events (subset of `event_mask`).
-///
-/// # Safety
-/// Must be called with IRQs disabled (scheduler and VFS access).
-pub unsafe fn check_fd_readiness_for_select(fd: i32, event_mask: u32) -> u32 {
-    check_fd_readiness(fd, event_mask)
 }

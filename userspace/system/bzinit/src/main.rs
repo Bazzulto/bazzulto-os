@@ -8,8 +8,8 @@
 //!   4. Topological sort by dependency
 //!   5. Spawn services in order, open the control socket (`control.rs`)
 //!   6. Main loop: reap children, start services whose backoff has run out,
-//!      SIGKILL services that ignored SIGTERM, write state, then sleep until
-//!      the next deadline (at most `MAXIMUM_SLEEP_MILLISECONDS`)
+//!      SIGKILL services that ignored SIGTERM, write state, then `poll` the
+//!      child-exit pipe and the control socket until the next deadline
 
 #![no_std]
 #![no_main]
@@ -26,11 +26,10 @@ mod service_policy;
 mod supervisor;
 mod toml_parser;
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
-use bazzulto_concurrency::Mutex;
-use bazzulto_system::time::{Duration, Time};
+use core::sync::atomic::{AtomicI32, Ordering};
 use bazzulto_system::raw;
+use bazzulto_system::signal::Signal;
 use bazzulto_io::directory::Directory;
 use bazzulto_io::file::File;
 use bazzulto_io::stream::{stdout, stderr};
@@ -94,37 +93,109 @@ fn main() {
     boot_services(&mut services, &order, display_pipe);
     write_state(&services);
 
-    // Step 5 — the control socket, served by a thread of its own.
-    let services = Arc::new(Mutex::new(services));
-    control::start_control_socket(Arc::clone(&services));
+    // Step 5 — the control socket and the child-exit pipe.
+    let control_listener = control::open_control_socket();
+    let child_exit_pipe = open_child_exit_pipe();
 
-    // Step 6 — main loop. It never blocks in `wait`: a restart or a SIGKILL
-    // may be due while no child exits, and `bzctl start` only sets a
-    // deadline for this loop to act on. It sleeps until the earliest
-    // deadline instead, but at most MAXIMUM_SLEEP_MILLISECONDS, so an exit
-    // is noticed (and the zombie reaped) within that time.
+    // Step 6 — main loop. Each round reaps what exited, acts on the
+    // deadlines that came (a restart after its backoff, a SIGKILL after the
+    // stop timeout), then sleeps in `poll` until one of three things:
+    //   - a child exits: the SIGCHLD handler writes a byte to the child-exit
+    //     pipe (the "self-pipe trick"), so the exit wakes `poll` even if it
+    //     happens between the reap and the `poll`;
+    //   - `bzctl` connects to the control socket;
+    //   - the next deadline comes (the timeout; none: no limit).
+    // A request may set a deadline to "now" (`bzctl start`); the next round
+    // acts on it at once.
     loop {
-        let sleep_milliseconds = {
-            let mut table = services.lock();
-            let mut changed = reap_children(&mut table, display_pipe);
-            let now = now_milliseconds();
-            changed |= run_due_timers(&mut table, now, display_pipe);
-            if changed {
-                write_state(&table);
+        drain(child_exit_pipe);
+        let now = now_milliseconds();
+        let mut changed = reap_children(&mut services, display_pipe);
+        changed |= run_due_timers(&mut services, now, display_pipe);
+        if changed {
+            write_state(&services);
+        }
+        let mut timeout_milliseconds = next_deadline(&services)
+            .map_or(-1, |deadline| deadline.saturating_sub(now).min(i32::MAX as u64) as i32);
+        if child_exit_pipe < 0 && !(0..=FALLBACK_REAP_MILLISECONDS).contains(&timeout_milliseconds) {
+            // Without the pipe nothing announces an exit: look once a second.
+            timeout_milliseconds = FALLBACK_REAP_MILLISECONDS;
+        }
+
+        // struct pollfd { fd: i32, events: i16, revents: i16 } × 2; a
+        // negative fd (no pipe, no socket) is skipped by poll.
+        let mut entries = [0u8; 16];
+        for (entry, fd) in entries.chunks_exact_mut(8).zip([child_exit_pipe, control_listener.unwrap_or(-1)]) {
+            entry[0..4].copy_from_slice(&fd.to_le_bytes());
+            entry[4..6].copy_from_slice(&POLLIN.to_le_bytes());
+        }
+        // EINTR (the SIGCHLD handler ran) needs nothing: the next round reaps.
+        if raw::raw_poll(entries.as_mut_ptr(), 2, timeout_milliseconds) > 0 {
+            let control_revents = i16::from_le_bytes([entries[14], entries[15]]);
+            if let Some(listener) = control_listener {
+                if control_revents & POLLIN != 0 {
+                    control::serve_one(listener, &mut services);
+                }
             }
-            next_deadline(&table)
-                .map_or(MAXIMUM_SLEEP_MILLISECONDS, |deadline| deadline.saturating_sub(now))
-                .clamp(1, MAXIMUM_SLEEP_MILLISECONDS)
-        };
-        let _ = Time::sleep(Duration::ms(sleep_milliseconds));
+        }
     }
 }
 
-/// Longest sleep of the main loop: the worst-case delay between a service's
-/// exit and bzinit noticing it. The kernel has no blocking wait for "a child
-/// exited or a socket is readable or a time came", so bzinit polls at this
-/// rate when nothing else is due.
-const MAXIMUM_SLEEP_MILLISECONDS: u64 = 100;
+/// `struct pollfd` events bit (Linux value).
+const POLLIN: i16 = 0x1;
+
+/// How often the loop reaps when the child-exit pipe could not be made.
+const FALLBACK_REAP_MILLISECONDS: i32 = 1000;
+
+// ---------------------------------------------------------------------------
+// Child exits: SIGCHLD and the self-pipe
+// ---------------------------------------------------------------------------
+
+/// Write end of the child-exit pipe, for the SIGCHLD handler (-1: none).
+static CHILD_EXIT_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+/// fcntl commands and flags (Linux values).
+const F_SETFD: i32 = 2;
+const F_SETFL: i32 = 4;
+const FD_CLOEXEC: u64 = 1;
+const O_NONBLOCK: u64 = 0x800;
+
+/// The kernel sends SIGCHLD to bzinit whenever a child (a service, or an
+/// orphan it adopted) exits. The handler only writes one byte to the pipe,
+/// which is async-signal-safe; the main loop reaps.
+unsafe extern "C" fn on_child_exit(_signal: i32) {
+    let fd = CHILD_EXIT_WRITE_FD.load(Ordering::Relaxed);
+    let byte = 1u8;
+    // O_NONBLOCK: a pipe already full of unread bytes says enough.
+    raw::raw_write(fd, &byte, 1);
+}
+
+/// Create the child-exit pipe and install the SIGCHLD handler. Both ends
+/// are non-blocking and close-on-exec, so no service inherits them.
+/// Returns the read end, or -1 when the pipe cannot be made (the loop then
+/// reaps every `FALLBACK_REAP_MILLISECONDS`).
+fn open_child_exit_pipe() -> i32 {
+    let mut fd_pair = [-1i32; 2];
+    if raw::raw_pipe(fd_pair.as_mut_ptr()) < 0 {
+        let _ = stderr().write_line("bzinit: warn: no child-exit pipe; exits are noticed late");
+        return -1;
+    }
+    for fd in fd_pair {
+        raw::raw_fcntl(fd, F_SETFD, FD_CLOEXEC);
+        raw::raw_fcntl(fd, F_SETFL, O_NONBLOCK);
+    }
+    CHILD_EXIT_WRITE_FD.store(fd_pair[1], Ordering::Relaxed);
+    if Signal::handle(Signal::Chld, on_child_exit).is_err() {
+        let _ = stderr().write_line("bzinit: warn: cannot catch SIGCHLD; exits are noticed late");
+    }
+    fd_pair[0]
+}
+
+/// Read everything waiting in the (non-blocking) child-exit pipe.
+fn drain(read_fd: i32) {
+    let mut buffer = [0u8; 64];
+    while read_fd >= 0 && raw::raw_read(read_fd, buffer.as_mut_ptr(), buffer.len()) > 0 {}
+}
 
 // ---------------------------------------------------------------------------
 // Service file loading

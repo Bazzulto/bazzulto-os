@@ -254,6 +254,19 @@ impl FifoInode {
 }
 
 impl Inode for FifoInode {
+    /// Readable while bytes wait, writable while there is room (the whole
+    /// ring is only `PIPE_BUF` bytes, so waiting for a `PIPE_BUF` of room as
+    /// a pipe does would mean waiting for it to be empty). The open counts
+    /// never drop to zero here, so there is no POLLHUP or POLLERR.
+    fn poll_events(&self) -> u32 {
+        // SAFETY: single-core, IRQs disabled.
+        let buffer = unsafe { &*self.inner.get() };
+        let mut events = 0;
+        if buffer.available_to_read() > 0 { events |= crate::fs::poll::POLLIN; }
+        if buffer.available_to_write() > 0 { events |= crate::fs::poll::POLLOUT; }
+        events
+    }
+
     fn inode_type(&self) -> InodeType {
         InodeType::Fifo
     }
@@ -296,6 +309,8 @@ impl Inode for FifoInode {
 
             if buffer.available_to_read() > 0 {
                 let bytes_read = buffer.consume_bytes(destination);
+                // Space was freed: a poller waiting for POLLOUT scans again.
+                crate::fs::poll::readiness_changed();
                 // Wake a writer that was blocked on a full buffer.
                 if let Some(writer_pid) = buffer.blocked_writer_pid.take() {
                     unsafe {
@@ -358,6 +373,7 @@ impl Inode for FifoInode {
             if written > 0 {
                 total_written += written;
                 remaining = &remaining[written..];
+                crate::fs::poll::readiness_changed();
                 // Wake a reader that was blocked waiting for data.
                 if let Some(reader_pid) = buffer.blocked_reader_pid.take() {
                     unsafe {

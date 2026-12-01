@@ -33,6 +33,8 @@ Input has two sources.
 The virtio keyboard interrupt calls `tty_receive_char`.
 Serial input is polled: while it waits, `tty_read_bytes` calls `uart_receive_nonblocking` and feeds each byte to the same `cooked_mode_process_byte`.
 
+`poll`, `select` and `epoll_wait` ask `tty_poll_events`: the terminal is readable once a read would return at once, a whole line in cooked mode and any byte in raw mode (POSIX.1-2017 §11.1.5), and always writable. `tty_receive_char` announces a key with `fs::poll::readiness_changed`; serial bytes announce nothing, so a poller watching the terminal looks again every tick (`fs::poll::needs_periodic_scan`).
+
 While nothing is ready, the reader calls `scheduler::schedule_next`, then unmasks IRQs and executes `WFI` (Wait For Interrupt), then masks them again.
 Why: if the shell is the only runnable process, `schedule_next` returns at once with IRQs still masked, and the keyboard interrupt could never fire.
 An unmasked pending IRQ makes `WFI` return immediately, so no key is lost (ARM ARM DDI 0487, "WFI").
@@ -71,7 +73,7 @@ It reports its grid to the terminal with `tty_set_winsize`; once `bzdisplayd` st
 ## Pseudo-terminals
 
 `pty.rs` keeps a fixed table of 16 pairs (`PTY_MAX`).
-Opening `/dev/ptmx` calls `pty_allocate` and returns the master; opening `/dev/pts/N` returns the slave. Both paths are special-cased by name in `sys_open` (`kernel/src/systemcalls/io.rs`).
+Opening `/dev/ptmx` calls `pty_allocate` and returns the master; opening `/dev/pts/N` returns the slave. Both paths are special-cased by name in `sys_open` (`kernel/src/systemcalls/io.rs`). `TIOCGPTN` (musl's `ptsname`) finds the pair through `Inode::pty_master_index`, and the pair returns to the pool when the master's last descriptor is closed. Each side is readable while the other side's writes wait and writable while its outgoing ring has room; every read and write calls `fs::poll::readiness_changed`.
 Each pair is two ring buffers: master writes go to `master_to_slave`, slave writes go to `slave_to_master`.
 
 ## Who calls it, and what it calls

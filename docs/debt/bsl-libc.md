@@ -47,14 +47,6 @@ What counts as debt, and how to add an item: [README](README.md).
 
 ## musl
 
-### `ppoll` passes a `timespec` to a millisecond system call
-
-- Where: `userspace/libraries/libc/patches/musl/arch/aarch64/bits/syscall.h.in` (`__NR_ppoll` 49, which is Bazzulto `poll`).
-- Limitation: syscall 49 takes `poll`'s millisecond timeout. musl's `ppoll()` passes a `timespec` pointer; only `poll()` and `pause()` (patched) call it correctly.
-- Impact: `ppoll()` with a timeout waits for a wrong, pointer-derived time.
-- Fix: patch `ppoll` to convert the `timespec` (and apply the signal mask), or add a real `ppoll` system call.
-- Issue: none yet.
-
 ### `wordexp` runs `/bin/sh`
 
 - Where: `userspace/libraries/libc/musl/src/misc/wordexp.c` (`execl("/bin/sh", ...)`).

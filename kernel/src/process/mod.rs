@@ -774,8 +774,13 @@ pub struct Process {
     ///
     /// Modified only from process context via `sigprocmask()`.
     pub signal_mask: u64,
-    /// Mask to reinstate after the handler of a signal that ended sigsuspend().
+    /// Mask to reinstate after the handler of a signal that ended sigsuspend()
+    /// (or ppoll / pselect, which run with a temporary mask the same way).
     pub sigsuspend_saved_mask: Option<u64>,
+    /// While this task sleeps in poll, select or epoll_wait: the
+    /// readiness sequence it saw before its last scan (`fs::poll`). Any
+    /// later `readiness_changed` wakes it (`Scheduler::wake_pollers`).
+    pub poll_sequence: Option<u64>,
 
     /// Per-signal disposition. Protected by the scheduler lock.
     ///
@@ -1045,6 +1050,7 @@ impl Process {
             pending_signals: AtomicU64::new(0),
             signal_mask: 0,
             sigsuspend_saved_mask: None,
+            poll_sequence: None,
             signal_handlers: [SignalAction::Default; SIGNAL_COUNT],
             signal_stack: None,
             on_signal_stack: false,

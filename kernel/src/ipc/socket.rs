@@ -165,10 +165,11 @@ pub struct UnixSocket {
     pub receive_buffer: SocketBuffer,
     /// Queued SCM_RIGHTS file descriptors awaiting recvmsg.
     ///
-    /// Each entry is a batch of kernel-side fd indices (cloned from the sender)
-    /// that the next recvmsg call will install into the receiver's FdTable.
+    /// Each entry is a batch of open file descriptions (shared with the
+    /// sender, as on Linux) that the next recvmsg call will install into the
+    /// receiver's FdTable.
     /// Entries are consumed FIFO.
-    pub ancillary_fds: VecDeque<Vec<crate::fs::vfs::FileDescriptor>>,
+    pub ancillary_fds: VecDeque<Vec<Arc<crate::fs::vfs::FileDescriptor>>>,
     /// Indices of server-side connected sockets waiting to be accepted.
     pub accept_queue: VecDeque<usize>,
     /// PIDs blocked in recv waiting for data.
@@ -284,6 +285,14 @@ pub struct SocketInode {
     /// Once that socket is closed its slot can be reused, and the name must
     /// not lead to the newcomer.
     bound_socket: u64,
+    /// Permission bits, owner and group of a name in a RAM directory
+    /// (`/run`, tmpfs), which keeps no inode of its own: `bind` sets them
+    /// like any new file's, `chmod` and `chown` change them, and `connect`
+    /// checks them (write permission). A name on Btrfs keeps them on disk
+    /// (`BoundSocketInode`) instead.
+    permissions: core::sync::atomic::AtomicU32,
+    uid: core::sync::atomic::AtomicU32,
+    gid: core::sync::atomic::AtomicU32,
 }
 
 // SAFETY: single-core, IRQs disabled during all accesses.
@@ -297,6 +306,9 @@ impl SocketInode {
             table_index,
             owns_slot: true,
             bound_socket: 0,
+            permissions: core::sync::atomic::AtomicU32::new(0o666),
+            uid: core::sync::atomic::AtomicU32::new(0),
+            gid: core::sync::atomic::AtomicU32::new(0),
         })
     }
 
@@ -311,6 +323,9 @@ impl SocketInode {
             table_index,
             owns_slot: false,
             bound_socket,
+            permissions: core::sync::atomic::AtomicU32::new(0o666),
+            uid: core::sync::atomic::AtomicU32::new(0),
+            gid: core::sync::atomic::AtomicU32::new(0),
         })
     }
 }
@@ -362,6 +377,8 @@ unsafe fn release_socket(index: usize) {
             }
         });
     }
+    // The peer now reads end of file (POLLHUP).
+    crate::fs::poll::readiness_changed();
     drop(released);
 }
 
@@ -374,17 +391,30 @@ impl Inode for SocketInode {
     }
 
     fn stat(&self) -> InodeStat {
+        use core::sync::atomic::Ordering::Relaxed;
         InodeStat {
             inode_number: self.inode_number,
             size: 0,
-            // S_IFSOCK | 0o666. The type bits also tell a disk directory's
-            // `link_child` to write a socket inode for it.
+            // S_IFSOCK | permissions. The type bits also tell a disk
+            // directory's `link_child` to write a socket inode for it.
             // Reference: POSIX.1-2017 <sys/stat.h> S_IFSOCK.
-            mode: 0o140666,
+            mode: 0o140000 | self.permissions.load(Relaxed) as u64,
             nlinks: 1,
-            uid: 0,
-            gid: 0,
+            uid: self.uid.load(Relaxed),
+            gid: self.gid.load(Relaxed),
         }
+    }
+
+    fn set_mode(&self, mode: u64) -> Result<(), FsError> {
+        self.permissions.store(mode as u32 & 0o7777, core::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_owner(&self, uid: u32, gid: u32) -> Result<(), FsError> {
+        // u32::MAX leaves a field as it is (chown(2) with -1).
+        if uid != u32::MAX { self.uid.store(uid, core::sync::atomic::Ordering::Relaxed); }
+        if gid != u32::MAX { self.gid.store(gid, core::sync::atomic::Ordering::Relaxed); }
+        Ok(())
     }
 
     fn ipc_table_index(&self) -> Option<(u8, usize)> {
@@ -406,6 +436,11 @@ impl Inode for SocketInode {
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         // SAFETY: called from syscall context with IRQs disabled.
         unsafe { socket_receive_bytes(self.table_index, buf) }
+    }
+
+    fn poll_events(&self) -> u32 {
+        // SAFETY: called from syscall context with IRQs disabled.
+        unsafe { socket_poll_events(self.table_index) }
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> Result<usize, FsError> {
@@ -520,6 +555,47 @@ unsafe fn get_socket_table_index(fd: i32) -> Option<usize> {
     None
 }
 
+/// `poll` events of socket `table_index`, as Linux reports them for an
+/// AF_UNIX socket (net/unix/af_unix.c `unix_poll`):
+///   - listening: POLLIN while a connection waits in the accept queue;
+///   - connected: POLLIN while bytes wait or after the read side was shut
+///     down or the peer closed (then also POLLHUP: end of file); POLLOUT
+///     while the peer's receive buffer has room;
+///   - not connected (just created or bound): POLLOUT and POLLHUP for a
+///     stream socket, which has nothing to read and no peer; a datagram
+///     socket is writable and readable when bytes wait.
+///
+/// # Safety
+/// Must be called with IRQs disabled.
+unsafe fn socket_poll_events(table_index: usize) -> u32 {
+    use crate::fs::poll::{POLLHUP, POLLIN, POLLOUT};
+    with_socket_table(|table| {
+        let Some(socket) = table.entries[table_index].as_ref() else { return POLLHUP };
+        let mut events = 0;
+        if socket.receive_buffer.available_bytes() > 0 || socket.shutdown_read {
+            events |= POLLIN;
+        }
+        match socket.state {
+            SocketState::Listening => {
+                if !socket.accept_queue.is_empty() { events |= POLLIN; }
+            }
+            SocketState::Connected => match socket.peer_index.and_then(|peer| table.entries[peer].as_ref()) {
+                Some(peer) => {
+                    if peer.receive_buffer.free_bytes() > 0 && !socket.shutdown_write { events |= POLLOUT; }
+                }
+                // The peer is gone: reads return end of file, writes EPIPE.
+                None => events |= POLLIN | POLLHUP | POLLOUT,
+            },
+            SocketState::Unbound | SocketState::Bound if socket.socket_type == SocketType::Stream => {
+                events |= POLLOUT | POLLHUP;
+            }
+            SocketState::Unbound | SocketState::Bound => events |= POLLOUT,
+            SocketState::Closed => events |= POLLHUP,
+        }
+        events
+    })
+}
+
 /// Block the caller on one of a socket's waiter lists until data, a
 /// connection or a shutdown wakes it, then let it re-check the socket.
 ///
@@ -568,6 +644,8 @@ unsafe fn socket_receive_bytes(table_index: usize, buf: &mut [u8]) -> Result<usi
             let socket = table.entries[table_index].as_mut()?;
             if socket.receive_buffer.available_bytes() > 0 {
                 let bytes_read = socket.receive_buffer.read(buf);
+                // Room for the peer's writes (POLLOUT on its end).
+                crate::fs::poll::readiness_changed();
                 Some(Ok(bytes_read))
             } else if socket.shutdown_read {
                 // EOF — the read side has been shut down.
@@ -619,12 +697,13 @@ unsafe fn socket_send_bytes(table_index: usize, buf: &[u8]) -> Result<usize, FsE
         (written, waiter)
     });
 
-    // Wake any process blocked in recv on the peer socket.
+    // Wake any process blocked in recv on the peer socket, and pollers.
     if let Some(waiter_pid) = waiter_to_wake {
         crate::scheduler::with_scheduler(|scheduler| {
             scheduler.unblock(waiter_pid);
         });
     }
+    crate::fs::poll::readiness_changed();
 
     if bytes_written == 0 && !buf.is_empty() {
         Err(FsError::WouldBlock)
@@ -706,8 +785,8 @@ pub unsafe fn sys_socket(domain: i32, socket_type_flags: i32, _protocol: i32) ->
         return EAFNOSUPPORT;
     }
 
-    // Strip SOCK_NONBLOCK (0x800) and SOCK_CLOEXEC (0x80000) flag bits.
-    let base_type = socket_type_flags & !(0x800 | 0x80000);
+    // The type, without the SOCK_NONBLOCK and SOCK_CLOEXEC flag bits.
+    let base_type = socket_type_flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
     let socket_type = match base_type {
         1 => SocketType::Stream,
         2 => SocketType::Datagram,
@@ -741,9 +820,29 @@ pub unsafe fn sys_socket(domain: i32, socket_type_flags: i32, _protocol: i32) ->
         Some(arc) => {
             let mut guard = arc.lock();
             let fd = guard.install(descriptor);
-            if fd < 0 { EMFILE } else { fd as i64 }
+            if fd < 0 {
+                return EMFILE;
+            }
+            apply_socket_type_flags(&mut guard, fd as usize, socket_type_flags);
+            fd as i64
         }
         None => ESRCH,
+    }
+}
+
+/// SOCK_NONBLOCK and SOCK_CLOEXEC, which socket(2) and socketpair(2) take
+/// in the type argument (Linux values: O_NONBLOCK and O_CLOEXEC).
+const SOCK_NONBLOCK: i32 = 0x800;
+const SOCK_CLOEXEC: i32 = 0x80000;
+
+/// Set the descriptor flags that `socket_type_flags` asks for on `fd`.
+fn apply_socket_type_flags(table: &mut crate::fs::vfs::FileDescriptorTable, fd: usize, socket_type_flags: i32) {
+    use crate::fs::vfs::FileDescriptorTable;
+    if socket_type_flags & SOCK_CLOEXEC != 0 {
+        FileDescriptorTable::mask_set(&mut table.cloexec_mask, fd);
+    }
+    if socket_type_flags & SOCK_NONBLOCK != 0 {
+        FileDescriptorTable::mask_set(&mut table.nonblock_mask, fd);
     }
 }
 
@@ -1011,12 +1110,14 @@ pub unsafe fn sys_connect(sockfd: i32, addr_ptr: u64, addr_len: usize) -> i64 {
         listening.accept_waiters.pop_front()
     });
 
-    // Wake an accept waiter if any.
+    // Wake an accept waiter if any, and pollers: the listening socket is
+    // now readable (POSIX: a pending connection makes it ready for reading).
     if let Some(waiter_pid) = accept_waiter {
         crate::scheduler::with_scheduler(|scheduler| {
             scheduler.unblock(waiter_pid);
         });
     }
+    crate::fs::poll::readiness_changed();
 
     0
 }
@@ -1110,6 +1211,7 @@ pub unsafe fn sys_shutdown(sockfd: i32, how: i32) -> i64 {
             scheduler.unblock(*waiter_pid);
         }
     });
+    crate::fs::poll::readiness_changed();
 
     0
 }
@@ -1194,7 +1296,7 @@ pub unsafe fn sys_socketpair(
         return EFAULT;
     }
 
-    let base_type = socket_type_flags & !(0x800 | 0x80000);
+    let base_type = socket_type_flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC);
     let socket_type = match base_type {
         1 => SocketType::Stream,
         2 => SocketType::Datagram,
@@ -1251,6 +1353,11 @@ pub unsafe fn sys_socketpair(
             let fd_b = guard.install(
                 crate::fs::vfs::FileDescriptor::InoFile { inode: inode_b, position: crate::fs::vfs::FileOffset::new(0), directory_path: None }
             );
+            for fd in [fd_a, fd_b] {
+                if fd >= 0 {
+                    apply_socket_type_flags(&mut guard, fd as usize, socket_type_flags);
+                }
+            }
             (fd_a, fd_b)
         }
         None => return ESRCH,
@@ -1346,7 +1453,7 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
     let control_ptr = read_u64_at(&message_header, 32);
     let control_len = read_u64_at(&message_header, 40) as usize;
 
-    let mut fds_to_pass: Vec<crate::fs::vfs::FileDescriptor> = Vec::new();
+    let mut fds_to_pass: Vec<Arc<crate::fs::vfs::FileDescriptor>> = Vec::new();
 
     if control_len >= CMSGHDR_SIZE && control_ptr != 0 {
         if !validate_user_pointer(control_ptr, control_len) {
@@ -1381,27 +1488,12 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
                 return error;
             }
 
-            // Duplicate each fd from the sender's FdTable.
-            let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-                scheduler.current_process()
-                    .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-            });
-            let fd_table_arc = match fd_table_arc {
-                Some(arc) => arc,
-                None => return EBADF,
-            };
-            let guard = fd_table_arc.lock();
-
+            // Take a reference to each open file description: the receiver
+            // gets the same description (offset and all), as with dup.
             for i in 0..fd_count {
                 let passed_fd = read_i32_at(&passed_fd_bytes, i * 4);
-                if passed_fd < 0 {
-                    return EBADF;
-                }
-                match guard.get(passed_fd as usize) {
-                    Some(descriptor) => match descriptor.dup() {
-                        Some(duped) => fds_to_pass.push(duped),
-                        None => return EBADF,
-                    },
+                match crate::systemcalls::current_file(passed_fd) {
+                    Some(description) => fds_to_pass.push(description),
                     None => return EBADF,
                 }
             }
@@ -1443,12 +1535,13 @@ pub unsafe fn sys_sendmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
             peer.ancillary_fds.push_back(fds_to_pass);
         }
 
-        // Wake any blocked receivers.
+        // Wake any blocked receivers, and pollers.
         if let Some(waiter_pid) = peer.receive_waiters.pop_front() {
             crate::scheduler::with_scheduler(|scheduler| {
                 scheduler.unblock(waiter_pid);
             });
         }
+        crate::fs::poll::readiness_changed();
 
         written as i64
     })
@@ -1513,6 +1606,9 @@ pub unsafe fn sys_recvmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
         };
         socket.receive_buffer.read(&mut received) as i64
     });
+    if bytes_read > 0 {
+        crate::fs::poll::readiness_changed();
+    }
 
     if bytes_read < 0 {
         return bytes_read; // error from inner closure
@@ -1536,7 +1632,7 @@ pub unsafe fn sys_recvmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
     let control_ptr = read_u64_at(&message_header, 32);
     let control_len = read_u64_at(&message_header, 40) as usize;
 
-    let ancillary_fds = with_socket_table(|table| -> Option<Vec<crate::fs::vfs::FileDescriptor>> {
+    let ancillary_fds = with_socket_table(|table| -> Option<Vec<Arc<crate::fs::vfs::FileDescriptor>>> {
         let socket = table.entries[socket_index].as_mut()?;
         socket.ancillary_fds.pop_front()
     });
@@ -1552,8 +1648,8 @@ pub unsafe fn sys_recvmsg(fd: i32, msg_ptr: u64, _flags: i32) -> i64 {
             let mut new_fds: Vec<i32> = Vec::with_capacity(fds.len());
             {
                 let mut guard = arc.lock();
-                for descriptor in fds {
-                    new_fds.push(guard.install(descriptor));
+                for description in fds {
+                    new_fds.push(guard.install_shared(description));
                 }
             }
 

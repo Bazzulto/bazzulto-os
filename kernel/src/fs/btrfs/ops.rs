@@ -405,8 +405,16 @@ impl BtrfsVolume {
 
     fn add_entry(&mut self, directory: u64, name: &str, child: u64, file_type: u8, changes: &mut Vec<Change>) {
         let entry = build_directory_entry(child, file_type, self.generation, name);
-        // Index 0 and 1 are reserved for "." and "..".
-        let index = self.entries(directory).last().map(|(index, _)| index + 1).unwrap_or(2);
+        // Index 0 and 1 are reserved for "." and "..". An entry this same
+        // transaction already added (RENAME_EXCHANGE adds two to one
+        // directory) counts too, or both would get the same index.
+        let pending_last = changes.iter()
+            .filter(|(key, value)| key.objectid == directory && key.item_type == BTRFS_DIR_INDEX_KEY && value.is_some())
+            .map(|(key, _)| key.offset)
+            .max();
+        let index = self.entries(directory).last().map(|(index, _)| *index)
+            .max(pending_last)
+            .map_or(2, |last| last + 1);
 
         // Names whose hashes collide share one DIR_ITEM.
         let item_key = BtrfsKey::new(directory, BTRFS_DIR_ITEM_KEY, btrfs_name_hash(&crate::fs::encode_name_text(name)));
@@ -559,17 +567,40 @@ impl BtrfsVolume {
 
     /// Move a name, replacing what `new_name` names, in one transaction
     /// (POSIX rename(2)).
+    /// rename / renameat2 within one volume, as one transaction: either
+    /// every directory entry and back reference changes, or none does.
+    /// `flags` (checked here again, under the volume lock, so no other
+    /// task can create or remove `new_name` in between):
+    /// `RENAME_NOREPLACE` refuses an existing `new_name`; `RENAME_EXCHANGE`
+    /// swaps the two names, which may be of different types, so each
+    /// directory entry points at the other inode afterwards.
     pub(super) fn rename(
-        &mut self, directory: u64, name: &str, new_directory: u64, new_name: &str,
+        &mut self, directory: u64, name: &str, new_directory: u64, new_name: &str, flags: u32,
     ) -> Result<(), FsError> {
+        use crate::fs::inode::{RENAME_EXCHANGE, RENAME_NOREPLACE};
         if !valid_name(new_name) { return Err(FsError::InvalidArgument); }
         let entry = self.lookup_entry(directory, name).ok_or(FsError::NotFound)?;
         let is_directory = entry.file_type == BTRFS_FT_DIR;
         if is_directory && self.is_inside(new_directory, entry.objectid) {
             return Err(FsError::InvalidArgument);
         }
+        let existing = self.lookup_entry(new_directory, new_name);
         let mut changes = Vec::new();
-        if let Some(existing) = self.lookup_entry(new_directory, new_name) {
+        if flags & RENAME_EXCHANGE != 0 {
+            let other = existing.ok_or(FsError::NotFound)?;
+            if other.objectid == entry.objectid { return Ok(()); }
+            // Neither directory may end up inside itself.
+            if other.file_type == BTRFS_FT_DIR && self.is_inside(directory, other.objectid) {
+                return Err(FsError::InvalidArgument);
+            }
+            self.remove_entry(directory, name, entry.objectid, &mut changes);
+            self.remove_entry(new_directory, new_name, other.objectid, &mut changes);
+            self.add_entry(directory, name, other.objectid, other.file_type, &mut changes);
+            self.add_entry(new_directory, new_name, entry.objectid, entry.file_type, &mut changes);
+            return self.apply(changes);
+        }
+        if let Some(existing) = existing {
+            if flags & RENAME_NOREPLACE != 0 { return Err(FsError::AlreadyExists); }
             // Two names of the same file: POSIX says do nothing.
             if existing.objectid == entry.objectid { return Ok(()); }
             match (is_directory, existing.file_type == BTRFS_FT_DIR) {

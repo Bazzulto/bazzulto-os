@@ -72,11 +72,11 @@
 #define __NR_getrusage          46
 #define __NR_prctl              47
 #define __NR_gettimeofday       48
-/* poll: Bazzulto 49, struct layout matches Linux {i32 fd; u16 events; u16 revents}.
-   It takes poll()'s millisecond timeout, so musl must use SYS_poll; ppoll()'s
-   timespec pointer is not understood. */
+/* poll: Bazzulto 49, struct layout matches Linux {i32 fd; u16 events; u16 revents},
+   with poll()'s millisecond timeout. ppoll is its own call (176): a timespec
+   timeout and a temporary signal mask, as on Linux. */
 #define __NR_poll               49
-#define __NR_ppoll              49
+#define __NR_ppoll              176
 #define __NR_getuid             50
 #define __NR_getgid             51
 #define __NR_chdir              52
@@ -95,9 +95,11 @@
 #define __NR_futex              63
 #define __NR_epoll_create1      64
 #define __NR_epoll_ctl          65
+/* epoll_wait (66) takes four arguments; epoll_pwait (179) adds the signal
+   mask. epoll_pwait2's timespec timeout has no entry: the last slot, ENOSYS. */
 #define __NR_epoll_wait         66
-#define __NR_epoll_pwait        66
-#define __NR_epoll_pwait2       66
+#define __NR_epoll_pwait        179
+#define __NR_epoll_pwait2       447
 #define __NR_clone              67
 #define __NR_gettid             69
 /* 70 = framebuffer_map  (Bazzulto-specific) */
@@ -133,8 +135,9 @@
 #define __NR_mq_timedreceive    93
 #define __NR_mq_notify          95
 #define __NR_mq_getsetattr      95
+/* select takes a timeval (96); pselect6 a timespec and a {mask, size} pair (177). */
 #define __NR_select             96
-#define __NR_pselect6           96
+#define __NR_pselect6           177
 #define __NR_umask              97
 #define __NR_sigaltstack        98
 #define __NR_alarm              99
@@ -202,8 +205,9 @@
 #define __NR_writev             148
 #define __NR_pread64            149
 #define __NR_pwrite64           150
+/* renameat takes four arguments; renameat2 (178) a fifth, the flags. */
 #define __NR_renameat           151
-#define __NR_renameat2          151
+#define __NR_renameat2          178
 #define __NR_times              152
 #define __NR_getgroups          153
 #define __NR_getpgid            154

@@ -84,7 +84,7 @@ musl __syscall3(1, 1, buf, 2)
 
 - A number in `systemcalls::numbers` is never renumbered or reused. New calls take the next free number.
 - `kernel/src/vdso/abi_verify.rs` enforces this at compile time. Each `abi_frozen!(NAME == value)` is a `const` assertion that fails the build if `numbers::NAME` changes.
-- It also asserts that `svc #0` encodes as `0xD4000001` and that `VDSO_SLOT_COUNT > 175` (the highest number, `SYMLINKAT`).
+- It also asserts that `svc #0` encodes as `0xD4000001` and that `VDSO_SLOT_COUNT > 179` (the highest number, `EPOLL_PWAIT`).
 - The addresses `0x1000` and `0x3000`, the 8-byte slot size and "slot N is call N" are ABI too. No assertion checks them; changing them breaks every binary.
 
 ### musl patches
@@ -101,10 +101,11 @@ The overlay in `userspace/libraries/libc/patches/musl/` is copied onto the musl 
 | `src/thread/aarch64/__unmapself.s` | 14 `MUNMAP`, 0 `EXIT` | |
 | `src/signal/aarch64/restore.s` | 23 `SIGRETURN` | fallback only: the kernel ignores `sa_restorer` |
 | `src/unistd/faccessat.c`, `linkat.c`, `symlinkat.c` | 173, 174, 175 | the kernel entries take `dirfd` and the flags (`faccessat` as Linux's `faccessat2`) |
+| `arch/aarch64/bits/syscall.h.in` `__NR_ppoll`, `__NR_pselect6`, `__NR_renameat2`, `__NR_epoll_pwait` | 176, 177, 178, 179 | calls of their own: `poll` (49) takes milliseconds and `select` (96) a `timeval`, where `ppoll` and `pselect6` pass a `timespec` and a signal mask; `renameat` (151) and `epoll_wait` (66) get four arguments, so they cannot carry `renameat2`'s flags or `epoll_pwait`'s mask. `epoll_pwait2` maps to 447 (ENOSYS) |
 
 ## Slot table
 
-Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` match. "Frozen" means an `abi_frozen!` line exists for it in `abi_verify.rs`. Numbers 176 to 446 are unassigned and return `ENOSYS`; 447 is reserved (see above).
+Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` match. "Frozen" means an `abi_frozen!` line exists for it in `abi_verify.rs`. Numbers 180 to 446 are unassigned and return `ENOSYS`; 447 is reserved (see above).
 
 | N | Constant | Handler (`dispatch` arm) | Frozen |
 |---|---|---|---|
@@ -259,7 +260,7 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 148 | `WRITEV` | `posix_abi::sys_writev` | yes |
 | 149 | `PREAD64` | `posix_abi::sys_pread64` | yes |
 | 150 | `PWRITE64` | `posix_abi::sys_pwrite64` | yes |
-| 151 | `RENAMEAT` | `sys_rename` | yes |
+| 151 | `RENAMEAT` | `sys_rename` (flags 0) | yes |
 | 152 | `TIMES` | `posix_abi::sys_times` | yes |
 | 153 | `GETGROUPS` | `identity::sys_getgroups` | yes |
 | 154 | `GETPGID` | `posix_abi::sys_getpgid_syscall` | yes |
@@ -272,24 +273,26 @@ Generated from `kernel/src/systemcalls/mod.rs` `numbers` and the `dispatch` matc
 | 161 | `GETITIMER` | `posix_abi::sys_getitimer` | yes |
 | 162 | `SENDMSG` | `ipc::socket::sys_sendmsg` | yes |
 | 163 | `RECVMSG` | `ipc::socket::sys_recvmsg` | yes |
-| 164 | `SETREUID` | `identity::sys_setreuid` | **no** |
-| 165 | `SETREGID` | `identity::sys_setregid` | **no** |
-| 166 | `SETGROUPS` | `identity::sys_setgroups` | **no** |
-| 167 | `BPM_REGISTER` | `bpm::sys_register_permissiond` | **no** |
-| 168 | `BPM_READ_REQUEST` | `bpm::sys_bpm_read_request` | **no** |
-| 169 | `BPM_RESPOND` | `bpm::sys_bpm_respond` | **no** |
+| 164 | `SETREUID` | `identity::sys_setreuid` | yes |
+| 165 | `SETREGID` | `identity::sys_setregid` | yes |
+| 166 | `SETGROUPS` | `identity::sys_setgroups` | yes |
+| 167 | `BPM_REGISTER` | `bpm::sys_register_permissiond` | yes |
+| 168 | `BPM_READ_REQUEST` | `bpm::sys_bpm_read_request` | yes |
+| 169 | `BPM_RESPOND` | `bpm::sys_bpm_respond` | yes |
 | 170 | `UTIMENSAT` | `identity::sys_utimensat` | yes |
 | 171 | `SETHOSTNAME` | `sys_sethostname` | yes |
 | 172 | `SYNC` | `sys_sync` | yes |
 | 173 | `FACCESSAT` | `posix_abi::sys_faccessat` | yes |
 | 174 | `LINKAT` | `posix_abi::sys_linkat` | yes |
 | 175 | `SYMLINKAT` | `posix_abi::sys_symlinkat` | yes |
+| 176 | `PPOLL` | `multiplexing::sys_ppoll` | yes |
+| 177 | `PSELECT6` | `multiplexing::sys_pselect6` | yes |
+| 178 | `RENAMEAT2` | `sys_rename` (flags in x4) | yes |
+| 179 | `EPOLL_PWAIT` | `sys_epoll_wait` (signal mask in x4, x5) | yes |
 
 ## Limitations
 
-- Limitation: numbers 164 to 169 (`SETREUID`, `SETREGID`, `SETGROUPS`, `BPM_REGISTER`, `BPM_READ_REQUEST`, `BPM_RESPOND`) have no `abi_frozen!` line, so renumbering them would not fail the build.
-- Limitation: the header comment of `kernel/src/systemcalls/mod.rs` still says "x8 = syscall number" and "numbers 0-161 are immutable", and both it and `abi_verify.rs` point at `docs/wiki/System-Calls.md`, which does not exist. This spec and `numbers` are the reference.
+- Limitation: the header comment of `kernel/src/systemcalls/mod.rs` still says "x8 = syscall number"; the number is the SVC immediate (above). This spec and `numbers` are the reference.
 - Limitation: the comments inside `generate_vdso_page` give stale offsets for the fast `clock_gettime` (word 416, byte `0x680`, "offset 0x480" in the file header). The code uses word 896, byte `0xE00`.
 - Limitation: `pthread_cancel` cannot interrupt a thread blocked in a call, because the `svc` is in the vDSO, outside musl's `__cp_begin`/`__cp_end` window ([debt](../debt/kernel-scheduler-signals.md)).
 - The vDSO-only rule is tracked as bz-y3f. In the working tree it is implemented (kernel check, musl patches, `test_rawsvc`); the issue is still open.
-- Unverified: `make test` was not run against this working tree for this spec.

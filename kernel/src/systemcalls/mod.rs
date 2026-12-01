@@ -3,11 +3,11 @@
 // ┌─────────────────────────────────────────────────────────────────────┐
 // │  SYSCALL ABI — FROZEN AT v0.2                                      │
 // │                                                                     │
-// │  Syscall numbers 0–161 are immutable.                               │
-// │  To add a new syscall, use the next available number >= 162.        │
+// │  Syscall numbers 0–179 are immutable.                               │
+// │  To add a new syscall, use the next available number >= 180.        │
 // │  Never reassign an existing number.                                 │
 // │                                                                     │
-// │  Authoritative reference: docs/wiki/System-Calls.md                │
+// │  Authoritative reference: docs/specs/syscall-abi.md                 │
 // └─────────────────────────────────────────────────────────────────────┘
 //
 // Syscall ABI (AAPCS64 + Linux-compatible convention):
@@ -224,6 +224,15 @@ pub mod numbers {
     pub const FACCESSAT:        u64 = 173;
     pub const LINKAT:           u64 = 174;
     pub const SYMLINKAT:        u64 = 175;
+    // poll and select with a struct timespec timeout and a temporary signal
+    // mask (Linux ppoll, pselect6). POLL (49) and SELECT (96) keep their
+    // millisecond and timeval timeouts.
+    pub const PPOLL:            u64 = 176;
+    pub const PSELECT6:         u64 = 177;
+    // renameat with RENAME_NOREPLACE / RENAME_EXCHANGE (Linux renameat2).
+    pub const RENAMEAT2:        u64 = 178;
+    // epoll_wait with a temporary signal mask (Linux epoll_pwait).
+    pub const EPOLL_PWAIT:      u64 = 179;
 }
 
 use numbers::*;
@@ -407,6 +416,29 @@ static FUTEX_TABLE: FutexTable = FutexTable(UnsafeCell::new(BTreeMap::new()));
 // ---------------------------------------------------------------------------
 // User pointer validation
 // ---------------------------------------------------------------------------
+
+/// The descriptor table of the current task (shared by its threads).
+pub(crate) unsafe fn current_descriptor_table()
+    -> Option<alloc::sync::Arc<crate::sync::SpinLock<crate::fs::vfs::FileDescriptorTable>>>
+{
+    crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process().map(|process| alloc::sync::Arc::clone(&process.file_descriptor_table))
+    })
+}
+
+/// The open file description behind `fd` in the current task, or `None`
+/// (EBADF) when `fd` is not open. This is Linux `fdget`: the table lock is
+/// held only for the lookup, so the caller may then do I/O that sleeps
+/// (see the locking rule on `FileDescriptorTable`). The description stays
+/// alive while the caller holds it, even if another thread closes `fd`.
+pub(crate) unsafe fn current_file(fd: i32) -> Option<alloc::sync::Arc<crate::fs::vfs::FileDescriptor>> {
+    if fd < 0 {
+        return None;
+    }
+    let table = current_descriptor_table()?;
+    let description = table.lock().get_shared(fd as usize);
+    description
+}
 
 /// Return `true` if the range `[ptr, ptr + len)` is entirely within
 /// user virtual address space and does not start at the null page.
@@ -642,7 +674,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             // Phase 12 — epoll
             EPOLL_CREATE1 => sys_epoll_create1(arg0 as i32),
             EPOLL_CTL     => sys_epoll_ctl(arg0 as i32, arg1 as i32, arg2 as i32, arg3),
-            EPOLL_WAIT    => sys_epoll_wait(arg0 as i32, arg1, arg2 as i32, arg3 as i32),
+            EPOLL_WAIT    => sys_epoll_wait(arg0 as i32, arg1, arg2 as i32, arg3 as i32, 0, 0),
             // Phase 13 — POSIX threads primitives
             CLONE         => sys_clone(frame, arg0, arg1, arg2, arg3, arg4),
             SET_TLS       => sys_set_tls(arg0),
@@ -654,7 +686,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             GETCWD        => sys_getcwd(arg0 as *mut u8, arg1 as usize),
             MKDIR         => sys_mkdir(AT_FDCWD, arg0 as *const u8, arg1 as u32),
             RMDIR         => sys_rmdir(AT_FDCWD, arg0 as *const u8),
-            RENAME        => sys_rename(AT_FDCWD, arg0 as *const u8, AT_FDCWD, arg1 as *const u8),
+            RENAME        => sys_rename(AT_FDCWD, arg0 as *const u8, AT_FDCWD, arg1 as *const u8, 0),
             GETDENTS64    => sys_getdents64(arg0 as i32, arg1 as *mut u8, arg2 as usize),
             TRUNCATE      => sys_truncate(arg0 as *const u8, arg1),
             FSYNC         => sys_fsync(arg0 as i32),
@@ -688,6 +720,11 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             MQ_GETATTR => crate::ipc::mqueue::sys_mq_getattr(arg0 as i32, arg1),
             // Phase 16 — POSIX I/O multiplexing
             SELECT     => sys_select(arg0 as i32, arg1, arg2, arg3, arg4),
+            PPOLL      => sys_ppoll(arg0 as *mut u8, arg1 as usize, arg2, arg3, arg4 as usize),
+            PSELECT6   => sys_pselect6(arg0 as i32, arg1, arg2, arg3, arg4, arg5),
+            // epoll_wait with a temporary signal mask. EPOLL_WAIT keeps its
+            // four arguments: a caller may leave x4 and x5 unset there.
+            EPOLL_PWAIT => sys_epoll_wait(arg0 as i32, arg1, arg2 as i32, arg3 as i32, arg4, arg5 as usize),
             // Phase 17 — Process model extensions
             UMASK            => sys_umask(arg0 as u32),
             SIGALTSTACK      => sys_sigaltstack(arg0, arg1),
@@ -747,7 +784,10 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             WRITEV           => posix_abi::sys_writev(arg0 as i32, arg1, arg2 as i32),
             PREAD64          => posix_abi::sys_pread64(arg0 as i32, arg1 as *mut u8, arg2 as usize, arg3),
             PWRITE64         => posix_abi::sys_pwrite64(arg0 as i32, arg1 as *const u8, arg2 as usize, arg3),
-            RENAMEAT         => sys_rename(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as *const u8),
+            RENAMEAT         => sys_rename(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as *const u8, 0),
+            // renameat with flags. A call of its own: musl's renameat passes
+            // only four arguments to RENAMEAT, so x4 there is not a flag word.
+            RENAMEAT2        => sys_rename(arg0 as i32, arg1 as *const u8, arg2 as i32, arg3 as *const u8, arg4 as u32),
             TIMES            => posix_abi::sys_times(arg0 as *mut u64),
             GETGROUPS        => identity::sys_getgroups(arg0 as i32, arg1 as *mut u32),
             GETPGID          => posix_abi::sys_getpgid_syscall(arg0 as i32),

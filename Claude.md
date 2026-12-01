@@ -95,6 +95,17 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   only ones whose fault becomes `EFAULT`; any other kernel fault halts. A fault
   on a user page is served on demand only while the scheduler lock is not
   held, so copy before or after `with_scheduler`, never inside it.
+- **The descriptor table lock is never held across I/O**: a slot holds
+  an `Arc<FileDescriptor>` (the open file description, shared by `dup`,
+  `fork` and SCM_RIGHTS). Take it with `current_file(fd)` /
+  `get_shared`, release the table, then read, write, stat or wait; drop
+  what `close` returns after unlocking. A thread sleeping with the
+  spinlock held stops the CPU when a sibling touches the table (bz-7fk).
+- **Readiness is announced**: whatever makes a file readable or writable
+  or closes an end (pipe, FIFO, socket, PTY, key press) calls
+  `fs::poll::readiness_changed`, and a file whose I/O can block answers
+  `Inode::poll_events`; otherwise `poll`, `select` and `epoll_wait`
+  sleep through the event.
 - **Wait status** is POSIX-encoded: exit code in bits 15:8, death by signal N
   as N in bits 6:0 (the kernel stores it as exit code `-N`).
 - **Signal masks** use bit `n` for signal `n` in the kernel and bit `n-1` in

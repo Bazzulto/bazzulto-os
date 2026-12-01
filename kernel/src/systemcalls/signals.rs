@@ -526,6 +526,44 @@ pub(super) unsafe fn sys_sigsuspend(_frame: *mut ExceptionFrame, mask_ptr: *cons
 }
 
 
+/// Install the user `sigset_t` at `mask_ptr` as the signal mask for the
+/// length of one call (ppoll, pselect6), as sigsuspend does. Returns the
+/// mask to put back (`None` when `mask_ptr` is NULL: the mask stays).
+/// `sigsetsize` must be 8, the kernel's sigset_t (Linux: EINVAL otherwise).
+pub(super) unsafe fn begin_temporary_signal_mask(mask_ptr: u64, sigsetsize: usize) -> Result<Option<u64>, i64> {
+    if mask_ptr == 0 {
+        return Ok(None);
+    }
+    if sigsetsize != core::mem::size_of::<u64>() {
+        return Err(EINVAL);
+    }
+    let mask = get_user(mask_ptr as *const u64)?;
+    let applied_mask = (mask << 1) & !UNBLOCKABLE_SIGNALS_MASK;
+    Ok(crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process_mut().map(|process| {
+            core::mem::replace(&mut process.signal_mask, applied_mask)
+        })
+    }))
+}
+
+/// End a temporary mask from `begin_temporary_signal_mask`. When the call
+/// was interrupted (`result` is EINTR), the handler of the signal that
+/// interrupted it must run under the temporary mask, so the old one comes
+/// back after delivery (`sigsuspend_saved_mask`), as Linux does for ppoll
+/// and pselect; otherwise it comes back now.
+pub(super) unsafe fn end_temporary_signal_mask(old_mask: Option<u64>, result: i64) {
+    let Some(old_mask) = old_mask else { return };
+    crate::scheduler::with_scheduler(|scheduler| {
+        if let Some(process) = scheduler.current_process_mut() {
+            if result == EINTR {
+                process.sigsuspend_saved_mask = Some(old_mask);
+            } else {
+                process.signal_mask = old_mask;
+            }
+        }
+    });
+}
+
 /// Block the current process until it has a signal to act on; the check and
 /// the block happen under one lock, so a signal sent in between still wakes it.
 pub(super) unsafe fn block_until_signal() {

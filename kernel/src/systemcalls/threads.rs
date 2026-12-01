@@ -223,19 +223,12 @@ pub(super) unsafe fn sys_epoll_ctl(epfd: i32, operation: i32, watched_fd: i32, e
 
     // Obtain the inode_number of the epoll fd.
     let inode_number_option: Option<u64> = {
-        let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-            scheduler.current_process()
-                .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-        });
-        fd_table_arc.and_then(|arc| {
-            let guard = arc.lock();
-            match guard.get(epfd as usize)? {
-                crate::fs::vfs::FileDescriptor::InoFile { inode, .. } => {
-                    Some(inode.stat().inode_number)
-                }
-                _ => None,
-            }
-        })
+        // stat() of an arbitrary file may read the disk: not under the
+        // descriptor table lock.
+        match current_file(epfd).as_deref() {
+            Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. }) => Some(inode.stat().inode_number),
+            _ => None,
+        }
     };
 
     let inode_number = match inode_number_option {
@@ -258,10 +251,12 @@ pub(super) unsafe fn sys_epoll_ctl(epfd: i32, operation: i32, watched_fd: i32, e
 /// Writes up to `maxevents` ready `EpollEvent` records to `events_ptr`.
 /// Returns the number of events written, 0 on timeout, or a negative errno.
 ///
-/// Blocking behaviour:
+/// Blocking behaviour (shared with poll, `multiplexing::wait_for_ready`):
 ///   timeout_ms == 0:  return immediately (non-blocking check).
-///   timeout_ms  > 0:  yield once per timer tick until deadline or event.
-///   timeout_ms == -1: block indefinitely until at least one event is ready.
+///   timeout_ms  > 0:  sleep until an event, the deadline or a signal (EINTR).
+///   timeout_ms  < 0:  sleep until an event or a signal.
+/// `mask_ptr` / `sigsetsize` are epoll_pwait's temporary signal mask
+/// (EPOLL_PWAIT; EPOLL_WAIT passes NULL, which keeps the mask).
 ///
 /// Reference: Linux `fs/eventpoll.c` `ep_poll()`.
 ///
@@ -272,6 +267,8 @@ pub(super) unsafe fn sys_epoll_wait(
     events_ptr: u64,
     maxevents: i32,
     timeout_ms: i32,
+    mask_ptr: u64,
+    sigsetsize: usize,
 ) -> i64 {
     if epfd < 0 {
         return EBADF;
@@ -287,19 +284,12 @@ pub(super) unsafe fn sys_epoll_wait(
 
     // Identify the epoll instance by its inode number.
     let inode_number_option: Option<u64> = {
-        let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-            scheduler.current_process()
-                .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-        });
-        fd_table_arc.and_then(|arc| {
-            let guard = arc.lock();
-            match guard.get(epfd as usize)? {
-                crate::fs::vfs::FileDescriptor::InoFile { inode, .. } => {
-                    Some(inode.stat().inode_number)
-                }
-                _ => None,
-            }
-        })
+        // stat() of an arbitrary file may read the disk: not under the
+        // descriptor table lock.
+        match current_file(epfd).as_deref() {
+            Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. }) => Some(inode.stat().inode_number),
+            _ => None,
+        }
     };
 
     let inode_number = match inode_number_option {
@@ -307,52 +297,39 @@ pub(super) unsafe fn sys_epoll_wait(
         None => return EBADF,
     };
 
-    // Calculate the deadline tick (for timeout_ms > 0).
-    let deadline_tick: Option<u64> = if timeout_ms > 0 {
-        let tick_interval_ms = crate::platform::qemu_virt::timer::TICK_INTERVAL_MS;
-        let ticks_needed = ((timeout_ms as u64) + tick_interval_ms - 1) / tick_interval_ms;
-        Some(crate::platform::qemu_virt::timer::current_tick()
-            .saturating_add(ticks_needed))
-    } else {
-        None
-    };
+    let deadline_tick = crate::fs::poll::deadline_after_milliseconds(timeout_ms as i64);
 
-    // Temporary event buffer on the stack (max 64 events per call).
+    // Temporary event buffer (max 64 events per call).
     // EpollEvent is Copy, so we can use a simple array initialiser.
     let mut event_buffer = [crate::fs::epoll::EpollEvent { events: 0, data: 0 }; 64];
+    let effective_max = max.min(event_buffer.len());
 
-    loop {
-        let effective_max = max.min(event_buffer.len());
-
-        let ready_count = EPOLL_INSTANCE_TABLE.get_and_call(
+    // The mask of epoll_pwait (musl's epoll_wait passes NULL).
+    let old_mask = match super::signals::begin_temporary_signal_mask(mask_ptr, sigsetsize) {
+        Ok(old_mask) => old_mask,
+        Err(error) => return error,
+    };
+    let ready_count = super::multiplexing::wait_for_ready(deadline_tick, || {
+        let (count, periodic) = EPOLL_INSTANCE_TABLE.get_and_call(
             inode_number,
-            // SAFETY: single-core, IRQs disabled; slice length bounded by effective_max.
+            // SAFETY: syscall context; slice length bounded by effective_max.
             |instance| unsafe {
                 instance.collect_ready_events(&mut event_buffer[..effective_max], effective_max)
             },
-        ).unwrap_or(0);
-
-        if ready_count > 0 {
-            // Copy ready events to the user buffer.
-            let ready_bytes = core::slice::from_raw_parts(
-                event_buffer.as_ptr() as *const u8, ready_count * event_size,
-            );
-            if let Err(error) = copy_to_user(events_ptr as *mut u8, ready_bytes) {
-                return error;
-            }
-            return ready_count as i64;
-        }
-
-        if timeout_ms == 0 {
-            return 0; // non-blocking — no events ready
-        }
-        if let Some(deadline) = deadline_tick {
-            if crate::platform::qemu_virt::timer::current_tick() >= deadline {
-                return 0; // timed out
-            }
-        }
-        // Yield to allow other processes to run and (possibly) produce events.
-        crate::scheduler::with_scheduler(|scheduler| { scheduler.schedule(); });
+        ).unwrap_or((0, false));
+        (count as i64, periodic)
+    });
+    super::signals::end_temporary_signal_mask(old_mask, ready_count);
+    if ready_count <= 0 {
+        return ready_count;
+    }
+    // Copy ready events to the user buffer.
+    let ready_bytes = core::slice::from_raw_parts(
+        event_buffer.as_ptr() as *const u8, ready_count as usize * event_size,
+    );
+    match copy_to_user(events_ptr as *mut u8, ready_bytes) {
+        Ok(()) => ready_count,
+        Err(error) => error,
     }
 }
 

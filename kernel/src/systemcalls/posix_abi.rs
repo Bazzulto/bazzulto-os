@@ -347,7 +347,9 @@ pub unsafe fn sys_fcntl(fd: i32, cmd: i32, arg: u64) -> i64 {
             let min_fd = arg as usize;
             let new_fd = guard.dup_at_or_above(fd as usize, min_fd);
             if new_fd < 0 {
-                return EBADF;
+                // -1: no free descriptor at or above `arg` (POSIX: EMFILE,
+                // or EINVAL when `arg` itself is out of range).
+                return if min_fd >= crate::fs::vfs::MAX_OPEN_FILE_DESCRIPTORS { EINVAL } else { EMFILE as i64 };
             }
             if cmd == F_DUPFD_CLOEXEC {
                 crate::fs::vfs::FileDescriptorTable::mask_set(&mut guard.cloexec_mask, new_fd as usize);
@@ -688,17 +690,12 @@ pub unsafe fn sys_fchdir(fd: i32) -> i64 {
     // A directory removed since it was opened keeps its last path: relative
     // paths then fail with ENOENT, as they do on Linux in a removed working
     // directory.
-    let found: Option<(alloc::sync::Arc<dyn crate::fs::Inode>, Option<alloc::string::String>)> =
-        crate::scheduler::with_scheduler(|scheduler| {
-            let process = scheduler.current_process()?;
-            let table = process.file_descriptor_table.lock();
-            match table.get(fd as usize) {
-                Some(crate::fs::vfs::FileDescriptor::InoFile { inode, directory_path, .. }) => {
-                    Some((alloc::sync::Arc::clone(inode), directory_path.clone()))
-                }
-                _ => None,
-            }
-        });
+    let found = current_file(fd).and_then(|description| match &*description {
+        crate::fs::vfs::FileDescriptor::InoFile { inode, .. } => {
+            Some((alloc::sync::Arc::clone(inode), description.directory_path()))
+        }
+        _ => None,
+    });
     let (inode, directory_path) = match found {
         Some(pair) => pair,
         None => return EBADF,
@@ -757,9 +754,12 @@ pub unsafe fn sys_statx(
     // Same path rules as fstatat: from `dirfd`, AT_EMPTY_PATH names `dirfd`
     // itself, AT_SYMLINK_NOFOLLOW stops at a final link.
     let empty_path_means_dirfd = path_text.is_empty() && flags & AT_EMPTY_PATH != 0;
-    let resolved = if empty_path_means_dirfd && dirfd != AT_FDCWD {
-        match super::identity::get_inode_from_fd(dirfd) {
-            Some((_, inode)) => Ok(inode),
+    // (stat, st_dev, times). With AT_EMPTY_PATH and a descriptor this is
+    // fstat of that descriptor, whatever it is: a pipe, a socket or the
+    // terminal has no path to resolve, and Linux answers for them too.
+    let (stat, _device, [access, modify, change]) = if empty_path_means_dirfd && dirfd != AT_FDCWD {
+        match current_file(dirfd) {
+            Some(description) => super::io::descriptor_stat(&description),
             None => return EBADF,
         }
     } else {
@@ -768,19 +768,17 @@ pub unsafe fn sys_statx(
             Ok(path) => path,
             Err(error) => return error,
         };
-        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        let resolved = if flags & AT_SYMLINK_NOFOLLOW != 0 {
             crate::fs::vfs_resolve_no_follow(&abs_path)
         } else {
             crate::fs::vfs_resolve(&abs_path)
+        };
+        match resolved {
+            Ok(inode) => (inode.stat(), super::device_number(&*inode), inode.times()),
+            // ramfs is never filled (fs/README.md), so there is no fallback to it.
+            Err(error) => return error.to_errno(),
         }
     };
-    let inode = match resolved {
-        Ok(i) => i,
-        // ramfs is never filled (fs/README.md), so there is no fallback to it.
-        Err(error) => return error.to_errno(),
-    };
-
-    let stat = inode.stat();
 
     // stx_mask: everything we can fill
     let mask = STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_UID | STATX_GID | STATX_SIZE | STATX_INO
@@ -805,7 +803,6 @@ pub unsafe fn sys_statx(
     statx_out[40..48].copy_from_slice(&stat.size.to_le_bytes());
 
     // stx_atime at 64, stx_ctime at 96, stx_mtime at 112: { i64 sec; u32 nsec; i32 pad }.
-    let [access, modify, change] = inode.times();
     for (offset, time) in [(64, access), (96, change), (112, modify)] {
         super::write_stat_times(statx_out, offset, &[time]);
     }
@@ -905,22 +902,15 @@ pub unsafe fn sys_pread64(fd: i32, buf_ptr: *mut u8, count: usize, offset: u64) 
     if !validate_user_pointer(buf_ptr as u64, count) {
         return EFAULT;
     }
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let fd_table_arc = match fd_table_arc {
-        Some(arc) => arc,
-        None => return EBADF,
-    };
     // Read into a kernel buffer (a bigger request is a short read, as in
     // sys_read), then copy out once the descriptor table is unlocked.
     let mut bounce = match bounce_buffer_for_user(buf_ptr, count.min(1024 * 1024)) {
         Ok(buffer) => buffer,
         Err(error) => return error,
     };
-    let guard = fd_table_arc.lock();
-    let result = match guard.get(fd as usize) {
+    // The read may sleep on the disk: no table lock is held (bz-7fk).
+    let description = current_file(fd);
+    let result = match description.as_deref() {
         Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. }) => {
             match inode.read_at(offset, &mut bounce) {
                 Ok(n) => n as i64,
@@ -940,7 +930,6 @@ pub unsafe fn sys_pread64(fd: i32, buf_ptr: *mut u8, count: usize, offset: u64) 
         Some(_) => ESPIPE, // pipes, ttys: POSIX says ESPIPE for pread on non-seekable
         None => EBADF,
     };
-    drop(guard);
     if result > 0 {
         if let Err(error) = copy_to_user(buf_ptr, &bounce[..result as usize]) {
             return error;
@@ -960,20 +949,12 @@ pub unsafe fn sys_pwrite64(fd: i32, buf_ptr: *const u8, count: usize, offset: u6
     if !validate_user_pointer(buf_ptr as u64, count) {
         return EFAULT;
     }
-    let fd_table_arc = crate::scheduler::with_scheduler(|scheduler| {
-        scheduler.current_process()
-            .map(|p| alloc::sync::Arc::clone(&p.file_descriptor_table))
-    });
-    let fd_table_arc = match fd_table_arc {
-        Some(arc) => arc,
-        None => return EBADF,
-    };
     let source = match copy_bytes_from_user(buf_ptr, count) {
         Ok(source) => source,
         Err(error) => return error,
     };
-    let guard = fd_table_arc.lock();
-    match guard.get(fd as usize) {
+    // The write may sleep on the disk: no table lock is held (bz-7fk).
+    match current_file(fd).as_deref() {
         Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. }) => {
             match inode.write_at(offset, &source) {
                 Ok(n) => n as i64,

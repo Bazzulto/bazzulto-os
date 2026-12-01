@@ -1,12 +1,10 @@
 //! Service supervisor: spawn services, reap them, restart them with backoff,
 //! stop them on request, and record what happened.
 //!
-//! Every function here works on the service table while the caller holds
-//! its lock (`main.rs` owns the `Mutex`). Only the main thread spawns and
-//! reaps: the kernel makes a child the child of the *thread* that created
-//! it, so a process started by the control thread could not be waited for
-//! by the main loop. The control thread only changes states and deadlines
-//! (`apply_command`); the main loop acts on them on its next tick.
+//! bzinit has one thread: the main loop (`main.rs`) owns the service table
+//! and passes it to these functions. A control request only changes states
+//! and deadlines (`apply_command`); the loop acts on them in its next round,
+//! right after the reply.
 
 use alloc::vec::Vec;
 use alloc::string::String;
@@ -197,12 +195,12 @@ pub fn next_deadline(services: &[ServiceState]) -> Option<u64> {
 }
 
 // ---------------------------------------------------------------------------
-// Control commands (called by the control thread)
+// Control commands (called from `control::serve_one`)
 // ---------------------------------------------------------------------------
 
 /// Carry out `start`, `stop` or `restart` on the named service. Nothing is
 /// spawned here (see the module comment): a start sets `restart_at` to now,
-/// and the main loop starts it within one tick.
+/// and the main loop starts it in its next round.
 pub fn apply_command(services: &mut [ServiceState], command: Command, name: &str, now: u64) -> Result<(), &'static str> {
     let service_state = services.iter_mut()
         .find(|state| state.definition.name == name)
@@ -441,10 +439,10 @@ fn spawn_process(service_state: &mut ServiceState) {
         return;
     }
     if pid == 0 {
-        // Child: close inherited fds (3..64) so the service gets neither the
-        // control socket nor bzinit's copies of the display pipe. Without
-        // this, when a grandchild closed its copy, the pipe's writer count
-        // could drop to zero and bzdisplayd would see end of file.
+        // Child: close inherited fds (3..64) so the service gets none of
+        // bzinit's descriptors: the display pipe's ends and the saved
+        // copies of 0-2 (the control socket and the child-exit pipe are
+        // close-on-exec anyway).
         let mut fd = 3i32;
         while fd < 64 { raw::raw_close(fd); fd += 1; }
         if let Some((uid, gid)) = run_as {
