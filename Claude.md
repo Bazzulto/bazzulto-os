@@ -17,7 +17,9 @@ This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
 - `kernel/src/` — `arch/arm64` (boot, exceptions), `memory`, `scheduler`,
   `process`, `systemcalls`, `loader` (ELF, PT_INTERP), `vdso`, `fs` (VFS, Btrfs,
   FAT32, procfs, devfs, tmpfs, BAFS submodule), `ipc`, `permission` (Binary
-  Permission Model), `platform/qemu_virt` (GIC, timer, virtio), `drivers`.
+  Permission Model), `hal` (the only door to hardware: timer, clock, irq,
+  platform, power, uart), `arch/arm64` (Generic Timer, GIC, PSCI),
+  `platform/qemu_virt` (board facts and virtio-mmio, until P2), `drivers`.
 - `userspace/system/` — `bzinit`, `bzdisplayd`, `permissiond`, `bzctl`,
   `bzpermctl`.
 - `userspace/programs/` — `sh`, `coreutils`, `edit` (text editor), `sh-tests`
@@ -262,8 +264,10 @@ These facts describe the test machine; they are not assumptions for code.
 a core count or any hardware it did not discover at run time** from the
 firmware (UEFI, ACPI, DTB, Limine) or the device itself. A value that cannot
 be read is negotiated or refused with a clear message, never guessed. Existing
-hardcoded values in `platform/qemu_virt` are debt to remove in 1.1 (P1, full
-HAL); do not add new ones.
+hardcoded values in `platform/qemu_virt` are debt to remove in 1.1 (P2 and
+P3); do not add new ones. Outside `platform/` and `hal/`, nothing may name
+`qemu_virt`, a QEMU device address or a literal INTID: `make test` runs
+`tools/check_hardware_boundary.py` first and fails on them.
 
 ## Hardware target: the Arm generic platform, never one machine
 
