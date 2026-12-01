@@ -281,7 +281,7 @@ It then:
 3. checks the POSIX compatibility translation targets (`compat::validate_compat_targets`);
 4. parses every `/system/config/services/*.service` file into a `ServiceDefinition`;
 5. orders the services with Kahn's topological sort over their `after` lists;
-6. creates the display pipe (`DisplayPipe::create`), whose read end will feed `bzdisplayd` and whose write end will collect the other services' output;
+6. creates the two display pipes (`DisplayPipe::create`), one for stdout and one for stderr, whose read ends will feed `bzdisplayd` (fd 0 and fd 3) and whose write ends will collect the other services' output;
 7. starts the services in order (`boot_services`).
 
 The three shipped service files, from [`userspace/config/services/`](../../../userspace/config/services/):
@@ -321,7 +321,8 @@ Where: [`userspace/system/bzdisplayd/src/main.rs`](../../../userspace/system/bzd
 What happens:
 `FramebufferSurface::open` calls `sys_framebuffer_map`, which maps the boot framebuffer saved in step 4 into `bzdisplayd`'s address space.
 `bzdisplayd` loads the JetBrainsMono font, clears the screen and reports its text grid size to the terminal with `TIOCSWINSZ` on `/dev/tty`.
-`render_loop` makes fd 0 non-blocking and loops: it reads bytes from the display pipe, decodes UTF-8 and a small set of ANSI escape sequences, and draws glyphs.
+`render_loop` makes fd 0 and fd 3 non-blocking and loops: it reads bytes from the two display pipes in the order they were written, decodes UTF-8 and a small set of ANSI escape sequences (colors included; stderr text is red by default), and draws glyphs.
+It also collects the Shift-PgUp / Shift-PgDn keys from the terminal and moves the view through the scrollback.
 When no data arrives, it blinks the cursor.
 
 If no font is found, it stays resident without drawing (`render_loop_no_font`).
@@ -361,9 +362,9 @@ What happens:
 With no arguments, the shell is interactive and `shell_main` runs.
 It writes the banner `Bazzulto sh` to stdout.
 It sets up job control: it ignores SIGTSTP, SIGTTIN and SIGTTOU, puts itself in its own process group (`setpgid(0, 0)`), and makes that group the terminal's foreground group (`tcsetpgrp` on fd 0).
-Then it enters its loop and writes the prompt `$ ` to stderr (fd 2).
+Then it enters its loop and writes the prompt `$ ` to stderr (fd 2), after `ESC[39m` so that bzdisplayd draws it white rather than in the red it uses for stderr.
 
-fd 1 and fd 2 are the display pipe (step 16), so `bzdisplayd` draws the banner and the prompt.
+fd 1 and fd 2 are the stdout and stderr display pipes (step 16), so `bzdisplayd` draws the banner and the prompt.
 fd 0 is still the kernel terminal, so keystrokes come from the virtio keyboard.
 When the shell reads the terminal, `sys_read` points the terminal echo at the shell's stdout pipe, so typed characters also appear through `bzdisplayd`.
 

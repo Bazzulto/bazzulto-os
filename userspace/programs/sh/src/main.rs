@@ -1046,11 +1046,23 @@ fn shell_main(state: &mut ShellState) {
             state.vars.get("PS1").unwrap_or("$ ").to_string()
         };
         run_pending_traps(state);
+        // The prompt and the line being edited go to stderr, which
+        // bzdisplayd draws in red unless the writer picks a color. They are
+        // the shell's own interface, not error output: SGR 39 (the
+        // terminal's default foreground) keeps them white, and SGR 0 once
+        // the line is read gives the commands' stderr its red back. A
+        // separate write, so the prompt still starts a `[stderr]` line on
+        // the serial console.
+        if state.is_interactive {
+            write_err("\x1b[39m");
+        }
         builtins::report_finished_jobs(state);
         write_err(&prompt);
 
         let line = if state.is_interactive {
-            match read_line_interactive(&prompt, &history, state) {
+            let line = read_line_interactive(&prompt, &history, state);
+            write_err("\x1b[m");
+            match line {
                 Some(l) => {
                     remember_line(&l, &mut history, state);
                     l

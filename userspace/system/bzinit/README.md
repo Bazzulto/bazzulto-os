@@ -62,8 +62,8 @@ user           = "user"
 | `log_max_bytes` | 1048576 | Before a write would make the service log larger than this, bzinit renames it to `<name>.log.1` (replacing the previous one) and starts a new one, while the service runs (see Logs). |
 | `autostart` | `true` | `"false"`: do not start at boot, only on `bzctl start`. |
 | `capabilities` | none | `display` (`CAP_DISPLAY`, map the framebuffer) and `setcap` (`CAP_SETCAP`). Unknown names are ignored. |
-| `is_display_server` | `false` | The service gets the read end of the display pipe as stdin. Only `bzdisplayd`. |
-| `display_output` | `false` | The service writes to the display pipe on stdout and stderr; otherwise to its log file. |
+| `is_display_server` | `false` | The service gets the read ends of the display pipes: stdout's as stdin (fd 0), stderr's as fd 3. Only `bzdisplayd`, which must be started by `spawn` (no `user`, no `arguments`), since the fork path closes fd 3. |
+| `display_output` | `false` | The service writes its stdout to the stdout display pipe and its stderr to the stderr display pipe; otherwise both go to its log file. |
 | `user` | root | Run as this user, looked up in `/system/config/passwd`. |
 
 The parser is a small TOML subset (`src/toml_parser.rs` `parse`): sections, `key = "string"` and `key = ["a", "b"]`. Numbers and booleans may be written with or without quotes. An array item may not contain a comma.
@@ -200,7 +200,7 @@ sequenceDiagram
 
 ## Contracts
 
-- **Standard descriptors of a service.** `spawn_service` points bzinit's own fd 0/1/2 where the child's must go, spawns, and restores them from `dup` copies: the display server reads the display pipe on fd 0; a `display_output` service writes the pipe on fd 1 and 2; any other service writes its own output pipe on fd 1 and 2. Any new spawn path must restore them too, or bzinit's own messages go into a pipe. bzinit closes its copy of the output pipe's write end right after the spawn, so the pipe reaches end of file once the service is gone.
+- **Standard descriptors of a service.** `spawn_service` points bzinit's own fd 0/1/2 where the child's must go, spawns, and restores them from `dup` copies: the display server reads the stdout display pipe on fd 0 and the stderr one on fd 3 (`DISPLAY_ERROR_INPUT_FD`, saved and restored like 0 to 2); a `display_output` service writes the stdout pipe on fd 1 and the stderr pipe on fd 2 (two pipes so bzdisplayd can draw error output in red; the kernel's write numbering keeps their order); any other service writes its own output pipe on fd 1 and 2. Any new spawn path must restore them too, or bzinit's own messages go into a pipe. bzinit closes its copy of the output pipe's write end right after the spawn, so the pipe reaches end of file once the service is gone.
 - **Two ways to spawn.** A service without `user` and without `arguments` is started with `raw_spawn_with_capabilities`, which inherits uid 0 and receives the `capabilities` mask (the kernel checks `CAP_SETCAP` in `sys_spawn`). Any other is started with `fork`, `setgid`/`setuid` when it has a `user`, then `exec`; it receives no `capabilities` mask and a fixed environment (`PATH=/system/bin`, `LD_LIBRARY_PATH=/system/lib`, `HOME=/home/user`). An `exec` failure exits with 127.
 - **Close inherited descriptors.** The forked child closes fds 3 to 63 before `exec`, so a service gets none of bzinit's other descriptors (the display pipe's ends, the saved copies of 0 to 2). The `spawn` path relies on close-on-exec instead, for the descriptors that have it.
 - **`argv[0]` is never empty.** musl's dynamic loader reads `argv[0]` before anything else, so `spawn_process` always passes the binary path.

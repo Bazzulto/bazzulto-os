@@ -10,6 +10,12 @@
 //   - Pollers of either end sleep on the buffer's `Readiness` (`fs::poll`):
 //     a write announces the input side, a read the output side, the last
 //     close of an end the other side.
+//   - Every write is numbered from one counter shared by all pipes
+//     (`WRITE_SEQUENCE`), and the buffer remembers the number and size of
+//     the writes it still holds (`WriteRecord`). A reader of two pipes can
+//     then take their bytes in the order they were written: bzdisplayd does
+//     this for the stdout and stderr display pipes
+//     (`oldest_unread_write`, ioctl `BZ_PIPE_OLDEST_WRITE`).
 //   - All access must be from a context with IRQs disabled (single-core invariant).
 //
 // Reference: POSIX.1-2017 §2.7 (pipe semantics).
@@ -18,11 +24,29 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 // POSIX mandates at least 512 bytes; Linux uses 64 KiB as the default pipe
 // capacity since kernel 2.6.11.  We match Linux's default.
 pub const PIPE_BUFFER_CAPACITY: usize = 64 * 1024;
+
+/// How many writes a pipe numbers separately. A write that finds the table
+/// full is added to the newest record and takes its number: its bytes look
+/// a little older than they are, which only matters to a reader that
+/// orders two pipes, and only while it has fallen this many writes behind.
+const WRITE_RECORD_CAPACITY: usize = 32;
+
+/// Number of the next write to any pipe. Starts at 1 so 0 never names a
+/// write; `u64::MAX` means "no write pending" to `oldest_unread_write`.
+static WRITE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// One write still (partly) in the buffer: its number and how many of its
+/// bytes are unread.
+#[derive(Clone, Copy)]
+struct WriteRecord {
+    sequence: u64,
+    unread_bytes: usize,
+}
 
 /// Ring buffer at the heart of a pipe.
 ///
@@ -34,6 +58,12 @@ pub struct PipeBuffer {
     read_head: usize,
     /// Number of bytes currently in the buffer.
     length: usize,
+    /// Unread writes, oldest first, as a ring of `write_record_count`
+    /// entries starting at `write_record_head`. Their `unread_bytes` add up
+    /// to `length`.
+    write_records: [WriteRecord; WRITE_RECORD_CAPACITY],
+    write_record_head: usize,
+    write_record_count: usize,
     /// Number of write-end handles still alive.
     write_end_count: AtomicUsize,
     /// Number of read-end handles still alive.
@@ -59,6 +89,9 @@ impl PipeBuffer {
             data: [0u8; PIPE_BUFFER_CAPACITY],
             read_head: 0,
             length: 0,
+            write_records: [WriteRecord { sequence: 0, unread_bytes: 0 }; WRITE_RECORD_CAPACITY],
+            write_record_head: 0,
+            write_record_count: 0,
             write_end_count: AtomicUsize::new(1),
             read_end_count: AtomicUsize::new(1),
             blocked_reader: UnsafeCell::new(None),
@@ -106,7 +139,46 @@ impl PipeBuffer {
             self.data[..second_chunk].copy_from_slice(&source_buffer[first_chunk..to_write]);
         }
         self.length += to_write;
+        self.record_write(to_write);
         to_write
+    }
+
+    /// Number the `byte_count` bytes just added (see `WriteRecord`).
+    fn record_write(&mut self, byte_count: usize) {
+        let sequence = WRITE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        if self.write_record_count == WRITE_RECORD_CAPACITY {
+            let newest = (self.write_record_head + WRITE_RECORD_CAPACITY - 1) % WRITE_RECORD_CAPACITY;
+            self.write_records[newest].unread_bytes += byte_count;
+            return;
+        }
+        let slot = (self.write_record_head + self.write_record_count) % WRITE_RECORD_CAPACITY;
+        self.write_records[slot] = WriteRecord { sequence, unread_bytes: byte_count };
+        self.write_record_count += 1;
+    }
+
+    /// Forget `byte_count` bytes just read, oldest write first.
+    fn consume_write_records(&mut self, mut byte_count: usize) {
+        while byte_count > 0 && self.write_record_count > 0 {
+            let oldest = &mut self.write_records[self.write_record_head];
+            let taken = byte_count.min(oldest.unread_bytes);
+            oldest.unread_bytes -= taken;
+            byte_count -= taken;
+            if oldest.unread_bytes == 0 {
+                self.write_record_head = (self.write_record_head + 1) % WRITE_RECORD_CAPACITY;
+                self.write_record_count -= 1;
+            }
+        }
+    }
+
+    /// `(number, unread bytes)` of the oldest write not yet fully read, or
+    /// `(u64::MAX, 0)` when the pipe is empty. Reading at most that many
+    /// bytes takes only bytes of that one write.
+    pub fn oldest_unread_write(&self) -> (u64, usize) {
+        if self.write_record_count == 0 {
+            return (u64::MAX, 0);
+        }
+        let oldest = self.write_records[self.write_record_head];
+        (oldest.sequence, oldest.unread_bytes)
     }
 
     /// Read up to `destination_buffer.len()` bytes from the ring buffer.
@@ -126,6 +198,7 @@ impl PipeBuffer {
         }
         self.read_head = (self.read_head + to_read) % PIPE_BUFFER_CAPACITY;
         self.length -= to_read;
+        self.consume_write_records(to_read);
         to_read
     }
 

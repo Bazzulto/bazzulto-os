@@ -75,6 +75,8 @@ DISK_FILES := \
 	$(_BSL_BIN_MAPPINGS) \
 	$(BSL_BIN_DIR)/test:/system/bin/[ \
 	$(BSL_FONT_DIR)/JetBrainsMono/JetBrainsMono-Regular.ttf:/system/fonts/JetBrainsMono/JetBrainsMono-Regular.ttf \
+	$(BSL_FONT_DIR)/JetBrainsMono/JetBrainsMono-Bold.ttf:/system/fonts/JetBrainsMono/JetBrainsMono-Bold.ttf \
+	userspace/config/bzdisplayd.conf:/system/config/bzdisplayd.conf \
 	userspace/config/ld-musl-aarch64.path:/system/etc/ld-musl-aarch64.path \
 	userspace/config/disk-mounts:/system/config/disk-mounts \
 	userspace/config/system_config/passwd:/system/config/passwd \
@@ -466,7 +468,7 @@ run: kernel disk disk2
 # The Rust shell and coreutils unit tests run on the host first.
 .PHONY: test
 test: kernel disk disk2
-	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p accounts-tests -p bzinit-tests -p bsl-tests
+	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p accounts-tests -p bzinit-tests -p bzdisplayd-tests -p bsl-tests
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 

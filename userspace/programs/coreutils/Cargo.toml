@@ -180,6 +180,10 @@ name = "stty"
 path = "src/bin/stty.rs"
 
 [[bin]]
+name = "tput"
+path = "src/bin/tput.rs"
+
+[[bin]]
 name = "uname"
 path = "src/bin/uname.rs"
 

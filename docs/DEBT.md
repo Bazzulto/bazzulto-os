@@ -254,8 +254,6 @@ pasar sus buffers al heap.
 - **M14/M15** `docs/release/v1.0.md`, instrucciones de VirtualBox. La ISO
   arranca en QEMU y pasa la suite (`make test-iso`), pero necesita `disk.img`
   y `disk2.img` adjuntos: no incluye el sistema de archivos raíz.
-- De **M8** quedan las partes de terminal: scrollback, colores automáticos
-  para stderr, `tput`.
 
 ## 11. Fuera de alcance
 

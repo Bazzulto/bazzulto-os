@@ -1,15 +1,17 @@
 # bzdisplayd escape sequences
 
-This spec is the byte protocol that `bzdisplayd` accepts on its standard input, the display pipe that `bzinit` creates. Programs draw on the screen only by writing UTF-8 text and a small set of ANSI CSI (Control Sequence Introducer, `ESC [`) sequences to that pipe. Everything outside the set is read and dropped. `bzdisplayd` also reports its text grid to the kernel TTY once at start, so `TIOCGWINSZ` returns what is on screen.
+This spec is the byte protocol that `bzdisplayd` accepts on its two display pipes, which `bzinit` creates: the stdout pipe (its fd 0) and the stderr pipe (its fd 3). Programs draw on the screen only by writing UTF-8 text and a small set of ANSI CSI (Control Sequence Introducer, `ESC [`) sequences to them. Everything outside the set is read and dropped. `bzdisplayd` also reports its text grid to the kernel TTY once at start, so `TIOCGWINSZ` returns what is on screen.
 
-Start reading at `userspace/system/bzdisplayd/src/main.rs` `render_loop`, the byte state machine. Every recognised sequence ends in `dispatch_csi` in the same file.
+Start reading at `userspace/system/bzdisplayd/src/main.rs` `render_loop`, which reads the pipes, and `Stream::feed`, the byte state machine of one pipe. Every recognised sequence ends in `Stream::dispatch_csi` in the same file.
 
 ## Source of truth
 
 | What | Where |
 |---|---|
-| Byte state machine | `userspace/system/bzdisplayd/src/main.rs` `render_loop`, `AnsiState` |
-| Sequence table | `userspace/system/bzdisplayd/src/main.rs` `dispatch_csi`, `parse_csi_number` |
+| Reading the two pipes in write order | `userspace/system/bzdisplayd/src/main.rs` `render_loop`, `oldest_write`; kernel `kernel/src/fs/pipe.rs` `PipeBuffer::oldest_unread_write` |
+| Byte state machine (one per pipe) | `userspace/system/bzdisplayd/src/main.rs` `Stream::feed`, `AnsiState` |
+| Sequence table | `userspace/system/bzdisplayd/src/main.rs` `Stream::dispatch_csi`, `parse_csi_number` |
+| SGR parameters, palette, stderr default | `userspace/system/bzdisplayd/src/sgr.rs` `Attributes::apply`, `Attributes::colors`, `PALETTE` |
 | Control characters, wrap | `userspace/system/bzdisplayd/src/text_renderer.rs` `TextRenderer::draw_str`, `draw_char`, `backspace` |
 | Window size report | `userspace/system/bzdisplayd/src/main.rs` `publish_window_size`; kernel `kernel/src/systemcalls/terminal.rs` `sys_ioctl` (`TIOCSWINSZ`) |
 
@@ -23,6 +25,11 @@ move to row 24, col 1; inverse on; text; erase to end of line; inverse off
 ```
 
 ## The contract
+
+### Two streams
+
+- The stdout and stderr pipes are two independent byte streams. Each has its own state machine below, its own partial UTF-8 character and its own SGR attributes. The cursor, the grid and the alternate screen are shared.
+- Their bytes are drawn in the order they were written, across both pipes: each round, bzdisplayd reads at most the oldest unread write of the pipe whose oldest write is older (ioctl `BZ_PIPE_OLDEST_WRITE`, [syscall-abi.md](syscall-abi.md)).
 
 ### Byte states
 
@@ -51,11 +58,34 @@ Other C0 control characters (tab, bell, and so on) are not special: they go to t
 | `ESC[K` | any parameters | erase from the cursor to the end of the line (`ESC[1K` and `ESC[2K` do the same) |
 | `ESC[<n>C` | any | cursor right `n` cells, clamped to the last column |
 | `ESC[<n>D` | any | cursor left `n` cells |
-| `ESC[...m` | each `;` field | `7` turns inverse video on; empty, `0` or `27` turns it off; other fields are ignored |
+| `ESC[...m` | each `;` field, left to right | SGR, see below |
 | `ESC[?25l` | parameters exactly `?25` | hide the cursor |
 | `ESC[?25h` | parameters exactly `?25` | show the cursor |
+| `ESC[?1049h` | parameters exactly `?1049` | save the cells and the cursor, show a blank alternate screen; nothing if already there |
+| `ESC[?1049l` | parameters exactly `?1049` | bring back the saved main screen and cursor; nothing if on the main screen |
 
 Every other final byte, and `J` with parameters other than `2`, is dropped without effect.
+
+### SGR (`m`)
+
+The parameters are split at `;`. An empty field is 0; a field that is not all digits is skipped; any number not in this table is ignored, including `38`, `48` and the fields after them.
+
+| Field | Effect |
+|---|---|
+| `0` | reset: foreground and background to the stream default, bold and inverse off |
+| `1` / `22` | bold on / off |
+| `7` / `27` | inverse video on / off |
+| `30`-`37` | foreground palette color 0-7 |
+| `90`-`97` | foreground palette color 8-15 |
+| `39` | foreground white (the terminal default) |
+| `40`-`47` | background palette color 0-7 |
+| `100`-`107` | background palette color 8-15 |
+| `49` | background black (the terminal default) |
+
+- Palette: xterm's 16 defaults, RGB values in `sgr.rs` `PALETTE` and the bzdisplayd README.
+- Stream default: the foreground after `0` is white on the stdout pipe and palette red (205, 0, 0) on the stderr pipe. Only an explicit foreground field (`30`-`37`, `90`-`97`, `39`) changes it. The background default is black on both.
+- Inverse swaps the resolved foreground and background.
+- Bold draws with the `JetBrainsMono-Bold.ttf` face when it exists, otherwise with the regular face; it does not brighten the color.
 
 ### Deferred wrap
 
@@ -72,6 +102,8 @@ Every other final byte, and `J` with parameters other than `2`, is dropped witho
 ## Limitations
 
 - Limitation: the size is reported only at start; there is no `SIGWINCH`.
-- Not implemented: colours (bz-7ta), scrollback (bz-8si), cursor up and down (`A`, `B`), `ESC[J` and `ESC[1J`, scroll regions, character sets, OSC strings.
+- Not implemented: 256-color and true-color SGR (`38;5;n`, `38;2;r;g;b`), cursor up and down (`A`, `B`), `ESC[J` and `ESC[1J`, scroll regions, character sets, OSC strings.
+- Limitation: erasing (`K`, `2J`) fills with black, not with the current background color.
+- Scrollback is not part of the byte protocol: it is driven by the Shift-PgUp / Shift-PgDn keys (bzdisplayd README, "Scrollback").
 - Limitation: an OSC or other non-CSI escape is not skipped as a unit: only the ESC is dropped, and the rest of it is drawn as text.
 - Limitation: the doc comment of `sys_ioctl` in `kernel/src/systemcalls/terminal.rs` says `TIOCSWINSZ` is for PTY pairs only; the code also sets the console TTY, which is what `bzdisplayd` relies on.

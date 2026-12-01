@@ -79,9 +79,9 @@ fn main() {
     // Step 4 — topological sort
     let order = topological_order(&services);
 
-    // Step 4b — create the display pipe so bzdisplayd can receive output from
-    // other services.  Failure here is non-fatal: services fall back to the
-    // kernel console.
+    // Step 4b — create the display pipes (one for stdout, one for stderr)
+    // so bzdisplayd can receive output from other services.  Failure here is
+    // non-fatal: services fall back to the kernel console.
     let display_pipe = DisplayPipe::create();
     if display_pipe.is_none() {
         let _ = error_output.write_line(
