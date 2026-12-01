@@ -123,3 +123,13 @@ build/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# ---------------------------------------------------------------------------
+# Local tool state (never versioned)
+# ---------------------------------------------------------------------------
+
+# beads issue tracker: database, hooks and config live per clone
+.beads/
+# Editor and agent settings
+.cursor/
+.codex/
