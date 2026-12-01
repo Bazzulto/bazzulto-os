@@ -219,20 +219,26 @@ const PARENT_MODIFY_ACCESS: u32 = crate::fs::ACCESS_WRITE | crate::fs::ACCESS_EX
 
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe fn sys_open(name_ptr: *const u8, _name_length: usize, flags: i32, mode: u32) -> i64 {
+/// open and openat. Bazzulto's own OPEN (name, length, flags, mode) ignores
+/// the length and comes here with `AT_FDCWD`.
+pub(super) unsafe fn sys_openat(dirfd: i32, name_ptr: *const u8, flags: i32, mode: u32) -> i64 {
     let name_buf = match copy_path_from_user(name_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
     let name_raw_text = crate::fs::decode_name_bytes(&name_buf);
     let name_raw = name_raw_text.as_str();
-    // Resolve relative paths (e.g. "./foo", "foo") to absolute before dispatch.
+    // Resolve relative paths (e.g. "./foo", "foo") to absolute before
+    // dispatch, from `dirfd` (`resolve_to_absolute_at`).
     // Scheme paths ("//proc:...") are always absolute and left unchanged.
     let name_abs_owned;
     let name = if name_raw.starts_with("//") {
         name_raw
     } else {
-        name_abs_owned = resolve_to_absolute(name_raw);
+        name_abs_owned = match resolve_to_absolute_at(dirfd, name_raw) {
+            Ok(path) => path,
+            Err(error) => return error,
+        };
         name_abs_owned.as_str()
     };
 
@@ -590,22 +596,18 @@ pub(super) unsafe fn sys_dup2(source_fd: i32, destination_fd: i32) -> i64 {
 /// would drift from open's, as this one once did by ignoring `mode`.
 pub(super) unsafe fn sys_creat(name_ptr: *const u8, mode: u32) -> i64 {
     const O_WRONLY: i32 = 0x1;
-    sys_open(name_ptr, 0, O_CREAT | O_WRONLY | O_TRUNC, mode)
+    sys_openat(AT_FDCWD, name_ptr, O_CREAT | O_WRONLY | O_TRUNC, mode)
 }
 
 // ---------------------------------------------------------------------------
-// sys_unlink — delete a file
+// sys_unlink — delete a file (unlink, and unlinkat without AT_REMOVEDIR)
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe fn sys_unlink(name_ptr: *const u8) -> i64 {
-    let name_buf = match copy_path_from_user(name_ptr) {
+pub(super) unsafe fn sys_unlink(dirfd: i32, name_ptr: *const u8) -> i64 {
+    let name_abs = match copy_user_path_at(dirfd, name_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let name_raw_text = crate::fs::decode_name_bytes(&name_buf);
-    let name_raw = name_raw_text.as_str();
-
-    let name_abs = resolve_to_absolute(name_raw);
     let name = name_abs.as_str();
 
     // Resolve to parent + name, then call unlink via VFS.

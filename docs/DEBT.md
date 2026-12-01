@@ -75,8 +75,6 @@ Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
 - Solo Btrfs guarda tiempos. tmpfs, FAT32, devfs y procfs informan 0 y
   `utimensat` sobre ellos no hace nada.
 - Leer un archivo no actualiza `st_atime` (como `noatime`).
-- `access()` ignora el modo pedido.
-- Los syscalls `*at` solo aceptan `AT_FDCWD` o rutas absolutas.
 
 ### 1.6 Memoria
 
@@ -100,12 +98,7 @@ Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
 - `st_dev` sale de la dirección del volumen montado; no es estable entre
   arranques.
 
-### 1.8 Resolución de rutas
-
-`resolve_relative` ignora `..` (las llamadas al sistema normalizan la ruta
-antes, pero el destino relativo de un symlink con `..` no se resuelve).
-
-### 1.9 Pila de kernel
+### 1.8 Pila de kernel
 
 El kernel no es expropiable: solo se cambia de proceso en un tick tomado en
 EL0 o cuando una syscall bloquea, así que una syscall larga retiene la CPU.

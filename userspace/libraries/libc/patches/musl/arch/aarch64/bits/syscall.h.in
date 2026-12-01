@@ -217,6 +217,12 @@
 #define __NR_getitimer          161
 #define __NR_utimensat          170
 #define __NR_sethostname        171
+/* 172 is sync, below. faccessat takes the flags argument of Linux's
+ * faccessat2, so both names are the same entry. */
+#define __NR_faccessat          173
+#define __NR_faccessat2         173
+#define __NR_linkat             174
+#define __NR_symlinkat          175
 
 /* -----------------------------------------------------------------------
  * Section 4 — Redirects for unimplemented Linux-numbered syscalls
@@ -232,8 +238,6 @@
  * This file is also filtered line by line into the SYS_ list, so a comment
  * must never contain the macro prefix. */
 
-/* symlinkat, linkat and faccessat have no kernel entry: the overlay's
- * src/unistd versions call symlink, link and access instead. */
 
 /* mknodat: not implemented */
 #define __NR_mknodat            447

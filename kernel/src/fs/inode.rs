@@ -119,7 +119,8 @@ pub const ACCESS_EXECUTE: u32 = 1; // X_OK
 ///
 /// Rules (POSIX.1-2017 §2.7.1):
 ///   1. euid==0 (superuser): read/write always allowed.  Execute requires
-///      at least one execute bit set (any of owner/group/other).
+///      at least one execute bit set (any of owner/group/other); searching
+///      a directory is always allowed.
 ///   2. euid == inode.uid: use owner permission bits (mode >> 6).
 ///   3. egid == inode.gid OR inode.gid in supplementary groups: use group bits (mode >> 3).
 ///   4. Otherwise: use other permission bits (mode & 0o7).
@@ -135,8 +136,11 @@ pub fn vfs_check_access(
 ) -> Result<(), FsError> {
     // Rule 1: superuser bypass.
     if euid == 0 {
-        // Even root needs at least one execute bit to execute a file.
-        if access & ACCESS_EXECUTE != 0 {
+        // Even root needs at least one execute bit to execute a file, but
+        // not to search a directory (Linux `generic_permission`).
+        const FILE_TYPE_MASK: u64 = 0o170000; // S_IFMT
+        const DIRECTORY_TYPE: u64 = 0o040000; // S_IFDIR
+        if access & ACCESS_EXECUTE != 0 && stat.mode & FILE_TYPE_MASK != DIRECTORY_TYPE {
             let any_x = stat.mode & 0o111;
             if any_x == 0 {
                 return Err(FsError::PermissionDenied);

@@ -53,8 +53,8 @@ Return values follow Linux: a non-negative result, or a negated errno (`EINVAL` 
 | File | Numbers (examples) | What it covers |
 |---|---|---|
 | `process.rs` | `EXIT`, `SPAWN`, `WAIT`, `FORK`, `EXEC`, `GETPID`, `CLONE`, `GETTID` | Process lifecycle. Calls `Scheduler::fork`, `Scheduler::clone_thread` and `loader::load_elf`. Also `kill_current_process`. |
-| `io.rs` | `WRITE`, `READ`, `OPEN`, `CLOSE`, `SEEK`, `PIPE`, `DUP`, `DUP2`, `CREAT`, `UNLINK`, `FSTAT`, `YIELD` | File descriptors and basic I/O through the VFS (`fs`). |
-| `vfs.rs` | `CHDIR`, `GETCWD`, `MKDIR`, `RMDIR`, `RENAME`, `GETDENTS64`, `TRUNCATE`, `FSYNC`, `SYNC`, `MKFIFO`, `MOUNT`, `UMASK` | Path and directory operations. |
+| `io.rs` | `WRITE`, `READ`, `OPEN`, `OPENAT`, `CLOSE`, `SEEK`, `PIPE`, `DUP`, `DUP2`, `CREAT`, `UNLINK`, `FSTAT`, `YIELD` | File descriptors and basic I/O through the VFS (`fs`). |
+| `vfs.rs` | `CHDIR`, `GETCWD`, `MKDIR`, `MKDIRAT`, `RMDIR`, `RENAME`, `RENAMEAT`, `GETDENTS64`, `TRUNCATE`, `FSYNC`, `SYNC`, `MKFIFO`, `MOUNT`, `UMASK` | Path and directory operations, and `copy_user_path_at` / `resolve_to_absolute_at`, which every path-taking call uses. |
 | `memory.rs` | `MMAP`, `MUNMAP`, `MPROTECT` | User memory regions; see [memory](../memory/README.md). |
 | `signals.rs` | `SIGACTION`, `KILL`, `SIGRETURN`, `SIGPROCMASK`, `SIGPENDING`, `SIGSUSPEND`, `SIGALTSTACK` | Signal state, plus `deliver_pending_signals`, which builds the user signal frame. |
 | `time.rs` | `CLOCK_GETTIME`, `NANOSLEEP`, `GETTIMEOFDAY` | Clocks and sleeping. |
@@ -65,10 +65,36 @@ Return values follow Linux: a non-negative result, or a negated errno (`EINVAL` 
 | `identity.rs` | `GETUID`, `SETUID`, `SETREUID`, `SETGROUPS`, `CHMOD`, `CHOWN`, `UTIMENSAT` | User and group IDs, ownership, permissions. |
 | `system.rs` | `UNAME`, `SYSINFO`, `GETRUSAGE`, `PRCTL`, `ALARM`, `GETRANDOM`, `SETHOSTNAME`, `MACHINE_REBOOT` | System information and machine control. |
 | `bpm.rs` | `BPM_REGISTER`, `BPM_READ_REQUEST`, `BPM_RESPOND` | The channel between the kernel and `permissiond` for the Binary Permission Model. |
-| `posix_abi.rs` | `SET_TID_ADDRESS` (115) to `GETITIMER` (161) | Linux-compatible calls musl needs: `openat`, `brk`, `fcntl`, `readv`, `statx`, `waitid`, POSIX timers, and more. |
+| `posix_abi.rs` | `SET_TID_ADDRESS` (115) to `GETITIMER` (161), `FACCESSAT`, `LINKAT`, `SYMLINKAT` (173-175) | Linux-compatible calls musl needs: `fstatat`, `unlinkat`, `faccessat`, `readlinkat`, `brk`, `fcntl`, `readv`, `statx`, `waitid`, POSIX timers, and more. |
 | `crate::ipc` (outside this folder) | `SEM_*`, `SOCKET`..`SOCKETPAIR`, `MQ_*`, `SENDMSG`, `RECVMSG` | Semaphores, Unix domain sockets and message queues; `dispatch` calls `ipc::sem`, `ipc::socket` and `ipc::mqueue` directly. |
 
 Any number without an arm returns `ENOSYS`. The last vDSO slot (447) is never assigned: musl sends the Linux calls Bazzulto lacks there (see `vdso::VDSO_SLOT_COUNT`).
+
+## Paths and directory descriptors
+
+Every call that takes a path starts with `vfs::copy_user_path_at(dirfd, path)`: copy the string from user memory, decode it (`decode_name_bytes`), and make it absolute with `resolve_to_absolute_at`. The `*at` calls pass their `dirfd`; the older calls (`open`, `mkdir`, `unlink`, `rename`, `chmod`, `access`, `readlink`, `symlink`, `link`, ...) share the same handler and pass `AT_FDCWD`. The mount table then walks the absolute path from `/` (`fs/mount.rs`).
+
+```mermaid
+flowchart TD
+    A["path from user memory"] --> B{"empty?"}
+    B -- yes --> E1["ENOENT (fstatat/statx with AT_EMPTY_PATH: the fd itself)"]
+    B -- no --> C{"starts with / ?"}
+    C -- yes --> F["path as written; dirfd ignored"]
+    C -- no --> D{"dirfd"}
+    D -- AT_FDCWD --> G["Process::cwd_path + / + path"]
+    D -- "open directory" --> H["InoFile::directory_path + / + path"]
+    D -- "not open" --> E2["EBADF"]
+    D -- "file, pipe, socket" --> E3["ENOTDIR"]
+    F --> R["every component but the last made canonical, then vfs_resolve* from /"]
+    G --> R
+    H --> R
+```
+
+A directory descriptor is named by the canonical path `open` recorded in it, which `rename` keeps current, the same path `fchdir` uses. The kernel never walks a relative path from the directory's inode: such a walk would not enter a volume mounted below the directory (`/home/user`) and could not climb out of its own volume with `..`.
+
+Flags: `AT_SYMLINK_NOFOLLOW` (fstatat, statx, fchownat, fchmodat, utimensat, faccessat), `AT_REMOVEDIR` (unlinkat), `AT_SYMLINK_FOLLOW` (linkat; plain `link` follows), `AT_EMPTY_PATH` (fstatat, statx), `AT_EACCESS` (faccessat). Any other flag is `EINVAL`, except in fstatat and statx, which ignore it.
+
+`access` and `faccessat` check the requested `R_OK`/`W_OK`/`X_OK` against the file's mode with the real user and group ids (the effective ones with `AT_EACCESS`), through `fs::vfs_check_access`: root may read and write anything, execute a file with any execute bit, and search any directory. `F_OK` only asks whether the path resolves.
 
 ## Who calls it, and what it calls
 
@@ -79,7 +105,7 @@ Any number without an arm returns `ENOSYS`. The last vDSO slot (447) is never as
 
 These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](../../../CLAUDE.md#contracts-that-are-easy-to-break).
 
-- **The ABI is frozen.** Numbers 0-161 never change, and new calls take the next free number. `vdso/abi_verify.rs` fails the build if a constant in `numbers` is renumbered. Adding a call means: a constant in `numbers`, an `abi_frozen!` line, an arm in `dispatch`, and enough `VDSO_SLOT_COUNT`.
+- **The ABI is frozen.** Assigned numbers (0-175) never change, and new calls take the next free number. `vdso/abi_verify.rs` fails the build if a constant in `numbers` is renumbered. Adding a call means: a constant in `numbers`, an `abi_frozen!` line, an arm in `dispatch`, and enough `VDSO_SLOT_COUNT`.
 - **IRQs are masked during a system call.** `dispatch` runs with `PSTATE.I = 1` from exception entry. A handler that blocks calls into the scheduler, which switches to another process.
 - **Do not touch user memory inside `with_scheduler`.** A user page may be demand-paged or copy-on-write; the fault handler serves it only when the scheduler lock is free. Copy into a kernel buffer first, then take the lock.
 - **Threads share an address space.** Look up page tables and `mmap_regions` through `Scheduler::current_address_space` / `current_address_space_mut`, never `current_process`.
@@ -108,11 +134,11 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 | [`identity.rs`](identity.rs) | UIDs, GIDs, ownership, permissions, timestamps. |
 | [`system.rs`](system.rs) | uname, sysinfo, rusage, alarm, reboot. |
 | [`bpm.rs`](bpm.rs) | Binary Permission Model channel to `permissiond`. |
-| [`posix_abi.rs`](posix_abi.rs) | Linux-compatible calls 115-161. |
+| [`posix_abi.rs`](posix_abi.rs) | Linux-compatible calls 115-161 and 173-175. |
 
 ## Limitations
 
-- Limitation: the `*at` calls accept only `AT_FDCWD` or absolute paths, and `access()` ignores the mode (bz-65y).
+- Limitation: `renameat2` shares `RENAMEAT` and ignores its flags (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`); read-only mounts are not modelled, so `access(W_OK)` never answers `EROFS`.
 - Limitation: no `SA_RESTART`, no `SA_SIGINFO`, and `sa_mask` is ignored (bz-23t).
 - Limitation: `FUTEX_WAIT` ignores its timeout, and `fork`/`exec` from a thread that is not the leader are not supported (bz-avx).
 - Limitation: file-backed `MAP_SHARED` behaves like `MAP_PRIVATE` (bz-6mm).

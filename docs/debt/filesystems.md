@@ -21,22 +21,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Fix: `relatime` semantics; with the write cache an atime update is an in-memory change committed with the others, not a disk write per read.
 - Issue: none yet.
 
-### `access()` ignores the requested mode
-
-- Where: `kernel/src/systemcalls/posix_abi.rs` `sys_access(path_ptr, _amode)`.
-- Limitation: it only checks that the path exists.
-- Impact: `test -w`, `test -x` through `access` and shells that probe `PATH` with it get "yes" for files they cannot use.
-- Fix: check `amode` with `current_process_may` against the real uid/gid.
-- Issue: bz-65y.
-
-### `*at` system calls accept only `AT_FDCWD` or absolute paths
-
-- Where: `systemcalls/posix_abi.rs` `sys_openat`, `sys_fstatat` (ignores `dirfd` and `AT_EMPTY_PATH`), `unlinkat`, `mkdirat`, `renameat`; `systemcalls/identity.rs` `sys_utimensat`.
-- Limitation: a real directory descriptor is ignored or rejected.
-- Impact: `openat`-based code (musl `fstatat(fd, "", AT_EMPTY_PATH)`, `nftw`, `find` implementations) misbehaves.
-- Fix: put a relative path after the canonical path the `dirfd` descriptor keeps (`InoFile::directory_path`, as `fchdir` does) and resolve that; a walk from the inode would not enter mounts.
-- Issue: bz-65y.
-
 ### `chmod` and `chown` are no-ops off Btrfs
 
 - Where: `kernel/src/fs/inode.rs` `Inode::set_mode` and `Inode::set_owner` defaults (no-op); FAT32 (`fs/fat32.rs`), the tmpfs behind devices, BAFS (`fs/bafs_driver.rs`).

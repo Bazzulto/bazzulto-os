@@ -2,7 +2,8 @@
 //
 // Syscalls: chdir, getcwd, umask, mkdir, rmdir, rename, getdents64,
 //           truncate_fd, fsync, mkfifo, mount, getmounts
-// Helpers:  resolve_to_absolute, change_working_directory, follow_renamed_directory
+// Helpers:  resolve_to_absolute, resolve_to_absolute_at, copy_user_path_at,
+//           change_working_directory, follow_renamed_directory
 
 use super::*;
 
@@ -94,15 +95,86 @@ pub(super) unsafe fn change_working_directory(
 /// the same error. Folding `..` as text here would make `missing/..`
 /// succeed.
 pub(crate) fn resolve_to_absolute(path: &str) -> alloc::string::String {
+    let cwd = unsafe { crate::scheduler::with_scheduler(|scheduler| {
+        scheduler.current_process()
+            .map(|p| p.cwd_path.clone())
+            .unwrap_or_else(|| alloc::string::String::from("/"))
+    }) };
+    absolute_from(&cwd, path)
+}
+
+/// `resolve_to_absolute` for the `*at` system calls: a relative path starts
+/// at the directory open on `dirfd` instead of the working directory, unless
+/// `dirfd` is `AT_FDCWD`. An absolute path ignores `dirfd` altogether, even
+/// an invalid one (POSIX.1-2017 openat: "If path is absolute, fd is
+/// ignored").
+///
+/// Errors (POSIX.1-2017 openat, fstatat, ...):
+/// - an empty path is `ENOENT` (`AT_EMPTY_PATH` is handled by the callers
+///   that accept it, before they get here);
+/// - a relative path with a `dirfd` that is not open is `EBADF`;
+/// - a relative path with a `dirfd` open on something other than a
+///   directory is `ENOTDIR`.
+///
+/// The directory is named by the canonical path `open` recorded in the
+/// descriptor (`FileDescriptor::InoFile::directory_path`, kept current by
+/// `rename`), the same one `fchdir` uses. The path is resolved from `/`
+/// through the mount table like any other: a walk starting at the
+/// directory's inode would not enter a volume mounted below it, nor climb
+/// out of its own volume with `..`.
+pub(crate) fn resolve_to_absolute_at(dirfd: i32, path: &str) -> Result<alloc::string::String, i64> {
+    if path.is_empty() {
+        return Err(ENOENT);
+    }
+    if path.starts_with('/') {
+        return Ok(absolute_from("/", path));
+    }
+    let base = unsafe { starting_directory(dirfd) }?;
+    Ok(absolute_from(&base, path))
+}
+
+/// Copy a path argument from user memory, decode it (`decode_name_bytes`)
+/// and make it absolute relative to `dirfd` (`resolve_to_absolute_at`).
+/// Every path-taking system call starts with this; the ones without a
+/// `dirfd` of their own pass `AT_FDCWD`.
+pub(super) unsafe fn copy_user_path_at(dirfd: i32, path_ptr: *const u8) -> Result<alloc::string::String, i64> {
+    let bytes = copy_path_from_user(path_ptr)?;
+    resolve_to_absolute_at(dirfd, &crate::fs::decode_name_bytes(&bytes))
+}
+
+/// The canonical path of the directory a relative `*at` path starts from:
+/// the working directory for `AT_FDCWD`, else the directory open on `dirfd`.
+unsafe fn starting_directory(dirfd: i32) -> Result<alloc::string::String, i64> {
+    crate::scheduler::with_scheduler(|scheduler| {
+        let process = scheduler.current_process().ok_or(ESRCH)?;
+        if dirfd == AT_FDCWD {
+            return Ok(process.cwd_path.clone());
+        }
+        if dirfd < 0 {
+            return Err(EBADF);
+        }
+        let table = process.file_descriptor_table.lock();
+        match table.get(dirfd as usize) {
+            None => Err(EBADF),
+            // `open` records a path only for a directory.
+            Some(crate::fs::vfs::FileDescriptor::InoFile { directory_path: Some(path), .. }) => Ok(path.clone()),
+            // A directory opened by a `//scheme:` path has no path in the
+            // tree to start from, as for fchdir.
+            Some(crate::fs::vfs::FileDescriptor::InoFile { inode, .. })
+                if inode.inode_type() == crate::fs::InodeType::Directory => Err(EBADF),
+            // A file, pipe, socket or terminal.
+            Some(_) => Err(ENOTDIR),
+        }
+    })
+}
+
+/// Put `path` after `base` unless it is absolute, then make every component
+/// but the last canonical (see `resolve_to_absolute`).
+fn absolute_from(base: &str, path: &str) -> alloc::string::String {
     let joined = if path.starts_with('/') {
         alloc::string::String::from(path)
     } else {
-        let cwd = unsafe { crate::scheduler::with_scheduler(|scheduler| {
-            scheduler.current_process()
-                .map(|p| p.cwd_path.clone())
-                .unwrap_or_else(|| alloc::string::String::from("/"))
-        }) };
-        alloc::format!("{}/{}", cwd.trim_end_matches('/'), path)
+        alloc::format!("{}/{}", base.trim_end_matches('/'), path)
     };
     match unsafe { crate::fs::vfs_resolve_parent_with_path(&joined) } {
         Ok((_, parent_path, name)) => join_path(&parent_path, &name),
@@ -215,18 +287,14 @@ pub(super) unsafe fn sys_umask(mask: u32) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// sys_mkdir — create directory
+// sys_mkdir — create directory (mkdir, and mkdirat with a `dirfd`)
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe fn sys_mkdir(path_ptr: *const u8, mode: u32) -> i64 {
-    let buf = match copy_path_from_user(path_ptr) {
+pub(super) unsafe fn sys_mkdir(dirfd: i32, path_ptr: *const u8, mode: u32) -> i64 {
+    let path_abs = match copy_user_path_at(dirfd, path_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let path_raw_text = crate::fs::decode_name_bytes(&buf);
-    let path_raw = path_raw_text.as_str();
-
-    let path_abs = resolve_to_absolute(path_raw);
     let path = path_abs.as_str();
 
     let (parent, dir_name) = match crate::fs::vfs_resolve_parent(path) {
@@ -267,18 +335,14 @@ pub(super) unsafe fn sys_mkdir(path_ptr: *const u8, mode: u32) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// sys_rmdir — remove directory
+// sys_rmdir — remove directory (rmdir, and unlinkat with AT_REMOVEDIR)
 // ---------------------------------------------------------------------------
 
-pub(super) unsafe fn sys_rmdir(path_ptr: *const u8) -> i64 {
-    let buf = match copy_path_from_user(path_ptr) {
+pub(super) unsafe fn sys_rmdir(dirfd: i32, path_ptr: *const u8) -> i64 {
+    let path_abs = match copy_user_path_at(dirfd, path_ptr) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let path_text = crate::fs::decode_name_bytes(&buf);
-    let path = path_text.as_str();
-
-    let path_abs = resolve_to_absolute(path);
     let (parent, dir_name) = match crate::fs::vfs_resolve_parent(&path_abs) {
         Ok(pair) => pair,
         Err(err) => return err.to_errno(),
@@ -317,27 +381,21 @@ pub(super) unsafe fn sys_rmdir(path_ptr: *const u8) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// sys_rename — rename or move a file/directory
+// sys_rename — rename or move a file/directory (rename, and renameat with
+// a directory descriptor for each path). renameat2 shares the entry; its
+// flags (RENAME_NOREPLACE, RENAME_EXCHANGE) are not implemented.
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_rename(
+    old_dirfd: i32,
     old_ptr: *const u8,
+    new_dirfd: i32,
     new_ptr: *const u8,
 ) -> i64 {
-    let old_buf = match copy_path_from_user(old_ptr) {
-        Ok(path) => path,
-        Err(error) => return error,
+    let (old_path_abs, new_path_abs) = match (copy_user_path_at(old_dirfd, old_ptr), copy_user_path_at(new_dirfd, new_ptr)) {
+        (Ok(old_path), Ok(new_path)) => (old_path, new_path),
+        (Err(error), _) | (_, Err(error)) => return error,
     };
-    let old_path_text = crate::fs::decode_name_bytes(&old_buf);
-    let old_path = old_path_text.as_str();
-    let new_buf = match copy_path_from_user(new_ptr) {
-        Ok(path) => path,
-        Err(error) => return error,
-    };
-    let new_path_text = crate::fs::decode_name_bytes(&new_buf);
-    let new_path = new_path_text.as_str();
-
-    let (old_path_abs, new_path_abs) = (resolve_to_absolute(old_path), resolve_to_absolute(new_path));
     let (old_path, new_path) = (old_path_abs.as_str(), new_path_abs.as_str());
 
     // Resolve source. A symbolic link is renamed itself, not its target.
