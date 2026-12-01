@@ -54,7 +54,7 @@ Return values follow Linux: a non-negative result, or a negated errno (`EINVAL` 
 |---|---|---|
 | `process.rs` | `EXIT`, `SPAWN`, `WAIT`, `FORK`, `EXEC`, `GETPID`, `CLONE`, `GETTID` | Process lifecycle. Calls `Scheduler::fork`, `Scheduler::clone_thread` and `loader::load_elf`. Also `kill_current_process`. |
 | `io.rs` | `WRITE`, `READ`, `OPEN`, `CLOSE`, `SEEK`, `PIPE`, `DUP`, `DUP2`, `CREAT`, `UNLINK`, `FSTAT`, `YIELD` | File descriptors and basic I/O through the VFS (`fs`). |
-| `vfs.rs` | `CHDIR`, `GETCWD`, `MKDIR`, `RMDIR`, `RENAME`, `GETDENTS64`, `TRUNCATE`, `FSYNC`, `MKFIFO`, `MOUNT`, `UMASK` | Path and directory operations. |
+| `vfs.rs` | `CHDIR`, `GETCWD`, `MKDIR`, `RMDIR`, `RENAME`, `GETDENTS64`, `TRUNCATE`, `FSYNC`, `SYNC`, `MKFIFO`, `MOUNT`, `UMASK` | Path and directory operations. |
 | `memory.rs` | `MMAP`, `MUNMAP`, `MPROTECT` | User memory regions; see [memory](../memory/README.md). |
 | `signals.rs` | `SIGACTION`, `KILL`, `SIGRETURN`, `SIGPROCMASK`, `SIGPENDING`, `SIGSUSPEND`, `SIGALTSTACK` | Signal state, plus `deliver_pending_signals`, which builds the user signal frame. |
 | `time.rs` | `CLOCK_GETTIME`, `NANOSLEEP`, `GETTIMEOFDAY` | Clocks and sleeping. |

@@ -137,9 +137,15 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   blocking call must check it too, or the process cannot stop there.
 - **Btrfs writes are transactions**: every change goes through
   `BtrfsVolume::apply` (`fs/btrfs/tree.rs`), which rewrites the path to each
-  touched leaf at new addresses and commits through the superblock. Blocks
-  are freed with `free_after_commit`, never directly. Free space exists only
-  in memory, rebuilt at mount.
+  touched leaf at new addresses in memory (`dirty_nodes`; reads see it).
+  `BtrfsVolume::commit` writes them and the superblock, on fsync/fdatasync/
+  syncfs, sync, power-off/reboot and every `commit=N` seconds
+  (`rootflags=commit=N` on the kernel command line, default 5). Blocks
+  are freed with `free_after_commit`, never directly: one the last commit
+  still uses is released only after the next commit. Never block while
+  holding the volume lock (the idle loop and the EL0 tick commit under it),
+  and mount a partition once. Free space exists only in memory, rebuilt at
+  mount.
 - **New files belong to their creator**: after `create`/`mkdir` call
   `give_to_current_process`; check the parent directory with
   `current_process_may` first.

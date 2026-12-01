@@ -1,13 +1,22 @@
 // fs/btrfs/tree.rs — FS tree access: range queries and copy-on-write updates.
 //
 // Every mutation goes through `BtrfsVolume::apply`, which rewrites the nodes
-// on the path from the root to each touched leaf at new addresses, splits
-// nodes that overflow, and then commits the new root through the superblock.
-// The replaced nodes and data extents are released only after the commit.
+// on the path from the root to each touched leaf at new addresses and splits
+// nodes that overflow. The new nodes stay in memory (`dirty_nodes`): the
+// in-memory tree is the truth that every read sees. `BtrfsVolume::commit`
+// later writes them out and points the superblock at the new root, so many
+// operations share one superblock write (a write cache).
+//
+// The disk always holds the last committed tree, complete: nothing that tree
+// refers to is overwritten before the next commit stops referring to it. A
+// block the committed tree uses is released only after that commit
+// (`freed_by_commit`); a block allocated since the last commit is not on the
+// committed tree, so it is released as soon as the in-memory tree drops it.
 
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
 
 use super::btree;
 use super::ondisk::*;
@@ -62,7 +71,8 @@ impl BtrfsVolume {
         Some(logical)
     }
 
-    /// Release blocks once the running transaction has committed.
+    /// Release blocks once the operation succeeded and no committed tree
+    /// refers to them any more (see `end_operation`).
     pub(super) fn free_after_commit(&mut self, logical: u64, size: u64) {
         self.pending_frees.push((logical, size));
     }
@@ -72,6 +82,10 @@ impl BtrfsVolume {
     // -----------------------------------------------------------------------
 
     pub(super) fn read_node(&mut self, logical: u64) -> Option<Vec<u8>> {
+        // A node written since the last commit exists only in memory.
+        if let Some(node) = self.dirty_nodes.get(&logical) {
+            return Some(node.clone());
+        }
         if let Some((_, node)) = self.node_cache.iter().find(|(address, _)| *address == logical) {
             return Some(node.clone());
         }
@@ -94,8 +108,8 @@ impl BtrfsVolume {
         let logical = self.allocate(self.nodesize() as u64, BTRFS_BLOCK_GROUP_METADATA)
             .ok_or(FsError::OutOfMemory)?;
         write::seal_node(&mut node, logical);
-        if !self.write_bytes(logical, &node) { return Err(FsError::IoError); }
-        self.cache_node(logical, &node);
+        // Reaches the disk at the next commit.
+        self.dirty_nodes.insert(logical, node);
         Ok(logical)
     }
 
@@ -140,40 +154,71 @@ impl BtrfsVolume {
     // Updates
     // -----------------------------------------------------------------------
 
-    /// Apply the changes to the FS tree as one transaction.
+    /// Apply the changes to the in-memory FS tree as one operation: all of
+    /// them or none. They reach the disk at the next `commit`.
     ///
     /// When two changes name the same key the later one wins.
     pub(super) fn apply(&mut self, changes: Vec<Change>) -> Result<(), FsError> {
-        self.commit_changes(changes)?;
-        // Orphans closed since the last transaction; a failure leaves them
+        self.apply_changes(changes)?;
+        // Orphans closed since the last operation; a failure leaves them
         // for the next one or the next mount.
         let _ = self.delete_closed_orphans();
         Ok(())
     }
 
     /// `apply` without the orphan cleanup.
-    pub(super) fn commit_changes(&mut self, changes: Vec<Change>) -> Result<(), FsError> {
-        let result = self.apply_and_commit(changes);
-        let (release, keep) = match result {
-            Ok(()) => (&mut self.pending_frees, &mut self.pending_allocations),
-            Err(_) => (&mut self.pending_allocations, &mut self.pending_frees),
-        };
-        keep.clear();
-        for (logical, size) in core::mem::take(release) {
-            self.allocator.set_used(logical, size, false);
-        }
+    pub(super) fn apply_changes(&mut self, changes: Vec<Change>) -> Result<(), FsError> {
+        let result = self.update_tree(changes);
+        self.end_operation(result.is_ok());
         result
     }
 
-    /// Drop the allocations of a transaction that failed before `apply`.
+    /// Drop the allocations of an operation that failed before `apply`.
     pub(super) fn abort(&mut self) {
-        self.pending_frees.clear();
-        for (logical, size) in core::mem::take(&mut self.pending_allocations) {
-            self.allocator.set_used(logical, size, false);
+        self.end_operation(false);
+    }
+
+    /// Settle the blocks an operation allocated and freed.
+    ///
+    /// Failure: the in-memory tree is unchanged, so its new blocks go back.
+    /// Success: its new blocks become uncommitted ones; each block it freed
+    /// goes back now if it was uncommitted, or after the next commit if the
+    /// committed tree on disk still refers to it.
+    fn end_operation(&mut self, succeeded: bool) {
+        let allocations = core::mem::take(&mut self.pending_allocations);
+        let frees = core::mem::take(&mut self.pending_frees);
+        if !succeeded {
+            for (logical, size) in allocations {
+                self.release(logical, size);
+            }
+            return;
+        }
+        if self.uncommitted.is_empty() && !allocations.is_empty() {
+            self.arm_commit_timer();
+        }
+        self.uncommitted.extend(allocations);
+        for (logical, size) in frees {
+            if self.uncommitted.remove(&logical).is_some() {
+                self.release(logical, size);
+            } else {
+                self.freed_by_commit.push((logical, size));
+            }
         }
     }
 
-    fn apply_and_commit(&mut self, mut changes: Vec<Change>) -> Result<(), FsError> {
+    fn release(&mut self, logical: u64, size: u64) {
+        self.dirty_nodes.remove(&logical);
+        self.allocator.set_used(logical, size, false);
+    }
+
+    /// The first uncommitted change must reach the disk `commit=` seconds
+    /// from now (`commit_due_volumes`).
+    fn arm_commit_timer(&self) {
+        let now = crate::platform::qemu_virt::timer::current_tick();
+        self.commit_due_tick.store(now + self.commit_interval_ticks, Ordering::Relaxed);
+    }
+
+    fn update_tree(&mut self, mut changes: Vec<Change>) -> Result<(), FsError> {
         if changes.is_empty() { return Ok(()); }
         changes.sort_by(|left, right| left.0.cmp(&right.0));
         let mut unique: Vec<Change> = Vec::with_capacity(changes.len());
@@ -200,7 +245,9 @@ impl BtrfsVolume {
                 ))?
             }
         };
-        self.commit(root, level)
+        self.fs_tree_root = root;
+        self.fs_tree_level = level;
+        Ok(())
     }
 
     /// Rewrite the subtree at `logical` with the changes applied. Returns the
@@ -303,13 +350,66 @@ impl BtrfsVolume {
         Ok(written)
     }
 
-    /// Point the root tree at the new FS tree root and write the superblock.
-    fn commit(&mut self, fs_root: u64, fs_level: u8) -> Result<(), FsError> {
+    /// Make every operation applied so far durable, as one Btrfs transaction:
+    /// point the root tree at the current FS tree root, write every dirty
+    /// node, then the superblock. Until the superblock write, the disk still
+    /// describes the previous commit, complete; a crash loses only what was
+    /// applied since then.
+    ///
+    /// Called by fsync, sync, shutdown and the `commit=` timer.
+    pub(super) fn commit(&mut self) -> Result<(), FsError> {
+        if self.uncommitted.is_empty() { return Ok(()); }
+        let old_root_tree = self.root_tree_root;
+        let written = self.write_root_tree().and_then(|new_root_tree| {
+            let (_, bytes_used) = self.allocator.usage(
+                BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_METADATA,
+            );
+            let nodes_written = self.dirty_nodes.iter()
+                .all(|(&logical, node)| self.write_bytes(logical, node));
+            if nodes_written && write::commit_superblock(
+                &*self.disk, self.partition_start_lba, &self.superblock,
+                new_root_tree, 0, self.generation + 1, bytes_used,
+            ) {
+                Ok(new_root_tree)
+            } else {
+                Err(FsError::IoError)
+            }
+        });
+        let new_root_tree = match written {
+            Ok(address) => address,
+            Err(error) => {
+                // Drops the new root-tree leaf; everything else stays dirty
+                // for the next attempt.
+                self.abort();
+                self.arm_commit_timer();
+                return Err(error);
+            }
+        };
+        self.pending_allocations.clear();
+        self.root_tree_root = new_root_tree;
+        self.generation += 1;
+        self.commits += 1;
+        self.uncommitted.clear();
+        for (logical, node) in core::mem::take(&mut self.dirty_nodes) {
+            self.cache_node(logical, &node);
+        }
+        // The new superblock no longer refers to these.
+        self.freed_by_commit.push((old_root_tree, self.nodesize() as u64));
+        for (logical, size) in core::mem::take(&mut self.freed_by_commit) {
+            self.allocator.set_used(logical, size, false);
+        }
+        self.commit_due_tick.store(u64::MAX, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// A new root-tree leaf whose FS tree `ROOT_ITEM` points at the current
+    /// FS tree root, as a dirty node. Returns its address.
+    fn write_root_tree(&mut self) -> Result<u64, FsError> {
         // ponytail: the root tree is assumed to be a single leaf (it holds a
         // handful of root items). Give it the same path rewrite as the FS
         // tree if subvolumes are ever added.
         if self.root_tree_level != 0 { return Err(FsError::NotSupported); }
-        let generation = self.generation;
+        let (generation, fs_root, fs_level) = (self.generation, self.fs_tree_root, self.fs_tree_level);
         let leaf = self.read_node(self.root_tree_root).ok_or(FsError::IoError)?;
         let header = BtrfsHeader::from_bytes(&leaf);
         let mut items: Vec<(BtrfsKey, Vec<u8>)> = Vec::new();
@@ -334,24 +434,7 @@ impl BtrfsVolume {
         let new_leaf = write::build_leaf(
             self.nodesize(), header.owner, generation, &header.fsid, &references,
         );
-        let old_root_tree = self.root_tree_root;
-        let new_root_tree = self.write_node(new_leaf)?;
-        self.free_after_commit(old_root_tree, self.nodesize() as u64);
-
-        let (_, bytes_used) = self.allocator.usage(
-            BTRFS_BLOCK_GROUP_DATA | BTRFS_BLOCK_GROUP_METADATA,
-        );
-        if !write::commit_superblock(
-            &*self.disk, self.partition_start_lba, &self.superblock,
-            new_root_tree, 0, generation + 1, bytes_used,
-        ) {
-            return Err(FsError::IoError);
-        }
-        self.root_tree_root = new_root_tree;
-        self.fs_tree_root = fs_root;
-        self.fs_tree_level = fs_level;
-        self.generation = generation + 1;
-        Ok(())
+        self.write_node(new_leaf)
     }
 
     // -----------------------------------------------------------------------
@@ -364,7 +447,7 @@ impl BtrfsVolume {
         let nodesize = self.nodesize() as u64;
         let root_leaf = self.read_node(self.root_tree_root)?;
         self.mark_tree(self.root_tree_root, self.root_tree_level, false)?;
-        // ponytail: same single-leaf root tree assumption as `commit`.
+        // ponytail: same single-leaf root tree assumption as `write_root_tree`.
         if self.root_tree_level != 0 { return None; }
         for slot in 0..BtrfsHeader::from_bytes(&root_leaf).nritems as usize {
             let (key, data) = btree::get_item_data(&root_leaf, slot)?;

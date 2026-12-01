@@ -1,7 +1,8 @@
 // POSIX — sync
 //
-// Flush every mounted filesystem. The kernel has no sync syscall, so this
-// calls fsync on the root directory of each mount.
+// Flush every mounted filesystem by calling fsync on the root directory of
+// each mount, as the kernel's sync(2) does (`vfs_sync_all`). On Btrfs that
+// commits the volume's cached changes.
 
 #![no_std]
 #![no_main]

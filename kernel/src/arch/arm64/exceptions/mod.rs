@@ -479,6 +479,9 @@ pub extern "C" fn exception_handler_irq_el0(frame: *mut ExceptionFrame) {
     // keep the CPU, and the scheduler's tick work (sleep wake-ups, SIGALRM)
     // runs in schedule(). EL0 holds no kernel lock, so switching here is safe.
     if crate::platform::qemu_virt::timer::current_tick() != tick_before {
+        // A busy CPU never reaches the idle loop, so a due Btrfs commit also
+        // runs here, in the interrupted process's context (EL0 holds no lock).
+        crate::fs::btrfs::commit_due_volumes();
         unsafe { crate::scheduler::with_scheduler(|scheduler| scheduler.schedule()) };
     }
     // A process that never makes a system call (a busy loop) must still

@@ -570,7 +570,19 @@ pub(super) unsafe fn sys_truncate_fd(fd: i32, new_size: u64) -> i64 {
 }
 
 // ---------------------------------------------------------------------------
+// sys_sync — flush every mounted file system (POSIX.1-2017 sync(2))
+// ---------------------------------------------------------------------------
+
+pub(super) unsafe fn sys_sync() -> i64 {
+    crate::fs::vfs_sync_all();
+    0
+}
+
+// ---------------------------------------------------------------------------
 // sys_fsync — flush file data to storage
+//
+// On Btrfs this commits the whole volume (`BtrfsInode::fsync`); fdatasync
+// and syncfs reach the same code.
 // ---------------------------------------------------------------------------
 
 pub(super) unsafe fn sys_fsync(fd: i32) -> i64 {

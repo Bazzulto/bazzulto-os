@@ -276,6 +276,7 @@ pub unsafe extern "C" fn ap_entry(info: *const crate::limine::SmpCpuInfo) -> ! {
     loop {
         unsafe {
             crate::scheduler::schedule_next();
+            crate::fs::btrfs::commit_due_volumes();
             core::arch::asm!("wfe", options(nomem, nostack));
         }
     }

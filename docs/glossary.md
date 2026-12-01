@@ -55,7 +55,7 @@ See `BtrfsSuperblock` in [`kernel/src/fs/btrfs/ondisk.rs`](../kernel/src/fs/btrf
 
 **Btrfs transaction.**
 One atomic change to the filesystem: every touched tree block is rewritten at a new address, and the new roots become live when the superblock is written.
-All writes go through `BtrfsVolume::apply` in [`kernel/src/fs/btrfs/tree.rs`](../kernel/src/fs/btrfs/tree.rs); old blocks are released with `free_after_commit`, never directly.
+All changes go through `BtrfsVolume::apply` in [`kernel/src/fs/btrfs/tree.rs`](../kernel/src/fs/btrfs/tree.rs), which changes the tree in memory; `BtrfsVolume::commit` writes every operation applied since the last commit as one transaction (on fsync, sync, shutdown, or every `commit=` seconds). Old blocks are released with `free_after_commit`, never directly.
 
 **Capability.**
 A bit in `Process::capabilities` that allows a privileged operation: `CAP_DISPLAY` (map the framebuffer) and `CAP_SETCAP` (grant capabilities).

@@ -241,8 +241,8 @@
 /* mkfifoat: no dirfd form; falls back to mkfifo */
 #define __NR_mkfifoat           71
 
-/* sync / syncfs → fsync */
-#define __NR_sync               59
+/* syncfs → fsync: fsync of any file commits its whole volume */
+#define __NR_sync               172
 #define __NR_syncfs             59
 #define __NR_sync_file_range    59
 

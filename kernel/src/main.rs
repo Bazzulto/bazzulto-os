@@ -634,6 +634,21 @@ pub extern "C" fn kernel_main() -> ! {
             }
         };
 
+        // Btrfs mount options from `rootflags=` (comma-separated, Linux's
+        // name for the root file system's options), e.g. `rootflags=commit=5`.
+        // The kernel also mounts /home/user itself, with the same options.
+        let btrfs_mount_options: &str = unsafe {
+            let resp = KERNEL_FILE_REQUEST.response;
+            let file = if resp.is_null() { core::ptr::null_mut() } else { (*resp).kernel_file };
+            if file.is_null() {
+                ""
+            } else {
+                cmdline_get_value((*file).cmdline, b"rootflags")
+                    .and_then(|value| core::str::from_utf8(value).ok())
+                    .unwrap_or("")
+            }
+        };
+
         let disk_count = hal::disk::disk_count();
         if disk_count == 0 {
             uart::puts("[storage] no block devices — running from ramfs only\r\n");
@@ -654,16 +669,6 @@ pub extern "C" fn kernel_main() -> ! {
                 // root= cmdline value (same as FAT32).  If root= is absent,
                 // fall back to label "BAZZULTO".
                 if fs::btrfs::btrfs_probe(&partition.disk, partition.start_lba) {
-                    let btrfs_root = match fs::btrfs::btrfs_mount(
-                        partition.disk.clone(), partition.start_lba
-                    ) {
-                        Some(root) => root,
-                        None => {
-                            uart::puts("[storage] Btrfs probe passed but mount failed — skipping\r\n");
-                            continue;
-                        }
-                    };
-
                     // Determine if this Btrfs partition should be root.
                     //
                     // Match logic:
@@ -695,6 +700,19 @@ pub extern "C" fn kernel_main() -> ! {
                     };
 
                     if is_root_candidate {
+                        // Mounted only once it is known to be the root: a
+                        // mounted volume keeps uncommitted changes in memory,
+                        // so a second instance on the same partition (the
+                        // deferred mount below) would commit over the first.
+                        let btrfs_root = match fs::btrfs::btrfs_mount(
+                            partition.disk.clone(), partition.start_lba, btrfs_mount_options,
+                        ) {
+                            Some(root) => root,
+                            None => {
+                                uart::puts("[storage] Btrfs probe passed but mount failed — skipping\r\n");
+                                continue;
+                            }
+                        };
                         unsafe { fs::vfs_mount("/", btrfs_root, &partition.device_path(), "btrfs"); }
                         uart::puts("[storage] Btrfs mounted as / (label: ");
                         if let Some(ref l) = btrfs_label {
@@ -819,7 +837,7 @@ pub extern "C" fn kernel_main() -> ! {
                     if is_root { continue; } // Skip the root partition.
 
                     let btrfs_root = match fs::btrfs::btrfs_mount(
-                        partition.disk.clone(), partition.start_lba
+                        partition.disk.clone(), partition.start_lba, btrfs_mount_options,
                     ) {
                         Some(root) => root,
                         None => continue,
@@ -912,6 +930,8 @@ pub extern "C" fn kernel_main() -> ! {
     loop {
         unsafe {
             scheduler::schedule_next();
+            // Nothing else wants the CPU: a due Btrfs commit runs here.
+            fs::btrfs::commit_due_volumes();
             core::arch::asm!("wfe", options(nomem, nostack));
         }
     }

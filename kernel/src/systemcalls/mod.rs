@@ -219,6 +219,7 @@ pub mod numbers {
     pub const BPM_RESPOND:      u64 = 169;  // permissiond submits decision
     pub const UTIMENSAT:        u64 = 170;
     pub const SETHOSTNAME:      u64 = 171;
+    pub const SYNC:             u64 = 172;
 }
 
 use numbers::*;
@@ -747,6 +748,7 @@ pub fn dispatch(frame: *mut ExceptionFrame, syscall_number: u64) {
             BPM_RESPOND      => bpm::sys_bpm_respond(arg0 as u32, arg1 as u32, arg2 as *const u8, arg3 as usize),
             UTIMENSAT        => identity::sys_utimensat(arg0 as i32, arg1 as *const u8, arg2 as *const u64, arg3 as i32),
             SETHOSTNAME      => sys_sethostname(arg0 as *const u8, arg1 as usize),
+            SYNC             => sys_sync(),
             _          => ENOSYS,
         }
     };
