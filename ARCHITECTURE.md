@@ -86,7 +86,8 @@ The kernel starts exactly one program, [`bzinit`](userspace/system/bzinit/README
 [`sh`](userspace/programs/sh/README.md) is the POSIX shell with job control; `bzinit` starts it as the `shell` service.
 [`coreutils`](userspace/programs/coreutils/README.md) provides the standard commands (`ls`, `cat`, ...).
 [`edit`](userspace/programs/edit/README.md) is a full-screen text editor.
-`sh-tests` and `coreutils-tests` are host-side unit tests for the first two.
+[`accounts`](userspace/programs/accounts/README.md) provides `passwd` (setuid root), `useradd` and `groups`.
+`sh-tests`, `coreutils-tests` and `accounts-tests` are host-side unit tests for `sh`, `coreutils` and `accounts`.
 
 ## Layer 6: build and test tooling
 

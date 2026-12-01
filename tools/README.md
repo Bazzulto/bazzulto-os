@@ -62,7 +62,7 @@ Larger files get one regular extent each (`make_regular_extent`), placed by a si
 Ownership and modes are fixed by policy, not copied from the host:
 - every inode gets the uid and gid given by `--owner` (default 0, root);
 - directories are `0755`, except `/data/temp`, which is `1777` (world-writable, sticky);
-- `/system/bin/su` is `4755` (setuid root);
+- `/system/bin/su` and `/system/bin/passwd` are `4755` (setuid root);
 - files under `/system/bin/`, under `/home/user/`, under `/data/test/` and any `*.sh` are `0755`;
 - `*/shadow` and `*/root_secret.txt` are `0600`;
 - everything else is `0644`.

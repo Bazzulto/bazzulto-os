@@ -340,6 +340,23 @@ CASES = [
      ("keys:",)),
     ("edit: SIGKILL, sh restores the screen", "clear; echo kept-line; (sleep 6; kill -s KILL $(cat /data/temp/edpid)) & sleep 4; sh -c 'echo $$ > /data/temp/edpid; exec edit /data/temp/ed7'", 137, [],
      ("keys:", "screen-kept")),
+    # Account tools (userspace/programs/accounts). passwd reads /dev/tty, so
+    # its answers are typed with "keys:"; su reads its password from the pipe.
+    ("accounts: passwd is setuid root", "ls -l /system/bin/passwd", 0, ["-rwsr-xr-x"], ()),
+    ("accounts: groups", "groups; groups system user; groups nobody; echo g$?", 0, ["system : system", "user : user", "g1"], ()),
+    ("accounts: only root adds users", "useradd intruder 2> /data/temp/acc_err; echo u$?; passwd system 2>> /data/temp/acc_err; echo p$?; cat /data/temp/acc_err; grep -q intruder /system/config/passwd || echo not-added", 0, ["only root may add users", "u1", "may not change the password of system", "p1", "not-added"], ()),
+    ("accounts: useradd, root sets the password, su logs in",
+     "printf 'system\\nuseradd -G user alice\\npasswd alice\\n' | su\nprintf 'alicepw\\nid -un\\n' | su alice | sed s/^/as-/; printf 'wrong\\nid -un\\n' | su alice; echo f$?; groups alice; ls -ld /home/alice; [ -e /system/config/.accounts.lock ] || echo no-lock",
+     0, ["passwd: password updated", "as-alice", "f1", "alice : alice user", "drwx------", "no-lock"], ("keys:alicepw<ret>alicepw<ret>",)),
+    ("accounts: root changes another user's password",
+     "printf 'system\\npasswd alice\\n' | su\nprintf 'alicepw\\nid -un\\n' | su alice; echo old$?; printf 'rootpw\\nid -un\\n' | su alice | sed s/^/new-/",
+     0, ["old1", "new-alice"], ("keys:rootpw<ret>rootpw<ret>",)),
+    ("accounts: a user changes its own password",
+     "printf 'rootpw\\npasswd\\n' | su alice\nprintf 'ownpw\\nid -un\\n' | su alice | sed s/^/own-/",
+     0, ["passwd: password updated", "own-alice"], ("keys:rootpw<ret>ownpw<ret>ownpw<ret>",)),
+    ("accounts: wrong current password leaves shadow unchanged",
+     "a=$(printf 'system\\ncksum /system/config/shadow\\n' | su); passwd; s=$?; b=$(printf 'system\\ncksum /system/config/shadow\\n' | su); [ \"$a\" = \"$b\" ] && echo unchanged$s; echo \"$b\" | grep -q config/shadow && echo summed",
+     0, ["unchanged1", "summed"], ("keys:wrongpw<ret>",)),
     ("sh: alive after tests", "echo still-alive", 0, ["still-alive"], ()),
     # Runs last, so the high-water marks cover the whole suite; 48 KiB keeps
     # a quarter of the 64 KiB stacks as margin.

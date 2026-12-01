@@ -5,13 +5,17 @@
 //
 // Usage: su [username]   (default: "system")
 //
-// The shadow password field is "$5b$<salt>$<hex>": <hex> is the lowercase
-// hex of D(PASSWORD_ROUNDS), where D(1) = SHA-256(salt || password) and
-// D(n) = SHA-256(D(n-1) || password). "*" or "!" locks the account; any
-// other field never matches.
+// A password is asked unless the caller's real uid is 0 or already the
+// target's uid: changing to another identity needs that identity's
+// password. It is read from standard input.
+//
+// The shadow password field and its hash are defined in
+// userspace/programs/accounts/src/password.rs, which `passwd` and `useradd`
+// use too; this program includes that file instead of keeping a copy.
 
 #![no_std]
 #![no_main]
+extern crate alloc;
 extern crate coreutils;
 
 use bazzulto_system::raw;
@@ -20,8 +24,11 @@ use bazzulto_system::environment::{Environment, SpecialFile};
 #[allow(dead_code)]
 #[path = "../../../../../kernel/src/crypto/sha256.rs"]
 mod sha256;
+#[allow(dead_code)]
+#[path = "../../../accounts/src/password.rs"]
+mod password;
 
-const PASSWORD_ROUNDS: usize = 5000;
+use password::password_matches;
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *const u8) -> ! {
@@ -46,8 +53,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
         raw::raw_exit(1);
     }
 
-    // Password check: only when escalating to root from non-root.
-    if target_uid == 0 && raw::raw_getuid() != 0 {
+    // Password check: root needs none, nor does a user becoming itself.
+    let real_uid = raw::raw_getuid();
+    if real_uid != 0 && target_uid != real_uid {
         // Read expected hash from shadow.
         let mut expected_hash = [0u8; 128];
         let mut hash_len: usize = 0;
@@ -209,24 +217,6 @@ fn read_shadow_hash(username: &[u8], hash: &mut [u8; 128], hash_len: &mut usize)
         return true;
     }
     false
-}
-
-fn password_matches(field: &[u8], password: &[u8]) -> bool {
-    let Some(salt_and_hex) = field.strip_prefix(b"$5b$") else { return false };
-    let Some(separator) = salt_and_hex.iter().rposition(|&b| b == b'$') else { return false };
-    let (salt, expected_hex) = (&salt_and_hex[..separator], &salt_and_hex[separator + 1..]);
-    if expected_hex.len() != 64 { return false; }
-    let mut digest = [0u8; 32];
-    for round in 0..PASSWORD_ROUNDS {
-        let mut hasher = sha256::Sha256::new();
-        hasher.update(if round == 0 { salt } else { &digest });
-        hasher.update(password);
-        digest = hasher.finalize();
-    }
-    let mut actual_hex = [0u8; 64];
-    sha256::hex_digest(&digest, &mut actual_hex);
-    // Constant time: the comparison does not stop at the first mismatch.
-    actual_hex.iter().zip(expected_hex).fold(0u8, |difference, (a, b)| difference | (a ^ b)) == 0
 }
 
 fn parse_u32(bytes: &[u8]) -> u32 {

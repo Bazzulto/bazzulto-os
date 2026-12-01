@@ -460,7 +460,7 @@ run: kernel disk disk2
 # The Rust shell and coreutils unit tests run on the host first.
 .PHONY: test
 test: kernel disk disk2
-	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p bsl-tests
+	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p accounts-tests -p bsl-tests
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 
