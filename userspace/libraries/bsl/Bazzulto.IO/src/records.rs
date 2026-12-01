@@ -9,6 +9,7 @@ use crate::name_bytes::decode_name_bytes;
 ///
 /// Stability: stable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EntryKind {
     /// Regular file.
     File,
@@ -24,6 +25,7 @@ pub enum EntryKind {
 ///
 /// Stability: stable.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DirectoryEntry {
     /// Bare name (no directory part).
     pub name: String,
@@ -65,6 +67,7 @@ pub(crate) fn parse_dirents(buffer: &[u8], entries: &mut Vec<DirectoryEntry>) {
 ///
 /// Stability: stable.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MountInfo {
     /// Mountpoint path (e.g. `"/"`, `"/home/user"`).
     pub mountpoint: String,
