@@ -19,6 +19,7 @@ import time
 BOOT_TIMEOUT = 120
 COMMAND_TIMEOUT = 60
 MARKER = "E-N-D"
+STEP_MARKER = "S-T-E-P"
 
 # (name, command, expected exit status, substrings expected on stdout, options)
 # options: "yes" / "no" / "always" answer the Binary Permission Model prompt,
@@ -26,7 +27,16 @@ MARKER = "E-N-D"
 #          "suspend" presses Ctrl-Z instead, "end-of-file" Ctrl-D;
 #          with a key, a second line in the command is typed after the key,
 #          "keys:..." types keys while the command runs instead: <name> is a
-#              QEMU key name (<ret>, <ctrl-s>, <pgdn>), other characters are typed,
+#              QEMU key name (<ret>, <ctrl-s>, <pgdn>), other characters are typed;
+#              with several key options (a control key counts as the first),
+#              line n of the command is typed, then key option n; the lines
+#              after the last key option come with the end marker. Line n+1
+#              is typed only after line n has finished (a step marker), so
+#              keys always reach the program, never the shell. Passwords for
+#              su and passwd are typed this way: both read /dev/tty, never
+#              stdin. Keys typed before a program reads them wait in the
+#              terminal's line buffer, so one option may answer several
+#              prompts of the same line,
 #          "screen-kept" compares the first text row of the screen (a QEMU
 #              screendump) 1.5 s after the command is typed with the same row
 #              at the end; the command must sleep 4 s before its keys are due,
@@ -119,36 +129,44 @@ CASES = [
     ("services: test fixtures start stopped", "bzctl status test-crash; bzctl status test-sleeper", 0, ["test-crash          stopped", "test-sleeper        stopped"], ()),
     ("services: a user may not control services", "bzctl stop shell 2>&1 | cat; bzctl stop shell 2> /dev/null; echo s$?; bzctl start test-sleeper 2> /dev/null; echo t$?; bzctl status shell", 0, ["permission denied: only root may control services", "s1", "t1", "running"], ()),
     ("services: crash loop backs off, then fails",
-     "printf 'system\\nbzctl start test-crash\\n' | su; i=0; while ! grep -q '^test-crash failed' /data/logs/services.state && (( i < 40 )); do sleep 1; (( i++ )); done; (( i >= 6 )) && echo backoff-took-time; bzctl status test-crash; grep test-crash /data/logs/bazzulto.log | grep -c 'restarting in' | sed s/^/count/; grep test-crash /data/logs/bazzulto.log | grep -c 'restarting in 8 s' | sed s/^/capped/; grep test-crash /data/logs/bazzulto.log | grep 'restarting in\\|failed:' | sed 's/.*service .test-crash. //'",
-     0, ["backoff-took-time", "test-crash          failed", "count4", "capped0", "restarting in 1 s", "restarting in 2 s", "restarting in 4 s", "failed: 5 quick exits in a row"], ()),
+     "printf 'bzctl start test-crash\\n' | su; i=0; while ! grep -q '^test-crash failed' /data/logs/services.state && (( i < 40 )); do sleep 1; (( i++ )); done; (( i >= 6 )) && echo backoff-took-time; bzctl status test-crash; grep test-crash /data/logs/bazzulto.log | grep -c 'restarting in' | sed s/^/count/; grep test-crash /data/logs/bazzulto.log | grep -c 'restarting in 8 s' | sed s/^/capped/; grep test-crash /data/logs/bazzulto.log | grep 'restarting in\\|failed:' | sed 's/.*service .test-crash. //'",
+     0, ["backoff-took-time", "test-crash          failed", "count4", "capped0", "restarting in 1 s", "restarting in 2 s", "restarting in 4 s", "failed: 5 quick exits in a row"], ("keys:system<ret>",)),
     ("services: restart clears failed, stop keeps a waiting service down",
-     "printf 'system\\nbzctl restart test-crash\\nbzctl status test-crash | grep -q failed || echo not-failed\\nsleep 2\\nbzctl stop test-crash\\n' | su; sleep 3; bzctl status test-crash | grep -q stopped && echo stays-stopped",
-     0, ["not-failed", "stays-stopped"], ()),
+     "printf 'bzctl restart test-crash\\nbzctl status test-crash | grep -q failed || echo not-failed\\nsleep 2\\nbzctl stop test-crash\\n' | su; sleep 3; bzctl status test-crash | grep -q stopped && echo stays-stopped",
+     0, ["not-failed", "stays-stopped"], ("keys:system<ret>",)),
     ("services: stop falls back to SIGKILL and keeps the service down",
-     "printf 'system\\nbzctl start test-sleeper\\nsleep 1\\nbzctl status test-sleeper | sed s/^/root-/\\nbzctl stop test-sleeper\\n' | su; sleep 3; bzctl status test-sleeper | grep -q stopped && echo stopped-after-kill; grep test-sleeper /data/logs/bazzulto.log | grep -c 'sent SIGKILL' | sed s/^/kills/; sleep 2; bzctl status test-sleeper | grep -q stopped && echo stays-stopped",
-     0, ["root-test-sleeper        running", "stopped-after-kill", "kills1", "stays-stopped"], ()),
+     "printf 'bzctl start test-sleeper\\nsleep 1\\nbzctl status test-sleeper | sed s/^/root-/\\nbzctl stop test-sleeper\\n' | su; sleep 3; bzctl status test-sleeper | grep -q stopped && echo stopped-after-kill; grep test-sleeper /data/logs/bazzulto.log | grep -c 'sent SIGKILL' | sed s/^/kills/; sleep 2; bzctl status test-sleeper | grep -q stopped && echo stays-stopped",
+     0, ["root-test-sleeper        running", "stopped-after-kill", "kills1", "stays-stopped"], ("keys:system<ret>",)),
     ("services: start brings a service back, logs and -n",
-     "printf 'system\\nbzctl start test-sleeper\\n' | su; sleep 1; bzctl status test-sleeper; bzctl logs test-sleeper; echo n$(bzctl logs -n 1 test-sleeper | wc -l); echo m$(bzctl logs test-sleeper -n 5 | wc -l); echo z$(bzctl logs -n 0 test-sleeper | wc -c); ls /data/logs/test-crash.log.1 && echo rotated",
-     0, ["test-sleeper        running", "sleeper up", "n1", "m2", "z0", "rotated"], ()),
+     "printf 'bzctl start test-sleeper\\n' | su; sleep 1; bzctl status test-sleeper; bzctl logs test-sleeper; echo n$(bzctl logs -n 1 test-sleeper | wc -l); echo m$(bzctl logs test-sleeper -n 5 | wc -l); echo z$(bzctl logs -n 0 test-sleeper | wc -c); ls /data/logs/test-crash.log.1 && echo rotated",
+     0, ["test-sleeper        running", "sleeper up", "n1", "m2", "z0", "rotated"], ("keys:system<ret>",)),
     ("services: bzctl error paths",
-     "bzctl logs nosuch 2>&1 | cat; bzctl logs nosuch 2> /dev/null; echo a$?; bzctl logs -n x test-sleeper 2>&1 | cat; bzctl logs -n x test-sleeper 2> /dev/null; echo b$?; bzctl bogus 2> /dev/null; echo c$?; bzctl stop 2> /dev/null; echo d$?; bzctl logs ../logs/bazzulto 2>&1 | cat; bzctl logs ../logs/bazzulto 2> /dev/null; echo e$?; printf 'system\\nbzctl stop nosuch 2>&1 | cat\\nbzctl stop nosuch 2> /dev/null\\necho f$?\\n' | su; bzctl | grep -c '^test-' | sed s/^/all/; printf 'system\\nbzctl | grep -c ^test- | sed s/^/rootall/\\n' | su; bzctl status nosuch 2>&1 | cat; bzctl status nosuch 2> /dev/null",
-     1, ["no log for service 'nosuch'", "a1", "invalid line count 'x'", "b1", "c2", "d2", "invalid service name", "e1", "unknown service", "f1", "all3", "rootall3", "service 'nosuch' not found"], ()),
+     "bzctl logs nosuch 2>&1 | cat; bzctl logs nosuch 2> /dev/null; echo a$?; bzctl logs -n x test-sleeper 2>&1 | cat; bzctl logs -n x test-sleeper 2> /dev/null; echo b$?; bzctl bogus 2> /dev/null; echo c$?; bzctl stop 2> /dev/null; echo d$?; bzctl logs ../logs/bazzulto 2>&1 | cat; bzctl logs ../logs/bazzulto 2> /dev/null; echo e$?; printf 'bzctl stop nosuch 2>&1 | cat\\nbzctl stop nosuch 2> /dev/null\\necho f$?\\n' | su\nbzctl | grep -c '^test-' | sed s/^/all/; printf 'bzctl | grep -c ^test- | sed s/^/rootall/\\n' | su\nbzctl status nosuch 2>&1 | cat; bzctl status nosuch 2> /dev/null",
+     1, ["no log for service 'nosuch'", "a1", "invalid line count 'x'", "b1", "c2", "d2", "invalid service name", "e1", "unknown service", "f1", "all4", "rootall4", "service 'nosuch' not found"], ("keys:system<ret>", "keys:system<ret>")),
     ("services: a long run resets the quick-exit count",
-     "printf 'system\\nbzctl start test-slow\\n' | su; sleep 12; bzctl status test-slow | grep -q failed || echo not-failed; (( $(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in 1 s') >= 2 )) && echo restarted-twice; echo longer$(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in [2-9]'); printf 'system\\nbzctl stop test-slow\\n' | su; sleep 1; bzctl status test-slow",
-     0, ["not-failed", "restarted-twice", "longer0", "test-slow           stopped"], ()),
+     "printf 'bzctl start test-slow\\n' | su; sleep 12; bzctl status test-slow | grep -q failed || echo not-failed; (( $(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in 1 s') >= 2 )) && echo restarted-twice; echo longer$(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in [2-9]')\nprintf 'bzctl stop test-slow\\n' | su; sleep 1; bzctl status test-slow",
+     0, ["not-failed", "restarted-twice", "longer0", "test-slow           stopped"], ("keys:system<ret>", "keys:system<ret>")),
     ("services: bzctl without a control socket",
-     "printf 'system\\nmv /run/bzinit.sock /run/moved.sock\\nbzctl stop test-sleeper 2>&1 | cat\\nbzctl stop test-sleeper 2> /dev/null\\necho x$?\\nmv /run/moved.sock /run/bzinit.sock\\nbzctl stop test-sleeper\\necho y$?\\n' | su; sleep 2; bzctl status test-sleeper",
-     0, ["cannot reach bzinit at /run/bzinit.sock", "x1", "y0", "test-sleeper        stopped"], ()),
+     "printf 'mv /run/bzinit.sock /run/moved.sock\\nbzctl stop test-sleeper 2>&1 | cat\\nbzctl stop test-sleeper 2> /dev/null\\necho x$?\\nmv /run/moved.sock /run/bzinit.sock\\nbzctl stop test-sleeper\\necho y$?\\n' | su; sleep 2; bzctl status test-sleeper",
+     0, ["cannot reach bzinit at /run/bzinit.sock", "x1", "y0", "test-sleeper        stopped"], ("keys:system<ret>",)),
     # The control socket is in /run, the kernel's RAM file system, and
     # bzinit sleeps in poll with no timeout when no deadline is due
     # (blocked; a capped sleep would show "sleeping"). Any pipe write wakes
     # every poller to rescan, so bzinit may be caught "ready": look a few times.
     ("services: control socket in /run, bzinit blocks in poll",
-     "ls /run; for i in 1 2 3 4 5; do grep -q 'State:.blocked' /proc/1/status && echo init-blocked && break; sleep 1; done; printf 'system\\ntouch /run/t && echo root-writes\\nrm /run/t\\n' | su; touch /run/u 2> /dev/null || echo user-refused",
-     0, ["bzinit.sock", "init-blocked", "root-writes", "user-refused"], ()),
+     "ls /run; for i in 1 2 3 4 5; do grep -q 'State:.blocked' /proc/1/status && echo init-blocked && break; sleep 1; done; printf 'touch /run/t && echo root-writes\\nrm /run/t\\n' | su; touch /run/u 2> /dev/null || echo user-refused",
+     0, ["bzinit.sock", "init-blocked", "root-writes", "user-refused"], ("keys:system<ret>",)),
     ("services: bzinit recreates a missing /data/logs",
-     "printf 'system\\nmv /data/logs /data/temp/logs-before\\nbzctl start test-sleeper\\n' | su; sleep 1; ls /data/logs; bzctl logs test-sleeper; printf 'system\\nbzctl stop test-sleeper\\n' | su",
-     0, ["bazzulto.log", "services.state", "test-sleeper.log", "sleeper up"], ()),
+     "printf 'mv /data/logs /data/temp/logs-before\\nbzctl start test-sleeper\\n' | su; sleep 1; ls /data/logs; bzctl logs test-sleeper\nprintf 'bzctl stop test-sleeper\\n' | su",
+     0, ["bazzulto.log", "services.state", "test-sleeper.log", "sleeper up"], ("keys:system<ret>", "keys:system<ret>")),
+    # bzinit reads each service's output from a pipe and rotates the log
+    # as soon as it would pass log_max_bytes (300 for test-chatty): the
+    # service is not restarted, no line is lost, and the cut is between lines.
+    ("services: a chatty service's log is rotated while it runs",
+     "printf 'rm -f /data/logs/test-chatty.log /data/logs/test-chatty.log.1\\nbzctl start test-chatty\\n' | su; i=0; while ! grep -q 'chatty done' /data/logs/test-chatty.log 2> /dev/null && (( i < 20 )); do sleep 1; (( i++ )); done; bzctl status test-chatty; echo starts$(grep 'test-chatty. started as' /data/logs/bazzulto.log | wc -l); echo rotations$(grep 'test-chatty. log rotated' /data/logs/bazzulto.log | wc -l); echo lines$(cat /data/logs/test-chatty.log.1 /data/logs/test-chatty.log | grep -c '^chatty line'); l=$(tail -n 1 /data/logs/test-chatty.log.1 | cut -d' ' -f3); f=$(head -n 1 /data/logs/test-chatty.log | cut -d' ' -f3); (( f == l + 1 )) && echo consecutive; (( $(wc -c < /data/logs/test-chatty.log.1) <= 300 )) && echo within-limit; bzctl logs -n 1 test-chatty | sed s/^/logs-/\nprintf 'bzctl stop test-chatty\\n' | su",
+     0, ["test-chatty         running", "starts1", "rotations1", "lines30", "consecutive", "within-limit", "logs-chatty done"], ("keys:system<ret>", "keys:system<ret>")),
+    # bz-irn: named files get their mode before the directory rule.
+    ("fs: special file modes from mkfs_btrfs", "echo secret$(stat -c %a /data/test/root_secret.txt); echo shadow$(stat -c %a /system/config/shadow); cat /data/test/root_secret.txt 2> /dev/null || echo denied", 0, ["secret600", "shadow600", "denied"], ()),
     ("fs: system is not writable", "echo x > /data/denied", 1, [], ()),
     ("fs: shared temp",       "echo scratch > /data/temp/t; cat /data/temp/t", 0, ["scratch"], ()),
     ("fs: /dev/null",         "echo gone > /dev/null; wc -c < /dev/null", 0, ["0"], ()),
@@ -253,7 +271,7 @@ CASES = [
     ("libc: utimensat",       "/data/test/test_utimensat", 0, ["PASS test_utimensat"], ("yes",)),
     ("kernel: touch", "t=/data/temp/kernel_touch; touch $t; a=$(stat -c %Y $t); sleep 2; touch $t; [ $(stat -c %Y $t) -gt $a ]; echo gt$?", 0, ["gt0"], ()),
     ("kernel: ls -l time", "t=/data/temp/kernel_ls; touch $t; h=$(date +%H); ls -l $t | grep \" $h:\" | wc -l", 0, ["1"], ()),
-    ("kernel: hostname", "hostname kernelhost; printf 'system\\nhostname kernelhost; echo n=$(uname -n); hostname bazzulto\\n' | su; hostname", 0, ["n=kernelhost", "bazzulto"], ()),
+    ("kernel: hostname", "hostname kernelhost; printf 'hostname kernelhost; echo n=$(uname -n); hostname bazzulto\\n' | su; hostname", 0, ["n=kernelhost", "bazzulto"], ("keys:system<ret>",)),
     ("kernel: tty < /dev/null", "tty < /dev/null", 1, ["not a tty"], ()),
     ("kernel: time true", "time true 2>&1 | grep sys | cut -f2", 0, ["0.0"], ()),
     ("options: rm -r", "t=/data/temp/options_rm; mkdir -p $t/a/b; echo x > $t/a/b/f; ln -s /data/test $t/l; rm -r $t/nope $t; echo e$?; ls $t || echo gone", 0, ["e1", "gone"], ()),
@@ -267,7 +285,7 @@ CASES = [
     ("options: xargs quoting", "echo 'a \"b c\" f\\ g' | xargs -n 1 echo | cksum; echo \"'d e'\" | xargs echo q | cksum; echo \"'x\" | xargs; echo u$?", 0, ["1252493677 10", "3594394346 6", "u1"], ()),
     ("options: head -c", "printf abcdef | head -c 3 | cksum; printf abc | head -c 10 | wc -c; head -c x; echo h$?", 0, ["1219131554 3", "3", "h1"], ()),
     ("options: ps -f names", 'ps -f | grep "^user " | head -n 1 | sed "s/^user .*/psuser/"', 0, ["psuser"], ()),
-    ("options: su password hash", 'printf "system\\nid -u\\n" | su system | sed s/^/su/; printf "bad\\nid -u\\n" | su system; echo f$?', 0, ["su0", "f1"], ()),
+    ("options: su password hash", 'printf "id -u\\n" | su system | sed s/^/su/\nprintf "id -u\\n" | su system; echo f$?', 0, ["su0", "f1"], ("keys:system<ret>", "keys:bad<ret>")),
     ('text: grep -n -i -c -w -x', 't=/data/temp/text_g1; printf "foo bar\\nFoo\\nbaz\\nfoobar\\n" > $t; (grep -n -i foo $t; grep -c ba $t; grep -w foo $t; grep -x baz $t) | cksum', 0, ['2474650599 39'], ()),
     ('text: grep -E -F -e -H', 't=/data/temp/text_g2; printf "foo bar\\nFoo\\nbaz\\nfoobar\\n" > $t; (grep -E "fo+b|^baz" $t; grep -F -e "o b" -e z $t; grep -Hc Foo $t) | cksum', 0, ['82458328 44'], ()),
     ('text: grep -l -h -q -s, intervals', 't=/data/temp/text_g3; echo xyxy > $t; (grep -ls x /nope $t $t; grep -h y $t $t; grep -E "^(xy){1,2}$" $t) | cksum; grep -qs x /nope $t', 0, ['3586345330 53'], ()),
@@ -340,7 +358,7 @@ CASES = [
     # bz-hb4: Tier 1 is decided by the file exec really runs, not by the
     # text of the path: a link placed in /system/bin and a path that only
     # passes through it both get the prompt.
-    ("bpm: symlink in /system/bin is not trusted", "printf 'system\\nln -s /data/test/test_hello /system/bin/bpm_link\\n' | su > /dev/null; /system/bin/bpm_link", 0, ["All libc tests passed."], ("yes",)),
+    ("bpm: symlink in /system/bin is not trusted", "printf 'ln -s /data/test/test_hello /system/bin/bpm_link\\n' | su > /dev/null\n/system/bin/bpm_link", 0, ["All libc tests passed."], ("keys:system<ret>", "yes")),
     ("bpm: .. out of /system/bin is not trusted", "/system/bin/../../data/test/test_hello", 0, ["All libc tests passed."], ("yes",)),
     # bz-hb4: a request longer than permissiond's first buffer is not lost.
     ("bpm: long exec path", "p=/data/temp/bpm_long; i=0; while (( i < 10 )); do p=$p/nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn; (( i++ )); done; mkdir -p $p; cp /data/test/test_hello $p/t; echo len${#p}; $p/t", 0, ["len529", "All libc tests passed."], ("yes",)),
@@ -384,23 +402,46 @@ CASES = [
      ("keys:",)),
     ("edit: SIGKILL, sh restores the screen", "clear; echo kept-line; (sleep 6; kill -s KILL $(cat /data/temp/edpid)) & sleep 4; sh -c 'echo $$ > /data/temp/edpid; exec edit /data/temp/ed7'", 137, [],
      ("keys:", "screen-kept")),
-    # Account tools (userspace/programs/accounts). passwd reads /dev/tty, so
-    # its answers are typed with "keys:"; su reads its password from the pipe.
+    # Account tools (userspace/programs/accounts). passwd and su read
+    # /dev/tty, so their answers are typed with "keys:"; what is piped into
+    # su is the new shell's commands. The root password is "system".
     ("accounts: passwd is setuid root", "ls -l /system/bin/passwd", 0, ["-rwsr-xr-x"], ()),
     ("accounts: groups", "groups; groups system user; groups nobody; echo g$?", 0, ["system : system", "user : user", "g1"], ()),
     ("accounts: only root adds users", "useradd intruder 2> /data/temp/acc_err; echo u$?; passwd system 2>> /data/temp/acc_err; echo p$?; cat /data/temp/acc_err; grep -q intruder /system/config/passwd || echo not-added", 0, ["only root may add users", "u1", "may not change the password of system", "p1", "not-added"], ()),
     ("accounts: useradd, root sets the password, su logs in",
-     "printf 'system\\nuseradd -G user alice\\npasswd alice\\n' | su\nprintf 'alicepw\\nid -un\\n' | su alice | sed s/^/as-/; printf 'wrong\\nid -un\\n' | su alice; echo f$?; groups alice; ls -ld /home/alice; [ -e /system/config/.accounts.lock ] || echo no-lock",
-     0, ["passwd: password updated", "as-alice", "f1", "alice : alice user", "drwx------", "no-lock"], ("keys:alicepw<ret>alicepw<ret>",)),
+     "printf 'useradd -G user alice\\npasswd alice\\n' | su\nprintf 'id -un\\n' | su alice | sed s/^/as-/\nprintf 'id -un\\n' | su alice; echo f$?; groups alice; ls -ld /home/alice; [ -e /run/accounts.lock ] || echo no-lock",
+     0, ["passwd: password updated", "as-alice", "f1", "alice : alice user", "drwx------", "no-lock"],
+     ("keys:system<ret>alicepw<ret>alicepw<ret>", "keys:alicepw<ret>", "keys:wrong<ret>")),
     ("accounts: root changes another user's password",
-     "printf 'system\\npasswd alice\\n' | su\nprintf 'alicepw\\nid -un\\n' | su alice; echo old$?; printf 'rootpw\\nid -un\\n' | su alice | sed s/^/new-/",
-     0, ["old1", "new-alice"], ("keys:rootpw<ret>rootpw<ret>",)),
+     "printf 'passwd alice\\n' | su\nprintf 'id -un\\n' | su alice; echo old$?\nprintf 'id -un\\n' | su alice | sed s/^/new-/",
+     0, ["old1", "new-alice"], ("keys:system<ret>rootpw<ret>rootpw<ret>", "keys:alicepw<ret>", "keys:rootpw<ret>")),
     ("accounts: a user changes its own password",
-     "printf 'rootpw\\npasswd\\n' | su alice\nprintf 'ownpw\\nid -un\\n' | su alice | sed s/^/own-/",
-     0, ["passwd: password updated", "own-alice"], ("keys:rootpw<ret>ownpw<ret>ownpw<ret>",)),
+     "printf 'passwd\\n' | su alice\nprintf 'id -un\\n' | su alice | sed s/^/own-/",
+     0, ["passwd: password updated", "own-alice"], ("keys:rootpw<ret>rootpw<ret>ownpw<ret>ownpw<ret>", "keys:ownpw<ret>")),
     ("accounts: wrong current password leaves shadow unchanged",
-     "a=$(printf 'system\\ncksum /system/config/shadow\\n' | su); passwd; s=$?; b=$(printf 'system\\ncksum /system/config/shadow\\n' | su); [ \"$a\" = \"$b\" ] && echo unchanged$s; echo \"$b\" | grep -q config/shadow && echo summed",
-     0, ["unchanged1", "summed"], ("keys:wrongpw<ret>",)),
+     "printf 'cksum /system/config/shadow > /data/temp/acc_a\\n' | su\npasswd; echo p$?\nprintf 'cksum /system/config/shadow > /data/temp/acc_b\\n' | su; diff /data/temp/acc_a /data/temp/acc_b && echo unchanged; grep -q config/shadow /data/temp/acc_b && echo summed",
+     0, ["p1", "unchanged", "summed"], ("keys:system<ret>", "keys:wrongpw<ret>", "keys:system<ret>")),
+    # Ctrl-C at the prompt: passwd's handler puts ECHO back before it dies
+    # of SIGINT. The trap keeps the outer sh alive, so its stty shows the
+    # mode passwd left (the interactive shell has not touched it yet).
+    ("accounts: Ctrl-C at the passwd prompt restores echo",
+     "sh -c \"trap 'echo trapped' INT; passwd; echo p\\$?; stty\"\nprintf 'id -un\\n' | su alice | sed s/^/still-/; [ -e /run/accounts.lock ] || echo no-lock",
+     0, ["p130", "icanon echo", "still-alice", "no-lock"], ("interrupt", "keys:ownpw<ret>")),
+    ("accounts: useradd -d, -s, -g, -G",
+     "printf 'useradd -d /home/dave-home -s /system/bin/false -g user dave\\nuseradd -G user,alice erin\\nuseradd -g nosuch frank 2> /data/temp/acc_g\\necho g$?\\ncat /data/temp/acc_g\\n' | su; grep ^dave: /system/config/passwd; echo dg$(grep -c ^dave: /system/config/group); ls -ld /home/dave-home; groups erin; grep -q frank /system/config/passwd || echo no-frank",
+     0, ["dave:x:1002:1000:dave:/home/dave-home:/system/bin/false", "dg0", "drwx------", "dave", "erin : erin user alice", "group 'nosuch' does not exist", "g6", "no-frank"],
+     ("keys:system<ret>",)),
+    # The lock holds its holder's PID: a live holder means busy (5); once
+    # the holder died by SIGKILL, the next tool reclaims the lock.
+    ("accounts: busy while the holder lives, reclaimed after SIGKILL",
+     "printf 'sleep 60 &\\necho $! > /run/accounts.lock\\nuseradd gina 2> /data/temp/acc_b\\necho b$?\\ncat /data/temp/acc_b\\nkill -9 $!\\nwait $!\\nuseradd gina\\necho r$?\\n' | su; grep -c ^gina: /system/config/passwd | sed s/^/n/; ls /run | grep -c accounts | sed s/^/left/",
+     0, ["account files are busy (process", "b5", "r0", "n1", "left0"], ("keys:system<ret>",)),
+    # A directory named passwd.new makes the last step (replacing passwd)
+    # fail after group and shadow were replaced: useradd must undo them
+    # and remove the new home.
+    ("accounts: a failed useradd changes nothing",
+     "printf 'mkdir /system/config/passwd.new\\ncksum /system/config/group /system/config/shadow /system/config/passwd > /data/temp/acc_before\\nuseradd -G user hank 2> /data/temp/acc_h\\necho h$?\\ncat /data/temp/acc_h\\ncksum /system/config/group /system/config/shadow /system/config/passwd > /data/temp/acc_after\\nrmdir /system/config/passwd.new\\n' | su; diff /data/temp/acc_before /data/temp/acc_after && echo unchanged; ls -d /home/hank 2> /dev/null || echo no-home; [ -e /run/accounts.lock ] || echo no-lock",
+     0, ["user 'hank' not added", "h1", "unchanged", "no-home", "no-lock"], ("keys:system<ret>",)),
     ("sh: alive after tests", "echo still-alive", 0, ["still-alive"], ()),
     # Runs last before the reboot, so the high-water marks cover the whole suite; 48 KiB keeps
     # a quarter of the 64 KiB stacks as margin.
@@ -409,8 +450,8 @@ CASES = [
     # empty at every boot, so bzinit binds its socket again without meeting
     # the name of the first boot.
     ("services: control socket works after a reboot",
-     "printf 'system\\nreboot\\n' | su\nprintf 'system\\nbzctl status shell\\nbzctl start test-sleeper\\necho started$?\\n' | su; sleep 1; bzctl status test-sleeper",
-     0, ["shell               running", "started0", "test-sleeper        running"], ("reboot",)),
+     "printf 'reboot\\n' | su\nprintf 'bzctl status shell\\nbzctl start test-sleeper\\necho started$?\\n' | su; sleep 1; bzctl status test-sleeper",
+     0, ["shell               running", "started0", "test-sleeper        running"], ("reboot", "keys:system<ret>", "keys:system<ret>")),
 ]
 
 KEYS = {" ": "spc", "\n": "ret", "-": "minus", "=": "equal", "/": "slash", ".": "dot",
@@ -478,8 +519,10 @@ class Guest:
     def new_output(self):
         """Return (stdout text, whole text) written since the last mark()."""
         text = self.log()[self.offset:]
-        stdout = "".join(line[len("[stdout] "):] or "\n"
-                         for line in text.split("\n") if line.startswith("[stdout] "))
+        # Terminal echo (keys typed while a program has ECHO on) may land
+        # at the start of a mirror line, so the tag is looked for anywhere.
+        stdout = "".join(line.partition("[stdout] ")[2] or "\n"
+                         for line in text.split("\n") if "[stdout] " in line)
         return stdout, text
 
     def mark(self):
@@ -508,6 +551,19 @@ class Guest:
                 return match
             time.sleep(0.2)
         return None
+
+    def wait_for_in_log(self, text, timeout):
+        """Wait for `text` on stdout after the last call (or the case start)."""
+        start = getattr(self, "step_offset", self.offset)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            log = self.log()
+            position = log.find("[stdout] " + text, max(start, self.offset))
+            if position >= 0:
+                self.step_offset = position + len(text)
+                return True
+            time.sleep(0.2)
+        return False
 
     def first_text_row(self):
         """Pixels of the first text row of the display, from a screendump."""
@@ -550,6 +606,15 @@ def strip_options(command, names):
     return result
 
 
+def press_keys(guest, keys):
+    """Press `keys` 2 s after the line before them was typed, then wait 1 s."""
+    time.sleep(2)
+    for key in keys:
+        guest.press(key)
+        time.sleep(0.3)
+    time.sleep(1)
+
+
 def run_case(guest, command, expected_status, expected_output, options):
     guest.mark()
     screen_before = None
@@ -559,23 +624,33 @@ def run_case(guest, command, expected_status, expected_output, options):
     if "reboot" in options:
         command, _, follow_up = command.partition("\n")
         guest.type(command)
+        if keys:
+            press_keys(guest, keys.pop(0))
         # One pattern, so the prompt counted is the one after the new boot.
         if not guest.wait_for(r"bzinit: starting[\s\S]*\[stderr\] \$ ", BOOT_TIMEOUT, stdout_only=False):
             return "no shell prompt after the reboot"
         guest.mark()
         command = follow_up
     if keys:
-        command, _, follow_up = command.partition("\n")
-        guest.type(command)
+        lines = command.split("\n")
+        guest.type(lines.pop(0))
         if "screen-kept" in options:
             time.sleep(1.5)
             screen_before = guest.first_text_row()
             time.sleep(4)
-        time.sleep(2)
-        for key in keys[0]:
-            guest.press(key)
-            time.sleep(0.3)
-        time.sleep(1)
+        press_keys(guest, keys.pop(0))
+        # Each further key option belongs to the next line. The shell reads
+        # whatever is typed while it waits for a line, so a line is typed
+        # only once the one before has finished (its step marker is out):
+        # otherwise the keys meant for the line's program would reach the
+        # shell together with the line.
+        while keys and lines:
+            guest.type(f"echo {STEP_MARKER}")
+            if not guest.wait_for_in_log(STEP_MARKER, COMMAND_TIMEOUT):
+                return "timeout before the next line"
+            guest.type(lines.pop(0))
+            press_keys(guest, keys.pop(0))
+        follow_up = "\n".join(lines)
         guest.type(f"{follow_up}; echo {MARKER} $?" if follow_up else f"echo {MARKER} $?")
     else:
         guest.type(f"{command}; echo {MARKER} $?")

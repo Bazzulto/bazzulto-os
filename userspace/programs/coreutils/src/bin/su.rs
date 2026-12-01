@@ -7,7 +7,10 @@
 //
 // A password is asked unless the caller's real uid is 0 or already the
 // target's uid: changing to another identity needs that identity's
-// password. It is read from standard input.
+// password. It is read from the terminal (/dev/tty) with echo off, by
+// the same code as passwd (coreutils::password_prompt), so a password is
+// typed by a person, never piped in; standard input is left to the new
+// shell (`printf 'id\n' | su` runs `id` as root after the password is typed).
 //
 // The shadow password field and its hash are defined in
 // userspace/programs/accounts/src/password.rs, which `passwd` and `useradd`
@@ -29,6 +32,7 @@ mod sha256;
 mod password;
 
 use password::password_matches;
+use coreutils::password_prompt::read_passwords;
 
 #[no_mangle]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *const u8) -> ! {
@@ -69,46 +73,18 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8, _envp: *const *con
             raw::raw_exit(1);
         }
 
-        raw::raw_write(1, b"Password: ".as_ptr(), 10);
-
-        // Switch TTY to raw mode (no ICANON, no ECHO) for char-by-char input.
-        // Each keystroke prints '*' in real time.
-        let mut saved_termios = [0u8; 48];
-        raw::raw_tcgetattr(0, saved_termios.as_mut_ptr());
-        let mut raw_termios = [0u8; 48];
-        raw_termios.copy_from_slice(&saved_termios);
-        // c_lflag at offset 12: clear ICANON (0x02) and ECHO (0x08).
-        let c_lflag = u32::from_le_bytes([raw_termios[12], raw_termios[13], raw_termios[14], raw_termios[15]]);
-        raw_termios[12..16].copy_from_slice(&(c_lflag & !(0x0002 | 0x0008)).to_le_bytes());
-        raw::raw_tcsetattr(0, 0, raw_termios.as_ptr());
-
-        let mut input = [0u8; 256];
-        let mut input_len: usize = 0;
-        loop {
-            let mut ch = [0u8; 1];
-            let n = raw::raw_read(0, ch.as_mut_ptr(), 1);
-            if n != 1 { break; }
-            if ch[0] == b'\n' || ch[0] == b'\r' { break; }
-            if ch[0] == 127 || ch[0] == 8 {
-                if input_len > 0 {
-                    input_len -= 1;
-                    raw::raw_write(1, b"\x08 \x08".as_ptr(), 3);
-                }
-                continue;
+        // From the terminal with echo off, never from standard input
+        // (coreutils::password_prompt; passwd asks the same way).
+        let typed = match read_passwords(&["Password: "]) {
+            Ok(mut answers) => answers.remove(0),
+            Err(reason) => {
+                coreutils::write_stderr(&alloc::format!("su: {}\n", reason));
+                raw::raw_exit(1);
             }
-            if input_len < 255 {
-                input[input_len] = ch[0];
-                input_len += 1;
-                raw::raw_write(1, b"*".as_ptr(), 1);
-            }
-        }
+        };
 
-        // Restore TTY to cooked mode.
-        raw::raw_tcsetattr(0, 0, saved_termios.as_ptr());
-        raw::raw_write(1, b"\n".as_ptr(), 1);
-
-        if !password_matches(&expected_hash[..hash_len], &input[..input_len]) {
-            raw::raw_write(2, b"\nsu: authentication failure\n".as_ptr(), 28);
+        if !password_matches(&expected_hash[..hash_len], &typed) {
+            raw::raw_write(2, b"su: authentication failure\n".as_ptr(), 27);
             raw::raw_exit(1);
         }
     }

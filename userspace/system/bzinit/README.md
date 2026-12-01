@@ -11,7 +11,7 @@ See [ARCHITECTURE.md](../../../ARCHITECTURE.md) for where it sits, [the boot wal
 
 1. `src/main.rs` `_start` and `main`: the boot sequence, steps 1 to 6, and the main loop. Read this first; every other file is one of its steps.
 2. `src/service.rs` `ServiceDefinition::from_bytes`: what a `.service` file may say. The numbers that drive restarts are in `src/service_policy.rs` `ServicePolicy::from_toml`.
-3. `src/supervisor.rs` `spawn_service` and `spawn_process`: how a service gets its standard file descriptors and its identity (uid, capabilities).
+3. `src/supervisor.rs` `spawn_service` and `spawn_process`: how a service gets its standard file descriptors and its identity (uid, capabilities). The comment "Service output" there explains how its stdout and stderr reach its log.
 4. `src/supervisor.rs` `reap_children`, `handle_child_exit` and `run_due_timers`: the life of a service after it starts (the state diagram below).
 5. `src/control.rs` `open_control_socket`, `serve_one` and `answer`: the control socket that `bzctl` talks to; the wire format is `src/protocol.rs`.
 
@@ -27,7 +27,7 @@ flowchart TD
     F --> G["DisplayPipe::create"]
     G --> H["boot_services"]
     H --> I["control::open_control_socket, open_child_exit_pipe"]
-    I --> J["main loop: reap_children, run_due_timers, write_state,<br/>poll child-exit pipe + control socket until the next deadline"]
+    I --> J["main loop: reap_children, run_due_timers, write_state,<br/>poll child-exit pipe + control socket + service output pipes<br/>until the next deadline"]
 ```
 
 - `process_disk_mounts` reads `/system/config/disk-mounts`. Each line is `device mountpoint filesystem` (`fat32`, `bafs` or `tmpfs`). The kernel has already mounted the root Btrfs volume; this step adds the rest, such as the second disk at `/home/user`. A failed mount is logged and skipped.
@@ -59,7 +59,7 @@ user           = "user"
 | `restart_limit` | 5 | Quick exits in a row after which the service is `failed` (at least 1). |
 | `restart_window_seconds` | 10 | A run this long or shorter is a quick exit; a longer one resets the count. |
 | `stop_timeout_seconds` | 5 | How long `bzctl stop` waits after `SIGTERM` before `SIGKILL`. |
-| `log_max_bytes` | 1048576 | A service log larger than this is renamed to `<name>.log.1` when the service next starts. |
+| `log_max_bytes` | 1048576 | Before a write would make the service log larger than this, bzinit renames it to `<name>.log.1` (replacing the previous one) and starts a new one, while the service runs (see Logs). |
 | `autostart` | `true` | `"false"`: do not start at boot, only on `bzctl start`. |
 | `capabilities` | none | `display` (`CAP_DISPLAY`, map the framebuffer) and `setcap` (`CAP_SETCAP`). Unknown names are ignored. |
 | `is_display_server` | `false` | The service gets the read end of the display pipe as stdin. Only `bzdisplayd`. |
@@ -67,7 +67,7 @@ user           = "user"
 | `user` | root | Run as this user, looked up in `/system/config/passwd`. |
 
 The parser is a small TOML subset (`src/toml_parser.rs` `parse`): sections, `key = "string"` and `key = ["a", "b"]`. Numbers and booleans may be written with or without quotes. An array item may not contain a comma.
-The files `test-crash.service`, `test-sleeper.service` and `test-slow.service` are fixtures for the `services:` cases of `tests/run_qemu.py`; they have `autostart = "false"` and never run unless started by hand.
+The files `test-chatty.service`, `test-crash.service`, `test-sleeper.service` and `test-slow.service` are fixtures for the `services:` cases of `tests/run_qemu.py`; they have `autostart = "false"` and never run unless started by hand.
 
 ## The life of a service
 
@@ -91,10 +91,11 @@ stateDiagram-v2
 
 **The backoff.** `src/service_policy.rs` `decide_after_exit` counts quick exits: an exit at most `restart_window_seconds` after the start adds one, a later exit resets the count to zero. The delay before the next start is `restart_delay_seconds`: 1 s for the first exit in a row, doubling for each further quick exit, capped at `restart_delay_max_seconds`. With the defaults, a service that dies at once is started again after 1, 2, 4 and 8 seconds, and its fifth quick exit makes it `failed`. `bzctl status` shows the count as RETRIES. A spawn that fails counts as a run of zero seconds. `bzctl start` and `bzctl restart` reset the count.
 
-**One loop, one `poll`.** A restart may be due while nothing else happens, and while one service waits, another may exit or `bzctl` may ask for something. So bzinit keeps a deadline per service (`ServiceState::restart_at`, `ServiceState::kill_at`, on the monotonic clock) and the main loop in `main.rs` does one round at a time: reap with `WNOHANG`, act on the deadlines that have passed, then sleep in `poll` on two descriptors until the next deadline (no deadline: no time limit):
+**One loop, one `poll`.** A restart may be due while nothing else happens, and while one service waits, another may exit or `bzctl` may ask for something. So bzinit keeps a deadline per service (`ServiceState::restart_at`, `ServiceState::kill_at`, on the monotonic clock) and the main loop in `main.rs` does one round at a time: reap with `WNOHANG`, act on the deadlines that have passed, then sleep in `poll` until the next deadline (no deadline: no time limit), on these descriptors:
 
 - the read end of the child-exit pipe. The kernel sends SIGCHLD to bzinit when a child exits, and the handler `on_child_exit` writes one byte to the pipe (the "self-pipe trick"). An exit between the reap and the `poll` thus still wakes the `poll`: the byte is waiting. Both ends are non-blocking and close-on-exec;
-- the control socket: a `bzctl` connection waits.
+- the control socket: a `bzctl` connection waits;
+- the read end of each running service's output pipe: the service wrote something (see Logs).
 
 So an exit is noticed at once, and an idle bzinit sleeps in the kernel (`State: blocked` in `/proc/1/status`) instead of waking on a timer.
 
@@ -151,12 +152,40 @@ server: ok\n          or          error <message>\n            always the last l
 | File | Written by | Content |
 |---|---|---|
 | `/data/logs/bazzulto.log` | `log_event` | One line per event: `[time] [bzinit] service 'name' started as pid 7`, `exited with status 256`, `restarting in 2 s`, `failed: 5 quick exits in a row; ...`, `bzctl stop`, `did not stop within 1 s of SIGTERM, sent SIGKILL`, `stopped`, `log rotated to ...`. |
-| `/data/logs/<service>.log` | the service | Its stdout and stderr, for every service that is not `display_output`. Appended across runs. |
-| `/data/logs/<service>.log.1` | `open_service_log` | The previous log, after a rotation. |
+| `/data/logs/<service>.log` | `append_service_log` | The service's stdout and stderr, for every service that is not `display_output`. Appended across runs. |
+| `/data/logs/<service>.log.1` | `append_service_log` | The previous log, after a rotation. |
 | `/data/logs/services.state` | `write_state` | One `name status pid=PID retries=N` line per service, rewritten after every change. |
 
 All are mode 0644: anyone may read them (`bzctl logs`, `bzctl status`), only root writes. bzinit opens each file through `open_log_file`, which first recreates `/data/logs` if it was removed.
-Rotation is checked when a service starts, because bzinit only owns the file at that moment; afterwards the service writes to it directly.
+
+**Service output goes through bzinit.** A service does not write its log file itself: its fd 1 and 2 are the write end of a pipe whose read end only bzinit holds (`ServiceState::output_pipe`). Because bzinit is the only writer of the file, it can rotate it at any moment:
+
+```mermaid
+sequenceDiagram
+    participant S as service (fd 1, fd 2)
+    participant P as its output pipe
+    participant B as bzinit main loop
+    participant F as /data/logs/name.log
+    S->>P: write "line\n"
+    P-->>B: poll: POLLIN
+    B->>P: read one chunk (at most 4 KiB)
+    B->>F: open (O_APPEND), size = lseek(SEEK_END)
+    alt size + chunk <= log_max_bytes
+        B->>F: write the chunk
+    else it would pass the limit
+        B->>F: write the whole lines that still fit
+        B->>F: rename to name.log.1, log "log rotated"
+        B->>F: the rest goes to a new name.log
+    end
+    S->>S: exit
+    B->>P: reap: read what is left, close the pipe
+```
+
+- **No line is lost or split by a rotation.** The cut falls after the last newline that still fits; only a single line longer than `log_max_bytes` is cut. Only one old generation (`.log.1`) is kept, so a service's logs take at most about twice the limit.
+- **The loop is not held up.** The read ends are non-blocking and one round reads at most `LOG_CHUNK_BYTES` (4 KiB) from each readable pipe, so a chatty service cannot starve reaping, restarts or `bzctl`. The disk write is synchronous; while it runs, a service that fills its pipe (64 KiB) waits in `write`, which bounds bzinit's memory.
+- **Exit.** When a service is reaped, `close_service_output` saves what is still in the pipe (at most 64 KiB, so leftover children that keep writing cannot hold bzinit) and closes it. A child of the service that outlives it and writes later gets `EPIPE`.
+- **No `/data/logs`.** The file is opened for every chunk through `open_log_file`, so a removed directory or log file is created again with the next line.
+- **No pipe.** If `pipe` fails, the service writes `/data/logs/<name>.log` directly, as before this design, and that file is rotated only when the service starts.
 
 ## Who calls it, and what it calls
 
@@ -167,7 +196,7 @@ Rotation is checked when a service starts, because bzinit only owns the file at 
 
 ## Contracts
 
-- **Standard descriptors of a service.** `spawn_service` points bzinit's own fd 0/1/2 where the child's must go, spawns, and restores them from `dup` copies: the display server reads the display pipe on fd 0; a `display_output` service writes the pipe on fd 1 and 2; any other service writes its log file on fd 1 and 2. Any new spawn path must restore them too, or bzinit's own messages go into the pipe or a log.
+- **Standard descriptors of a service.** `spawn_service` points bzinit's own fd 0/1/2 where the child's must go, spawns, and restores them from `dup` copies: the display server reads the display pipe on fd 0; a `display_output` service writes the pipe on fd 1 and 2; any other service writes its own output pipe on fd 1 and 2. Any new spawn path must restore them too, or bzinit's own messages go into a pipe. bzinit closes its copy of the output pipe's write end right after the spawn, so the pipe reaches end of file once the service is gone.
 - **Two ways to spawn.** A service without `user` and without `arguments` is started with `raw_spawn_with_capabilities`, which inherits uid 0 and receives the `capabilities` mask (the kernel checks `CAP_SETCAP` in `sys_spawn`). Any other is started with `fork`, `setgid`/`setuid` when it has a `user`, then `exec`; it receives no `capabilities` mask and a fixed environment (`PATH=/system/bin`, `LD_LIBRARY_PATH=/system/lib`, `HOME=/home/user`). An `exec` failure exits with 127.
 - **Close inherited descriptors.** The forked child closes fds 3 to 63 before `exec`, so a service gets none of bzinit's other descriptors (the display pipe's ends, the saved copies of 0 to 2). The `spawn` path relies on close-on-exec instead, for the descriptors that have it.
 - **`argv[0]` is never empty.** musl's dynamic loader reads `argv[0]` before anything else, so `spawn_process` always passes the binary path.
@@ -181,7 +210,7 @@ Rotation is checked when a service starts, because bzinit only owns the file at 
 | `src/main.rs` | Entry point, boot steps, disk mounts, service file loading, main loop, SIGCHLD and the child-exit pipe. |
 | `src/service.rs` | `ServiceDefinition` (parsed file), `ServiceState` and `ServiceStatus` (run time), user and capability lookup. |
 | `src/service_policy.rs` | `ServicePolicy` (restart, stop and log keys), `decide_after_exit`, `restart_delay_seconds`. No system calls. |
-| `src/supervisor.rs` | `DisplayPipe`, spawning, exits, deadlines, `apply_command`, `write_state`, `log_event`, service logs. |
+| `src/supervisor.rs` | `DisplayPipe`, spawning, exits, deadlines, `apply_command`, `write_state`, `log_event`, service output pipes and log rotation. |
 | `src/control.rs` | The control socket: open it, answer one connection. |
 | `src/protocol.rs` | Request parsing and reply framing, shared with `bzctl`. No system calls. |
 | `src/dependency.rs` | `topological_order`: Kahn's algorithm over the `after` lists. On a cycle the remaining services are started in file order. |
@@ -192,6 +221,5 @@ Host unit tests: `userspace/system/bzinit-tests` includes `service_policy.rs`, `
 
 ## Limitations
 
-- Limitation: a service log is rotated only when the service starts, so one that runs for a long time and writes a lot grows past `log_max_bytes`. Rotating a file while its writer has it open needs a log daemon (`bzlogd`, roadmap M11, bz-dj0).
 - `resolve_user` reads at most the first 1024 bytes of `/system/config/passwd`.
 - The status of a service spawned with `fork` is set to `running` before `exec` has succeeded; an `exec` failure shows up later as an exit with status 127.

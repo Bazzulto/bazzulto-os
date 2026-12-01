@@ -170,6 +170,11 @@ pub struct ServiceState {
     pub kill_at: Option<u64>,
     /// While `Stopping`: start it again once it has exited (`bzctl restart`).
     pub start_after_stop: bool,
+    /// Read end of the pipe that carries the service's stdout and stderr to
+    /// bzinit, which appends it to the service's log
+    /// (`supervisor::forward_service_output`); -1 when there is none (a
+    /// display service, or the service is not running).
+    pub output_pipe: i32,
 }
 
 impl ServiceState {
@@ -183,6 +188,7 @@ impl ServiceState {
             restart_at: None,
             kill_at: None,
             start_after_stop: false,
+            output_pipe: -1,
         }
     }
 }

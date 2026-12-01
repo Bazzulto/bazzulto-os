@@ -34,7 +34,7 @@ use bazzulto_io::directory::Directory;
 use bazzulto_io::file::File;
 use bazzulto_io::stream::{stdout, stderr};
 use service::{ServiceDefinition, ServiceState};
-use supervisor::{boot_services, next_deadline, now_milliseconds, reap_children, run_due_timers, write_state, DisplayPipe};
+use supervisor::{boot_services, forward_service_output, next_deadline, now_milliseconds, reap_children, run_due_timers, write_state, DisplayPipe};
 use dependency::topological_order;
 
 // ---------------------------------------------------------------------------
@@ -99,11 +99,13 @@ fn main() {
 
     // Step 6 — main loop. Each round reaps what exited, acts on the
     // deadlines that came (a restart after its backoff, a SIGKILL after the
-    // stop timeout), then sleeps in `poll` until one of three things:
+    // stop timeout), then sleeps in `poll` until one of four things:
     //   - a child exits: the SIGCHLD handler writes a byte to the child-exit
     //     pipe (the "self-pipe trick"), so the exit wakes `poll` even if it
     //     happens between the reap and the `poll`;
     //   - `bzctl` connects to the control socket;
+    //   - a service writes to its stdout or stderr: one chunk goes into its
+    //     log (supervisor.rs, "Service output");
     //   - the next deadline comes (the timeout; none: no limit).
     // A request may set a deadline to "now" (`bzctl start`); the next round
     // acts on it at once.
@@ -122,18 +124,34 @@ fn main() {
             timeout_milliseconds = FALLBACK_REAP_MILLISECONDS;
         }
 
-        // struct pollfd { fd: i32, events: i16, revents: i16 } × 2; a
-        // negative fd (no pipe, no socket) is skipped by poll.
-        let mut entries = [0u8; 16];
-        for (entry, fd) in entries.chunks_exact_mut(8).zip([child_exit_pipe, control_listener.unwrap_or(-1)]) {
+        // struct pollfd { fd: i32, events: i16, revents: i16 }, one per
+        // descriptor: the child-exit pipe, the control socket, then the
+        // output pipe of every service that has one. A negative fd (no
+        // pipe, no socket) is skipped by poll.
+        let mut watched = Vec::from([child_exit_pipe, control_listener.unwrap_or(-1)]);
+        let services_with_output: Vec<usize> = (0..services.len())
+            .filter(|&index| services[index].output_pipe >= 0)
+            .collect();
+        watched.extend(services_with_output.iter().map(|&index| services[index].output_pipe));
+        let mut entries = alloc::vec![0u8; watched.len() * 8];
+        for (entry, fd) in entries.chunks_exact_mut(8).zip(&watched) {
             entry[0..4].copy_from_slice(&fd.to_le_bytes());
             entry[4..6].copy_from_slice(&POLLIN.to_le_bytes());
         }
         // EINTR (the SIGCHLD handler ran) needs nothing: the next round reaps.
-        if raw::raw_poll(entries.as_mut_ptr(), 2, timeout_milliseconds) > 0 {
-            let control_revents = i16::from_le_bytes([entries[14], entries[15]]);
+        if raw::raw_poll(entries.as_mut_ptr(), watched.len(), timeout_milliseconds) > 0 {
+            let revents = |slot: usize| i16::from_le_bytes([entries[slot * 8 + 6], entries[slot * 8 + 7]]);
+            // Output first: it is cheap, and a service waiting on a full
+            // pipe gets going again before a control request is answered.
+            // POLLHUP alone (every writer gone) is read too: the read
+            // returns end of file and closes the pipe.
+            for (slot, &index) in services_with_output.iter().enumerate() {
+                if revents(slot + 2) & (POLLIN | POLLHUP | POLLERR) != 0 {
+                    forward_service_output(&mut services[index]);
+                }
+            }
             if let Some(listener) = control_listener {
-                if control_revents & POLLIN != 0 {
+                if revents(1) & POLLIN != 0 {
                     control::serve_one(listener, &mut services);
                 }
             }
@@ -141,8 +159,10 @@ fn main() {
     }
 }
 
-/// `struct pollfd` events bit (Linux value).
+/// `struct pollfd` event bits (Linux values).
 const POLLIN: i16 = 0x1;
+const POLLERR: i16 = 0x8;
+const POLLHUP: i16 = 0x10;
 
 /// How often the loop reaps when the child-exit pipe could not be made.
 const FALLBACK_REAP_MILLISECONDS: i32 = 1000;

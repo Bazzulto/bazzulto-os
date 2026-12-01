@@ -1,0 +1,10 @@
+# Test fixture (tests/run_qemu.py, "services:" cases): writes 30 lines
+# (462 bytes) at once, more than its 300-byte log limit, then keeps running,
+# so bzinit must rotate its log while it runs. Dormant until
+# `bzctl start test-chatty`.
+[Service]
+name          = "test-chatty"
+binary        = "/system/bin/sh"
+arguments     = ["-c", "i=10; while (( i < 40 )); do echo chatty line $i; (( i++ )); done; echo chatty done; while :; do sleep 100; done"]
+autostart     = "false"
+log_max_bytes = "300"

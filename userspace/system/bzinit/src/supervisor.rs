@@ -114,6 +114,9 @@ fn handle_child_exit(
 ) {
     service_state.pid = 0;
     service_state.kill_at = None;
+    // Everything the service wrote before it exited is in the pipe: save
+    // it before the next run gets a pipe of its own.
+    close_service_output(service_state);
     log_event(&service_state.definition.name, &format!("exited with status {}", exit_status));
 
     if service_state.status == ServiceStatus::Stopping {
@@ -297,27 +300,175 @@ fn open_log_file(path: &str, flags: i32) -> i32 {
     raw::raw_open(path_bytes.as_ptr(), flags, LOG_FILE_MODE) as i32
 }
 
-/// Open `/data/logs/<service>.log` for appending. If it has grown past
-/// `maximum_bytes` it is first renamed to `<service>.log.1` (replacing the
-/// previous one), so a service's logs take at most about twice that.
-///
-/// The check runs only here, when the service starts: the service writes
-/// to the file directly, so bzinit cannot cut a file it is writing.
-pub fn open_service_log(service_name: &str, maximum_bytes: u64) -> i32 {
+// ---------------------------------------------------------------------------
+// Service output: a pipe per service, read by the main loop
+// ---------------------------------------------------------------------------
+//
+// A service that is not `display_output` writes its stdout and stderr into
+// a pipe whose read end only bzinit holds (`ServiceState::output_pipe`).
+// The main loop polls every such read end with the child-exit pipe and the
+// control socket; when one is readable, `forward_service_output` reads one
+// chunk and `append_service_log` appends it to `/data/logs/<name>.log`.
+// bzinit is the only writer of the file, so it can rotate it at any moment,
+// not just when the service starts:
+//
+//   - before a write would make the file larger than `log_max_bytes`, the
+//     whole lines that still fit are written, the file is renamed to
+//     `<name>.log.1` (replacing the previous one) and the rest goes to a
+//     new `<name>.log`. A service's logs take at most about twice the
+//     limit, and the cut falls between two lines (a line longer than the
+//     limit is cut);
+//   - the file is opened for each chunk (`open_log_file`), so a removed
+//     `/data/logs` is created again and a log someone deleted starts anew.
+//
+// Not blocking the loop: the read ends are non-blocking, and one round
+// reads at most LOG_CHUNK_BYTES from each readable pipe, so a chatty
+// service cannot starve the others, the reaping or `bzctl`. The disk write
+// itself is synchronous (there is no asynchronous I/O); while bzinit is
+// writing, a service that fills its pipe (PIPE_BUFFER_CAPACITY in
+// kernel/src/fs/pipe.rs) waits in `write`: back-pressure instead of an
+// unbounded buffer in PID 1.
+//
+// When the service exits, `close_service_output` reads what is still in
+// the pipe (at most DRAIN_LIMIT_BYTES, so children of the service that keep
+// writing cannot hold bzinit) and closes it. A child of the service that
+// outlives it and writes later gets EPIPE: its output is not kept.
+
+/// Bytes read from one service pipe per round of the main loop.
+pub const LOG_CHUNK_BYTES: usize = 4096;
+/// Most bytes read from a pipe after its service exited.
+const DRAIN_LIMIT_BYTES: usize = 64 * 1024;
+
+/// A pipe for the service's output: (read end, write end). The read end is
+/// non-blocking; both are close-on-exec, so neither leaks into a service
+/// (the child gets the write end as fd 1 and 2, copies made with `dup2`,
+/// which do not carry the flag).
+fn create_output_pipe() -> Option<(i32, i32)> {
+    const F_SETFD: i32 = 2;
+    const F_SETFL: i32 = 4;
+    const FD_CLOEXEC: u64 = 1;
+    const O_NONBLOCK: u64 = 0x800;
+    let mut fd_pair = [-1i32; 2];
+    if raw::raw_pipe(fd_pair.as_mut_ptr()) < 0 {
+        return None;
+    }
+    for fd in fd_pair {
+        raw::raw_fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    raw::raw_fcntl(fd_pair[0], F_SETFL, O_NONBLOCK);
+    Some((fd_pair[0], fd_pair[1]))
+}
+
+/// Read one chunk from the service's output pipe into its log. At end of
+/// file (every writer closed it) the pipe is closed.
+pub fn forward_service_output(service_state: &mut ServiceState) {
+    let fd = service_state.output_pipe;
+    if fd < 0 {
+        return;
+    }
+    let mut buffer = [0u8; LOG_CHUNK_BYTES];
+    let count = raw::raw_read(fd, buffer.as_mut_ptr(), buffer.len());
+    if count > 0 {
+        let definition = &service_state.definition;
+        append_service_log(&definition.name, definition.policy.log_max_bytes, &buffer[..count as usize]);
+    } else if count == 0 {
+        raw::raw_close(fd);
+        service_state.output_pipe = -1;
+    }
+    // Negative: EAGAIN (nothing yet) or EINTR; the next round tries again.
+}
+
+/// Save what is left in the service's output pipe and close it.
+fn close_service_output(service_state: &mut ServiceState) {
+    let fd = service_state.output_pipe;
+    if fd < 0 {
+        return;
+    }
+    let mut buffer = [0u8; LOG_CHUNK_BYTES];
+    let mut drained = 0;
+    while drained < DRAIN_LIMIT_BYTES {
+        let count = raw::raw_read(fd, buffer.as_mut_ptr(), buffer.len());
+        if count <= 0 {
+            break;
+        }
+        let definition = &service_state.definition;
+        append_service_log(&definition.name, definition.policy.log_max_bytes, &buffer[..count as usize]);
+        drained += count as usize;
+    }
+    raw::raw_close(fd);
+    service_state.output_pipe = -1;
+}
+
+/// Append `bytes` to `/data/logs/<service>.log`, rotating it to
+/// `<service>.log.1` first when it would pass `maximum_bytes` (see above).
+/// Without a log file to write to, the bytes are dropped.
+pub fn append_service_log(service_name: &str, maximum_bytes: u64, mut bytes: &[u8]) {
+    let path = format!("{}/{}.log", LOG_DIRECTORY, service_name);
+    let maximum = maximum_bytes.max(1);
+    while !bytes.is_empty() {
+        let log_fd = open_log_file(&path, O_WRONLY_CREATE_APPEND);
+        if log_fd < 0 {
+            return;
+        }
+        // SEEK_END (2) returns the size.
+        let size = raw::raw_seek(log_fd, 0, 2).max(0) as u64;
+        let room = maximum.saturating_sub(size).min(bytes.len() as u64) as usize;
+        if size + bytes.len() as u64 <= maximum {
+            write_fully(log_fd, bytes);
+            raw::raw_close(log_fd);
+            return;
+        }
+        // It would pass the limit: the whole lines that still fit stay in
+        // this file. An empty file takes `room` bytes even without a
+        // newline, so a line longer than the limit is cut, not looped on.
+        let mut fit = bytes[..room].iter().rposition(|&byte| byte == b'\n').map_or(0, |index| index + 1);
+        if fit == 0 && size == 0 {
+            fit = room;
+        }
+        write_fully(log_fd, &bytes[..fit]);
+        raw::raw_close(log_fd);
+        rotate_log(service_name, &path);
+        bytes = &bytes[fit..];
+    }
+}
+
+/// Rename `path` to `path.1`, replacing the previous generation.
+fn rotate_log(service_name: &str, path: &str) {
+    let rotated = format!("{}.1", path);
+    if let (Ok(from), Ok(to)) = (bazzulto_system::c_string(path), bazzulto_system::c_string(&rotated)) {
+        raw::raw_rename(from.as_ptr(), to.as_ptr());
+    }
+    log_event(service_name, &format!("log rotated to {}", rotated));
+}
+
+/// Write all of `bytes`, retrying after a short write or EINTR.
+fn write_fully(fd: i32, mut bytes: &[u8]) {
+    const EINTR: i64 = -4;
+    while !bytes.is_empty() {
+        let written = raw::raw_write(fd, bytes.as_ptr(), bytes.len());
+        if written == EINTR {
+            continue;
+        }
+        if written <= 0 {
+            return;
+        }
+        bytes = &bytes[written as usize..];
+    }
+}
+
+/// Open `/data/logs/<service>.log` for appending, for a service whose
+/// output pipe could not be made: the service then writes the file itself,
+/// so it can only be rotated now, when the service starts.
+fn open_service_log(service_name: &str, maximum_bytes: u64) -> i32 {
     let path = format!("{}/{}.log", LOG_DIRECTORY, service_name);
     let log_fd = open_log_file(&path, O_WRONLY_CREATE_APPEND);
     if log_fd < 0 {
         return log_fd;
     }
-    // SEEK_END (2) returns the size.
     let size = raw::raw_seek(log_fd, 0, 2);
     if size > 0 && size as u64 > maximum_bytes {
         raw::raw_close(log_fd);
-        let rotated = format!("{}.1", path);
-        if let (Ok(from), Ok(to)) = (bazzulto_system::c_string(&path), bazzulto_system::c_string(&rotated)) {
-            raw::raw_rename(from.as_ptr(), to.as_ptr());
-        }
-        log_event(service_name, &format!("log rotated to {}", rotated));
+        rotate_log(service_name, &path);
         return open_log_file(&path, O_WRONLY_CREATE_APPEND);
     }
     log_fd
@@ -335,19 +486,29 @@ pub fn open_service_log(service_name: &str, maximum_bytes: u64) -> i32 {
 ///
 /// - the display server reads the display pipe on fd 0;
 /// - a `display_output` service writes to the display pipe on 1 and 2;
-/// - any other service writes to `/data/logs/<name>.log` on 1 and 2.
+/// - any other service writes on 1 and 2 to a pipe of its own, which bzinit
+///   reads into `/data/logs/<name>.log` (see "Service output"). If no pipe
+///   can be made, it writes to that file directly.
 fn spawn_service(service_state: &mut ServiceState, display_pipe: Option<DisplayPipe>, now: u64) {
+    close_service_output(service_state);
     let definition = &service_state.definition;
     let input_fd = match display_pipe {
         Some(pipe) if definition.is_display_server => Some(pipe.read_fd),
         _ => None,
     };
-    let mut log_fd = -1;
+    // Descriptors made for this child alone, closed once it has its copies.
+    let mut child_only_fd = -1;
+    let mut output_pipe_read = -1;
     let output_fd = match display_pipe {
         Some(pipe) if definition.display_output => Some(pipe.write_fd),
         _ => {
-            log_fd = open_service_log(&definition.name, definition.policy.log_max_bytes);
-            if log_fd >= 0 { Some(log_fd) } else { None }
+            if let Some((read_fd, write_fd)) = create_output_pipe() {
+                output_pipe_read = read_fd;
+                child_only_fd = write_fd;
+            } else {
+                child_only_fd = open_service_log(&definition.name, definition.policy.log_max_bytes);
+            }
+            if child_only_fd >= 0 { Some(child_only_fd) } else { None }
         }
     };
 
@@ -368,8 +529,17 @@ fn spawn_service(service_state: &mut ServiceState, display_pipe: Option<DisplayP
         restore_descriptor(saved_stdout, 1);
         restore_descriptor(saved_stderr, 2);
     }
-    if log_fd >= 0 {
-        raw::raw_close(log_fd);
+    // bzinit keeps no write end: the pipe reaches end of file once the
+    // service (and any child it handed fd 1 or 2 to) has closed it.
+    if child_only_fd >= 0 {
+        raw::raw_close(child_only_fd);
+    }
+    if output_pipe_read >= 0 {
+        if service_state.pid > 0 {
+            service_state.output_pipe = output_pipe_read;
+        } else {
+            raw::raw_close(output_pipe_read);
+        }
     }
 
     service_state.started_at = now;

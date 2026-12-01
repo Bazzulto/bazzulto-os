@@ -88,7 +88,9 @@ Always RAM. Always lost on reboot. Cannot be remounted to disk.
 the runtime directory exists under its POSIX name, `/run`: a tmpfs the kernel
 mounts at boot (`kernel/src/fs/mount.rs` `vfs_init`), owned by root with
 mode 0755, empty at every boot, never written to disk (FHS 3.0 §3.15). It is
-what `//ram:/run/` describes; bzinit's control socket is `/run/bzinit.sock`.
+what `//ram:/run/` describes; bzinit's control socket is `/run/bzinit.sock`
+and the account tools' lock is `/run/accounts.lock` (a lock must not
+outlive a crash: it holds a PID, and PIDs start again at every boot).
 `//ram:` itself is not yet a path the kernel resolves (RFC 0003 is a draft).
 
 ### `//dev:` — Hardware and virtual devices

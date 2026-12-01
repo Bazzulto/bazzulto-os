@@ -6,9 +6,11 @@
 //!   host tests include the same file).
 //! - [`records`]: reading and editing the text of passwd, shadow and group
 //!   (pure; host-tested).
-//! - this file: what needs the system: reading a password from the terminal
-//!   with echo off, a random salt, the lock that serialises writers, and the
-//!   crash-safe replacement of an account file.
+//! - this file: what needs the system: a random salt, the lock that
+//!   serialises writers, and the crash-safe replacement of an account file.
+//!   Reading a password from the terminal with echo off is shared with `su`,
+//!   so it lives in the coreutils library (`coreutils::password_prompt`);
+//!   it is re-exported here as `read_passwords`.
 
 #![no_std]
 extern crate alloc;
@@ -21,17 +23,15 @@ pub mod records;
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec::Vec;
 use bazzulto_system::environment::{Environment, SpecialFile};
 use bazzulto_system::raw;
 use bazzulto_system::signal::Signal;
-use coreutils::{c_path, die_of_signal, file_status, read_file, strerror, write_all, write_stderr, TERMINATING_SIGNALS};
+use coreutils::{c_path, file_status, read_file, strerror, write_all, write_stderr, TERMINATING_SIGNALS};
+pub use coreutils::password_prompt::read_passwords;
 
 // Linux open(2) flags (kernel systemcalls/mod.rs).
-const O_RDWR: i32 = 0x2;
 const O_WRONLY: i32 = 0x1;
 const O_CREAT: i32 = 0x40;
-const O_EXCL: i32 = 0x80;
 const O_TRUNC: i32 = 0x200;
 const EEXIST: i64 = -17;
 
@@ -71,143 +71,55 @@ pub fn new_salt() -> Result<String, i64> {
 }
 
 // ---------------------------------------------------------------------------
-// Reading a password from the terminal
-// ---------------------------------------------------------------------------
-//
-// The password is read from /dev/tty, the controlling terminal, not from
-// standard input: a password must come from the person at the keyboard,
-// never from a pipe or a file another program prepared (the same choice as
-// getpass(3) and Linux passwd). The terminal keeps its line editing (ICANON)
-// but its ECHO flag is cleared, so the kernel's line discipline does not
-// print the keys (drivers/tty).
-//
-// Turning echo off is a change to a shared device: if the program died with
-// echo off, the shell would be left typing blind. So the saved mode is
-// written back on every way out: the normal end, and a handler for the
-// terminating signals (SIGHUP, SIGINT, SIGQUIT, SIGTERM) that restores it
-// and then dies of the same signal. SIGKILL cannot be caught; for it, the
-// shell restores the terminal mode after a foreground job dies of a signal.
-// Ctrl-Z is ignored while echo is off, since a stopped program cannot put
-// echo back.
-
-// struct termios is 48 bytes here; c_lflag is the u32 at offset 12.
-const TERMIOS_SIZE: usize = 48;
-const LOCAL_FLAGS_OFFSET: usize = 12;
-const ECHO: u32 = 0x8;
-const TCSANOW: i32 = 0;
-
-// Read by the signal handler, so plain statics: set once before the
-// handlers are installed.
-static mut TERMINAL: i32 = -1;
-static mut SAVED_TERMIOS: [u8; TERMIOS_SIZE] = [0; TERMIOS_SIZE];
-
-fn restore_terminal() {
-    unsafe {
-        if TERMINAL >= 0 {
-            raw::raw_tcsetattr(TERMINAL, TCSANOW, (&raw const SAVED_TERMIOS) as *const u8);
-        }
-    }
-}
-
-/// Handler for the terminating signals while echo is off. Async-signal-safe:
-/// it only makes system calls.
-unsafe extern "C" fn restore_terminal_and_die(signal_number: i32) {
-    restore_terminal();
-    unsafe {
-        let _ = write_all(TERMINAL, b"\n");
-    }
-    die_of_signal(signal_number);
-}
-
-/// Ask each of `prompts` in turn on the terminal and return the lines typed,
-/// without their newline. Err when there is no terminal or it reaches end of
-/// file (Ctrl-D).
-pub fn read_passwords(prompts: &[&str]) -> Result<Vec<Vec<u8>>, &'static str> {
-    let terminal = raw::raw_open(c_path("/dev/tty").as_ptr(), O_RDWR, 0);
-    if terminal < 0 {
-        return Err("no terminal to read the password from");
-    }
-    let terminal = terminal as i32;
-    let mut termios = [0u8; TERMIOS_SIZE];
-    if raw::raw_tcgetattr(terminal, termios.as_mut_ptr()) < 0 {
-        raw::raw_close(terminal);
-        return Err("no terminal to read the password from");
-    }
-    unsafe {
-        SAVED_TERMIOS = termios;
-        TERMINAL = terminal;
-    }
-    for signal in TERMINATING_SIGNALS {
-        let _ = Signal::handle(signal, restore_terminal_and_die);
-    }
-    let _ = Signal::ignore(Signal::Tstp);
-
-    let flags = u32::from_le_bytes(termios[LOCAL_FLAGS_OFFSET..LOCAL_FLAGS_OFFSET + 4].try_into().unwrap_or([0; 4]));
-    termios[LOCAL_FLAGS_OFFSET..LOCAL_FLAGS_OFFSET + 4].copy_from_slice(&(flags & !ECHO).to_le_bytes());
-    raw::raw_tcsetattr(terminal, TCSANOW, termios.as_ptr());
-
-    let mut answers: Vec<Vec<u8>> = Vec::new();
-    for prompt in prompts {
-        let _ = write_all(terminal, prompt.as_bytes());
-        let line = read_line(terminal);
-        // The newline the user typed was not echoed either.
-        let _ = write_all(terminal, b"\n");
-        match line {
-            Some(line) => answers.push(line),
-            None => break,
-        }
-    }
-
-    restore_terminal();
-    unsafe {
-        TERMINAL = -1;
-    }
-    raw::raw_close(terminal);
-    for signal in TERMINATING_SIGNALS {
-        let _ = Signal::reset(signal);
-    }
-    let _ = Signal::reset(Signal::Tstp);
-    if answers.len() == prompts.len() { Ok(answers) } else { Err("end of input") }
-}
-
-/// One line from the terminal, without "\n" (or "\r\n"); None at end of file.
-fn read_line(terminal: i32) -> Option<Vec<u8>> {
-    let mut line: Vec<u8> = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        if raw::raw_read(terminal, byte.as_mut_ptr(), 1) != 1 {
-            return None;
-        }
-        match byte[0] {
-            b'\n' => break,
-            other => line.push(other),
-        }
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    Some(line)
-}
-
-// ---------------------------------------------------------------------------
 // The lock
 // ---------------------------------------------------------------------------
 //
 // Two programs editing the same file at once would each read the old text
 // and the second rename would throw away the first one's change. Every
-// writer therefore holds a lock for its whole read-modify-write: the lock
-// is the file LOCK_PATH, created with O_CREAT|O_EXCL, which the kernel
-// creates only if no file of that name exists, as one step. Whoever creates
-// it holds the lock; the others are told the files are busy. Removing the
+// writer therefore holds a lock for its whole read-modify-write: the file
+// LOCK_PATH, which holds the decimal PID of its holder. Whoever creates it
+// holds the lock; the others are told the files are busy. Removing the
 // file releases it.
 //
+// Taking it (publish_pid_file): write "<pid>\n" to a private file
+// "<LOCK_PATH>.new-<pid>", then link() it to LOCK_PATH and remove the
+// private name. link creates the name only if no file of that name exists
+// (EEXIST otherwise), in one step: kernel sys_linkat checks the name and
+// links it, and on tmpfs nothing runs in between because its operations
+// never sleep (the same argument as sys_renameat). That is O_CREAT|O_EXCL
+// for an existing file; but unlike an
+// O_EXCL create followed by a write, the file it publishes is already
+// complete, so nobody ever sees a lock without its PID.
+//
 // While the lock is held the terminating signals and Ctrl-Z are ignored,
-// so an update is never cut in the middle and the lock never stays behind.
-// Only SIGKILL or a crash can leave it: then the files are still whole
-// (see replace_file) and root removes the lock file by hand.
+// so an update is never cut in the middle. Only SIGKILL or a crash can
+// leave the lock behind, and the account files are still whole then (see
+// replace_file). Such a lock is stale, and the next tool reclaims it:
+//
+//   - A crash means a reboot. LOCK_PATH is in /run, the tmpfs that is empty
+//     at every boot, so a lock never outlives the boot it was taken in.
+//     That matters because PIDs start again at every boot: an old PID would
+//     name some unrelated live process.
+//   - A holder killed by SIGKILL: kill(pid, 0) sends no signal but answers
+//     ESRCH when no process has that PID (kernel sys_kill). A holder that
+//     is dead but not yet reaped (a zombie) still counts as alive, as on
+//     Linux; its parent reaps it soon.
+//
+// Removing a stale lock races with other tools. If A and B both read the
+// dead PID X, A removes the lock and takes it, and B then removes A's
+// fresh lock, both would hold it. So a reclaimer of X first takes a second
+// lock, "<LOCK_PATH>.reclaim-X", named after the PID it found, the same
+// way (it can itself be reclaimed when its holder died). Holding it, it
+// reads LOCK_PATH again and removes it only if it still holds X. Nothing
+// else can replace a lock that holds X meanwhile: a new holder needs the
+// name to be free, and any other reclaimer of X needs the marker. A slow B
+// that takes the marker after A finished reads A's PID and reports busy.
 
-/// The lock file; in /system/config, so only root can create it.
-pub const LOCK_PATH: &str = "/system/config/.accounts.lock";
+/// The lock file; in /run (root-only writes, empty at boot).
+pub const LOCK_PATH: &str = "/run/accounts.lock";
+
+const ESRCH: i64 = -3;
+const ENOENT: i64 = -2;
 
 /// Proof that the caller holds the account-file lock.
 pub struct AccountLock;
@@ -219,15 +131,11 @@ impl AccountLock {
             let _ = Signal::ignore(signal);
         }
         let _ = Signal::ignore(Signal::Tstp);
-        let fd = raw::raw_open(c_path(LOCK_PATH).as_ptr(), O_WRONLY | O_CREAT | O_EXCL, 0o600);
-        if fd == EEXIST {
-            return Err(format!("account files are busy ({} exists; remove it if no account tool is running)", LOCK_PATH));
+        match take_lock_file(LOCK_PATH) {
+            Ok(None) => Ok(AccountLock),
+            Ok(Some(holder)) => Err(format!("account files are busy (process {} holds {})", holder, LOCK_PATH)),
+            Err(error) => Err(format!("cannot lock the account files: {}", strerror(error))),
         }
-        if fd < 0 {
-            return Err(format!("cannot lock the account files: {}", strerror(fd)));
-        }
-        raw::raw_close(fd as i32);
-        Ok(AccountLock)
     }
 
     pub fn release(self) {
@@ -239,6 +147,73 @@ impl AccountLock {
         raw::raw_unlink(c_path(LOCK_PATH).as_ptr());
         fail(tool, message, status)
     }
+}
+
+/// Take the lock file `path` for this process, reclaiming it from a dead
+/// holder (see "The lock"). Ok(None): taken; Ok(Some(pid)): a live process
+/// holds it (or is reclaiming it).
+fn take_lock_file(path: &str) -> Result<Option<i32>, i64> {
+    loop {
+        match publish_pid_file(path) {
+            0 => return Ok(None),
+            EEXIST => {}
+            error => return Err(error),
+        }
+        // Gone again since the link: try once more.
+        let Some(holder) = lock_holder(path)? else { continue };
+        if holder_alive(holder) {
+            return Ok(Some(holder));
+        }
+        let marker = format!("{}.reclaim-{}", path, holder);
+        if let Some(reclaimer) = take_lock_file(&marker)? {
+            return Ok(Some(reclaimer));
+        }
+        let still_stale = lock_holder(path) == Ok(Some(holder));
+        let removed = if still_stale { raw::raw_unlink(c_path(path).as_ptr()) } else { 0 };
+        raw::raw_unlink(c_path(&marker).as_ptr());
+        if removed < 0 && removed != ENOENT {
+            return Err(removed);
+        }
+    }
+}
+
+/// Create `path` holding this process's PID, only if `path` does not
+/// exist: 0, EEXIST, or another negative errno.
+fn publish_pid_file(path: &str) -> i64 {
+    let pid = raw::raw_getpid();
+    let private = c_path(&format!("{}.new-{}", path, pid));
+    let fd = raw::raw_open(private.as_ptr(), O_WRONLY | O_CREAT | O_TRUNC, 0o600);
+    if fd < 0 {
+        return fd;
+    }
+    let written = write_all(fd as i32, format!("{}\n", pid).as_bytes());
+    raw::raw_close(fd as i32);
+    let linked = match written {
+        Ok(()) => raw::raw_link(private.as_ptr(), c_path(path).as_ptr()),
+        Err(error) => error,
+    };
+    raw::raw_unlink(private.as_ptr());
+    linked
+}
+
+/// The PID in the lock file `path`, None when there is no such file. A
+/// file without a valid PID (it cannot come from publish_pid_file) names
+/// PID 0, which holder_alive treats as dead.
+fn lock_holder(path: &str) -> Result<Option<i32>, i64> {
+    match read_file(path) {
+        Ok(bytes) => Ok(Some(
+            core::str::from_utf8(&bytes).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0),
+        )),
+        Err(ENOENT) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// True unless `pid` is certainly not a live holder: not a valid PID, this
+/// very process (which does not hold the lock it is asking for), or a PID
+/// no process has (ESRCH). EPERM or any other answer counts as alive.
+fn holder_alive(pid: i32) -> bool {
+    pid > 0 && pid as i64 != raw::raw_getpid() && raw::raw_kill(pid, 0) != ESRCH
 }
 
 // ---------------------------------------------------------------------------

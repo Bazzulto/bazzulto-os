@@ -259,20 +259,26 @@ fn main() {
             // /data/temp is the world-writable scratch directory (sticky).
             (if path == "/data/temp" { 0o041777u32 } else { 0o040755u32 }, BTRFS_FT_DIR)
         } else {
-            // File permissions based on path:
+            // File permissions based on path. The rules are tried in order
+            // and the first match wins, so a rule for named files comes
+            // before a rule for a whole directory that may contain them
+            // (bz-irn: /data/test/root_secret.txt was 0755 while the
+            // /data/test/ rule came first).
             //   /system/bin/su, /system/bin/passwd → 4755 (setuid root:
             //       su changes identity, passwd rewrites the root-only shadow)
-            //   /system/bin/*  → 0755 (executables)
-            //   */shadow       → 0600 (passwords, root only)
+            //   */shadow, */root_secret.txt → 0600 (root only; root_secret.txt
+            //       is the fixture that tests DAC denial for uid 1000)
+            //   /system/bin/*, *.sh → 0755 (executables)
+            //   /home/user/*, /data/test/* → 0755 (BPM test programs)
             //   everything else → 0644 (world-readable)
             let file_mode = if path == "/system/bin/su" || path == "/system/bin/passwd" {
                 0o104755u32  // Setuid root: S_ISUID + rwxr-xr-x
-            } else if path.contains("/system/bin/") || path.ends_with(".sh") {
-                0o100755u32  // Executables need +x for DAC
-            } else if (path.contains("/home/user/") || path.contains("/data/test/")) && !entry.is_dir {
-                0o100755u32  // User binaries need +x (BPM test programs)
             } else if path.ends_with("/shadow") || path.ends_with("/root_secret.txt") {
-                0o100600u32  // Root only — tests DAC denial for uid=1000
+                0o100600u32
+            } else if path.contains("/system/bin/") || path.ends_with(".sh") {
+                0o100755u32
+            } else if path.contains("/home/user/") || path.contains("/data/test/") {
+                0o100755u32
             } else {
                 0o100644u32
             };

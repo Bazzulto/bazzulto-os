@@ -7,6 +7,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod password_prompt;
 pub mod regex;
 
 use alloc::format;
