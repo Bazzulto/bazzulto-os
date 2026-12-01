@@ -114,9 +114,9 @@ fn handle_child_exit(
 ) {
     service_state.pid = 0;
     service_state.kill_at = None;
-    // Everything the service wrote before it exited is in the pipe: save
-    // it before the next run gets a pipe of its own.
-    close_service_output(service_state);
+    // Children of the service may still write to its pipe: keep reading
+    // it until they are done (see "Service output").
+    keep_reading_after_exit(service_state, now);
     log_event(&service_state.definition.name, &format!("exited with status {}", exit_status));
 
     if service_state.status == ServiceStatus::Stopping {
@@ -163,11 +163,13 @@ fn schedule_restart_or_fail(service_state: &mut ServiceState, now: u64) {
     }
 }
 
-/// Start the services whose restart time has come and SIGKILL those that
-/// ignored SIGTERM for too long. Returns true when something changed.
+/// Start the services whose restart time has come, SIGKILL those that
+/// ignored SIGTERM for too long and close the leftover output pipes whose
+/// time is up. Returns true when a service changed state.
 pub fn run_due_timers(services: &mut [ServiceState], now: u64, display_pipe: Option<DisplayPipe>) -> bool {
     let mut changed = false;
     for service_state in services.iter_mut() {
+        close_expired_leftovers(service_state, now);
         if service_state.status == ServiceStatus::WaitingToRestart
             && service_state.restart_at.is_some_and(|at| at <= now)
         {
@@ -192,8 +194,10 @@ pub fn run_due_timers(services: &mut [ServiceState], now: u64, display_pipe: Opt
 /// The earliest pending deadline, if any: the main loop sleeps until then.
 pub fn next_deadline(services: &[ServiceState]) -> Option<u64> {
     services.iter()
-        .flat_map(|state| [state.restart_at, state.kill_at])
-        .flatten()
+        .flat_map(|state| {
+            [state.restart_at, state.kill_at].into_iter().flatten()
+                .chain(state.leftover_output.iter().map(|&(_, close_at)| close_at))
+        })
         .min()
 }
 
@@ -329,15 +333,41 @@ fn open_log_file(path: &str, flags: i32) -> i32 {
 // kernel/src/fs/pipe.rs) waits in `write`: back-pressure instead of an
 // unbounded buffer in PID 1.
 //
-// When the service exits, `close_service_output` reads what is still in
-// the pipe (at most DRAIN_LIMIT_BYTES, so children of the service that keep
-// writing cannot hold bzinit) and closes it. A child of the service that
-// outlives it and writes later gets EPIPE: its output is not kept.
+// When the service exits, its pipe is not closed: a child it started may
+// still hold a write end (`sh -c "slow_job &"`, a daemon that forked) and
+// write after its parent is gone. `keep_reading_after_exit` moves the read
+// end to `ServiceState::leftover_output`, which the main loop polls and
+// reads like a running service's pipe, into the same log. It is closed
+// when every writer has closed it (end of file: `poll` reports POLLHUP and
+// `read` returns 0), which for a service without such children is the
+// very next round.
+//
+// A child that detached and never closes its descriptors would keep that
+// pipe, and a descriptor in PID 1, open forever, and one more for every
+// restart of a crash-looping service. So the wait is bounded: after
+// LEFTOVER_OUTPUT_MILLISECONDS bzinit reads what is still in the pipe (at
+// most DRAIN_LIMIT_BYTES) and closes it; the child's later writes get EPIPE
+// (and SIGPIPE), as on a closed terminal. Thirty seconds covers what such a
+// child usually does after its parent exits (finish a job, flush, report)
+// and keeps the descriptors bzinit can accumulate small: with the restart
+// backoff (service_policy.rs) a crash-looping service starts at most a
+// handful of runs in that time.
+//
+// ```mermaid
+// stateDiagram-v2
+//     [*] --> Running: spawn_service (output_pipe)
+//     Running --> Leftover: service exits (keep_reading_after_exit)
+//     Leftover --> [*]: every writer closed it (end of file)
+//     Leftover --> [*]: 30 s passed (drain, close)
+// ```
 
 /// Bytes read from one service pipe per round of the main loop.
 pub const LOG_CHUNK_BYTES: usize = 4096;
-/// Most bytes read from a pipe after its service exited.
+/// Most bytes read from a leftover pipe when its time is up.
 const DRAIN_LIMIT_BYTES: usize = 64 * 1024;
+/// How long a pipe stays open after its service exited, for the output of
+/// children that outlive it (see above).
+const LEFTOVER_OUTPUT_MILLISECONDS: u64 = 30_000;
 
 /// A pipe for the service's output: (read end, write end). The read end is
 /// non-blocking; both are close-on-exec, so neither leaks into a service
@@ -363,40 +393,66 @@ fn create_output_pipe() -> Option<(i32, i32)> {
 /// file (every writer closed it) the pipe is closed.
 pub fn forward_service_output(service_state: &mut ServiceState) {
     let fd = service_state.output_pipe;
-    if fd < 0 {
-        return;
+    if fd >= 0 && !forward_chunk(service_state, fd) {
+        raw::raw_close(fd);
+        service_state.output_pipe = -1;
     }
+}
+
+/// Read one chunk from the leftover pipe `fd` of an exited run into the
+/// service's log; at end of file close it and forget it.
+pub fn forward_leftover_output(service_state: &mut ServiceState, fd: i32) {
+    if !forward_chunk(service_state, fd) {
+        raw::raw_close(fd);
+        service_state.leftover_output.retain(|&(leftover, _)| leftover != fd);
+    }
+}
+
+/// Read one chunk from the non-blocking pipe `fd` into the service's log.
+/// False at end of file; EAGAIN (nothing yet) and EINTR count as open.
+fn forward_chunk(service_state: &ServiceState, fd: i32) -> bool {
     let mut buffer = [0u8; LOG_CHUNK_BYTES];
     let count = raw::raw_read(fd, buffer.as_mut_ptr(), buffer.len());
     if count > 0 {
         let definition = &service_state.definition;
         append_service_log(&definition.name, definition.policy.log_max_bytes, &buffer[..count as usize]);
-    } else if count == 0 {
-        raw::raw_close(fd);
-        service_state.output_pipe = -1;
     }
-    // Negative: EAGAIN (nothing yet) or EINTR; the next round tries again.
+    count != 0
 }
 
-/// Save what is left in the service's output pipe and close it.
-fn close_service_output(service_state: &mut ServiceState) {
-    let fd = service_state.output_pipe;
-    if fd < 0 {
-        return;
+/// The service's process exited: its output pipe becomes a leftover, read
+/// until its writers are done or `LEFTOVER_OUTPUT_MILLISECONDS` pass.
+fn keep_reading_after_exit(service_state: &mut ServiceState, now: u64) {
+    if service_state.output_pipe >= 0 {
+        service_state.leftover_output.push((service_state.output_pipe, now + LEFTOVER_OUTPUT_MILLISECONDS));
+        service_state.output_pipe = -1;
     }
-    let mut buffer = [0u8; LOG_CHUNK_BYTES];
-    let mut drained = 0;
-    while drained < DRAIN_LIMIT_BYTES {
-        let count = raw::raw_read(fd, buffer.as_mut_ptr(), buffer.len());
-        if count <= 0 {
-            break;
+}
+
+/// Close the leftover pipes whose time is up, saving what is still in them.
+fn close_expired_leftovers(service_state: &mut ServiceState, now: u64) {
+    let expired: Vec<i32> = service_state.leftover_output.iter()
+        .filter(|&&(_, close_at)| close_at <= now)
+        .map(|&(fd, _)| fd)
+        .collect();
+    for fd in expired {
+        let mut buffer = [0u8; LOG_CHUNK_BYTES];
+        let mut drained = 0;
+        while drained < DRAIN_LIMIT_BYTES {
+            let count = raw::raw_read(fd, buffer.as_mut_ptr(), buffer.len());
+            if count <= 0 {
+                break;
+            }
+            let definition = &service_state.definition;
+            append_service_log(&definition.name, definition.policy.log_max_bytes, &buffer[..count as usize]);
+            drained += count as usize;
         }
-        let definition = &service_state.definition;
-        append_service_log(&definition.name, definition.policy.log_max_bytes, &buffer[..count as usize]);
-        drained += count as usize;
+        raw::raw_close(fd);
+        service_state.leftover_output.retain(|&(leftover, _)| leftover != fd);
+        log_event(&service_state.definition.name, &format!(
+            "closed the output of its children after {} s", LEFTOVER_OUTPUT_MILLISECONDS / 1000,
+        ));
     }
-    raw::raw_close(fd);
-    service_state.output_pipe = -1;
 }
 
 /// Append `bytes` to `/data/logs/<service>.log`, rotating it to
@@ -490,7 +546,6 @@ fn open_service_log(service_name: &str, maximum_bytes: u64) -> i32 {
 ///   reads into `/data/logs/<name>.log` (see "Service output"). If no pipe
 ///   can be made, it writes to that file directly.
 fn spawn_service(service_state: &mut ServiceState, display_pipe: Option<DisplayPipe>, now: u64) {
-    close_service_output(service_state);
     let definition = &service_state.definition;
     let input_fd = match display_pipe {
         Some(pipe) if definition.is_display_server => Some(pipe.read_fd),

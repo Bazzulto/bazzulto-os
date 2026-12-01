@@ -11,7 +11,11 @@
  *   - EXCHANGE: both names stay and swap what they lead to, a file with a
  *     file or a file with a directory; ENOENT when the new name does not
  *     exist; EINVAL when a directory would move into itself; the working
- *     directory follows a directory that was exchanged. */
+ *     directory follows a directory that was exchanged.
+ *
+ * The test runs in the directory named by its argument, /home/user/rename2_t
+ * (Btrfs) by default; run_qemu.py runs it a second time in /tmp/rename2_t,
+ * where tmpfs does the exchange in memory. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -20,7 +24,15 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define DIRECTORY "/home/user/rename2_t"
+static const char *directory = "/home/user/rename2_t";
+
+/* `directory` + "/" + `name`, in a static buffer. */
+static const char *in_directory(const char *name)
+{
+    static char path[256];
+    snprintf(path, sizeof(path), "%s/%s", directory, name);
+    return path;
+}
 
 static int failures;
 
@@ -52,10 +64,12 @@ static int is_directory(const char *path)
     return stat(path, &status) == 0 && S_ISDIR(status.st_mode);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    mkdir(DIRECTORY, 0755);
-    CHECK(chdir(DIRECTORY) == 0);
+    if (argc > 1)
+        directory = argv[1];
+    mkdir(directory, 0755);
+    CHECK(chdir(directory) == 0);
     write_file("a", "alpha");
     write_file("b", "beta");
 
@@ -94,11 +108,13 @@ int main(void)
      * follows the directory to its new name. */
     CHECK(mkdir("e", 0755) == 0);
     CHECK(chdir("a") == 0);
-    CHECK(renameat2(AT_FDCWD, DIRECTORY "/a", AT_FDCWD, DIRECTORY "/e", RENAME_EXCHANGE) == 0);
-    char where[128];
-    CHECK(getcwd(where, sizeof(where)) && strcmp(where, DIRECTORY "/e") == 0);
+    char from[256];
+    snprintf(from, sizeof(from), "%s", in_directory("a"));
+    CHECK(renameat2(AT_FDCWD, from, AT_FDCWD, in_directory("e"), RENAME_EXCHANGE) == 0);
+    char where[256];
+    CHECK(getcwd(where, sizeof(where)) && strcmp(where, in_directory("e")) == 0);
     CHECK(holds("inside", "in"));
-    CHECK(chdir(DIRECTORY) == 0);
+    CHECK(chdir(directory) == 0);
     CHECK(is_directory("a") && access("a/inside", F_OK) == -1 && holds("e/inside", "in"));
 
     /* A directory cannot be exchanged with something inside itself. */
@@ -119,7 +135,7 @@ int main(void)
     rmdir("e");
     rmdir("a");
     CHECK(chdir("/") == 0);
-    CHECK(rmdir(DIRECTORY) == 0);
+    CHECK(rmdir(directory) == 0);
 
     if (failures == 0) {
         printf("PASS test_rename2\n");

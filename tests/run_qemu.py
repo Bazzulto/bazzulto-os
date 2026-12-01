@@ -101,6 +101,8 @@ CASES = [
     # "always": the program spawns itself, and spawn asks again otherwise.
     ("libc: spawn closes FD_CLOEXEC descriptors", "/data/test/test_spawnfd", 0, ["PASS test_spawnfd"], ("always",)),
     ("libc: renameat2 NOREPLACE and EXCHANGE", "/data/test/test_rename2", 0, ["PASS test_rename2"], ("yes",)),
+    # The same on tmpfs: /tmp is a tmpfs anyone may write to (FHS 3.0 §3.18).
+    ("libc: renameat2 EXCHANGE on tmpfs", "stat -c %a /tmp; /data/test/test_rename2 /tmp/rename2_t", 0, ["1777", "PASS test_rename2"], ("yes",)),
     ("libc: statx of a pipe, socket, terminal", "/data/test/test_statx", 0, ["PASS test_statx"], ("yes",)),
     ("libc: fp state",        "/data/test/test_fpstate", 0, ["PASS test_fpstate"], ("yes",)),
     ("libc: process, signals", "/data/test/test_process", 0, ["PASS test_process"], ("yes",)),
@@ -142,7 +144,13 @@ CASES = [
      0, ["test-sleeper        running", "sleeper up", "n1", "m2", "z0", "rotated"], ("keys:system<ret>",)),
     ("services: bzctl error paths",
      "bzctl logs nosuch 2>&1 | cat; bzctl logs nosuch 2> /dev/null; echo a$?; bzctl logs -n x test-sleeper 2>&1 | cat; bzctl logs -n x test-sleeper 2> /dev/null; echo b$?; bzctl bogus 2> /dev/null; echo c$?; bzctl stop 2> /dev/null; echo d$?; bzctl logs ../logs/bazzulto 2>&1 | cat; bzctl logs ../logs/bazzulto 2> /dev/null; echo e$?; printf 'bzctl stop nosuch 2>&1 | cat\\nbzctl stop nosuch 2> /dev/null\\necho f$?\\n' | su\nbzctl | grep -c '^test-' | sed s/^/all/; printf 'bzctl | grep -c ^test- | sed s/^/rootall/\\n' | su\nbzctl status nosuch 2>&1 | cat; bzctl status nosuch 2> /dev/null",
-     1, ["no log for service 'nosuch'", "a1", "invalid line count 'x'", "b1", "c2", "d2", "invalid service name", "e1", "unknown service", "f1", "all4", "rootall4", "service 'nosuch' not found"], ("keys:system<ret>", "keys:system<ret>")),
+     1, ["no log for service 'nosuch'", "a1", "invalid line count 'x'", "b1", "c2", "d2", "invalid service name", "e1", "unknown service", "f1", "all5", "rootall5", "service 'nosuch' not found"], ("keys:system<ret>", "keys:system<ret>")),
+    # A child that outlives its service still reaches the log: bzinit reads
+    # the output pipe until every writer closed it, not just until the
+    # service exits (test-orphan's child writes two seconds after it).
+    ("services: output of a child that outlives its service is kept",
+     "printf 'bzctl start test-orphan\\n' | su; sleep 5; grep -c 'parent exits' /data/logs/test-orphan.log | sed s/^/parent/; grep -c 'orphan wrote after its parent' /data/logs/test-orphan.log | sed s/^/orphan/; grep -c 'test-orphan. closed the output' /data/logs/bazzulto.log | sed s/^/forced/",
+     0, ["parent1", "orphan1", "forced0"], ("keys:system<ret>",)),
     ("services: a long run resets the quick-exit count",
      "printf 'bzctl start test-slow\\n' | su; sleep 12; bzctl status test-slow | grep -q failed || echo not-failed; (( $(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in 1 s') >= 2 )) && echo restarted-twice; echo longer$(grep test-slow /data/logs/bazzulto.log | grep -c 'restarting in [2-9]')\nprintf 'bzctl stop test-slow\\n' | su; sleep 1; bzctl status test-slow",
      0, ["not-failed", "restarted-twice", "longer0", "test-slow           stopped"], ("keys:system<ret>", "keys:system<ret>")),
@@ -151,10 +159,12 @@ CASES = [
      0, ["cannot reach bzinit at /run/bzinit.sock", "x1", "y0", "test-sleeper        stopped"], ("keys:system<ret>",)),
     # The control socket is in /run, the kernel's RAM file system, and
     # bzinit sleeps in poll with no timeout when no deadline is due
-    # (blocked; a capped sleep would show "sleeping"). Any pipe write wakes
-    # every poller to rescan, so bzinit may be caught "ready": look a few times.
+    # (blocked; a capped sleep would show "sleeping"). A service stopped by
+    # an earlier case may have left a child holding its output pipe, which
+    # bzinit keeps reading for up to 30 s (a deadline, so "sleeping"), and a
+    # log write may catch it "ready": look once a second for 40 s.
     ("services: control socket in /run, bzinit blocks in poll",
-     "ls /run; for i in 1 2 3 4 5; do grep -q 'State:.blocked' /proc/1/status && echo init-blocked && break; sleep 1; done; printf 'touch /run/t && echo root-writes\\nrm /run/t\\n' | su; touch /run/u 2> /dev/null || echo user-refused",
+     "ls /run; for i in $(seq 40); do grep -q 'State:.blocked' /proc/1/status && echo init-blocked && break; sleep 1; done; printf 'touch /run/t && echo root-writes\\nrm /run/t\\n' | su; touch /run/u 2> /dev/null || echo user-refused",
      0, ["bzinit.sock", "init-blocked", "root-writes", "user-refused"], ("keys:system<ret>",)),
     ("services: bzinit recreates a missing /data/logs",
      "printf 'mv /data/logs /data/temp/logs-before\\nbzctl start test-sleeper\\n' | su; sleep 1; ls /data/logs; bzctl logs test-sleeper\nprintf 'bzctl stop test-sleeper\\n' | su",
@@ -166,7 +176,7 @@ CASES = [
      "printf 'rm -f /data/logs/test-chatty.log /data/logs/test-chatty.log.1\\nbzctl start test-chatty\\n' | su; i=0; while ! grep -q 'chatty done' /data/logs/test-chatty.log 2> /dev/null && (( i < 20 )); do sleep 1; (( i++ )); done; bzctl status test-chatty; echo starts$(grep 'test-chatty. started as' /data/logs/bazzulto.log | wc -l); echo rotations$(grep 'test-chatty. log rotated' /data/logs/bazzulto.log | wc -l); echo lines$(cat /data/logs/test-chatty.log.1 /data/logs/test-chatty.log | grep -c '^chatty line'); l=$(tail -n 1 /data/logs/test-chatty.log.1 | cut -d' ' -f3); f=$(head -n 1 /data/logs/test-chatty.log | cut -d' ' -f3); (( f == l + 1 )) && echo consecutive; (( $(wc -c < /data/logs/test-chatty.log.1) <= 300 )) && echo within-limit; bzctl logs -n 1 test-chatty | sed s/^/logs-/\nprintf 'bzctl stop test-chatty\\n' | su",
      0, ["test-chatty         running", "starts1", "rotations1", "lines30", "consecutive", "within-limit", "logs-chatty done"], ("keys:system<ret>", "keys:system<ret>")),
     # bz-irn: named files get their mode before the directory rule.
-    ("fs: special file modes from mkfs_btrfs", "echo secret$(stat -c %a /data/test/root_secret.txt); echo shadow$(stat -c %a /system/config/shadow); cat /data/test/root_secret.txt 2> /dev/null || echo denied", 0, ["secret600", "shadow600", "denied"], ()),
+    ("fs: special file modes from mkfs_btrfs", "echo secret$(stat -c %a /data/test/root_secret.txt); echo shadow$(stat -c %a /system/config/shadow); cat /data/test/root_secret.txt 2> /dev/null || echo denied; echo public$(stat -c %a /data/test/public.txt); echo tar$(stat -c %a /data/test/pax.tar); echo program$(stat -c %a /data/test/test_hello); echo script$(stat -c %a /data/test/script.sh)", 0, ["secret600", "shadow600", "denied", "public644", "tar644", "program755", "script755"], ()),
     ("fs: system is not writable", "echo x > /data/denied", 1, [], ()),
     ("fs: shared temp",       "echo scratch > /data/temp/t; cat /data/temp/t", 0, ["scratch"], ()),
     ("fs: /dev/null",         "echo gone > /dev/null; wc -c < /dev/null", 0, ["0"], ()),

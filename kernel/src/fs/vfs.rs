@@ -165,6 +165,7 @@ impl FileDescriptor {
                     // send SIGPIPE before returning EPIPE to userspace.
                     // POSIX.1-2017 write(2): SIGPIPE is generated; errno = EPIPE.
                     crate::fs::pipe::PipeWriteResult::BrokenPipe(_) => i64::MIN,
+                    crate::fs::pipe::PipeWriteResult::Interrupted => -4, // EINTR
                 }
             }
             FileDescriptor::Tty => {

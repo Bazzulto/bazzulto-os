@@ -242,7 +242,11 @@ pub enum SignalAction {
     /// When true and `process.signal_stack` is set and the process is not
     /// already executing on the alternate stack, the kernel switches the user
     /// stack pointer to the alternate stack before delivering the signal.
-    Handler { va: u64, on_stack: bool },
+    ///
+    /// `restart` is true when the caller passed `SA_RESTART`: a restartable
+    /// system call this handler interrupted runs again after it returns
+    /// instead of failing with EINTR (`systemcalls::dispatch`).
+    Handler { va: u64, on_stack: bool, restart: bool },
 }
 
 // SAFETY: All variants are plain data (no heap pointers).
@@ -278,6 +282,12 @@ pub const SS_ONSTACK: u32 = 1;
 ///
 /// Reference: POSIX.1-2017 `sigaction(2)`.
 pub const SA_ONSTACK: u32 = 0x08000000;
+
+/// `sa_flags` bit: restart a system call the handler interrupted (Linux
+/// include/uapi/asm-generic/signal-defs.h).
+///
+/// Reference: POSIX.1-2017 `sigaction(2)` SA_RESTART.
+pub const SA_RESTART: u32 = 0x10000000;
 
 impl Default for SignalAction {
     fn default() -> Self {
@@ -777,10 +787,19 @@ pub struct Process {
     /// Mask to reinstate after the handler of a signal that ended sigsuspend()
     /// (or ppoll / pselect, which run with a temporary mask the same way).
     pub sigsuspend_saved_mask: Option<u64>,
-    /// While this task sleeps in poll, select or epoll_wait: the
-    /// readiness sequence it saw before its last scan (`fs::poll`). Any
-    /// later `readiness_changed` wakes it (`Scheduler::wake_pollers`).
+    /// While this task sleeps in `fs::poll::wait_for_change` (poll, select,
+    /// epoll_wait, a terminal read): the readiness sequence it saw before
+    /// its last scan. `Some` marks the task as a sleeping poller.
     pub poll_sequence: Option<u64>,
+    /// The readiness keys (`fs::poll::Readiness::key`) of the files that
+    /// sleeping poller watches. Only an announcement on one of them wakes
+    /// it (`Scheduler::wake_pollers`); `fs::poll::ANY_KEY` means "any".
+    pub poll_keys: alloc::vec::Vec<usize>,
+    /// How many times this task has come back from a sleep in
+    /// `wait_for_change`, for whatever reason (an announcement, the
+    /// deadline, a signal). Shown as `PollWakeups` in /proc/<pid>/status,
+    /// so a test can see that an idle poller really stays asleep.
+    pub poll_wakeups: u64,
 
     /// Per-signal disposition. Protected by the scheduler lock.
     ///
@@ -1051,6 +1070,8 @@ impl Process {
             signal_mask: 0,
             sigsuspend_saved_mask: None,
             poll_sequence: None,
+            poll_keys: alloc::vec::Vec::new(),
+            poll_wakeups: 0,
             signal_handlers: [SignalAction::Default; SIGNAL_COUNT],
             signal_stack: None,
             on_signal_stack: false,

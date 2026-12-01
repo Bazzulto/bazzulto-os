@@ -1,0 +1,11 @@
+# Test fixture (tests/run_qemu.py, "services:" cases): a service that exits
+# at once and leaves a child behind that writes to the service's output
+# two seconds later. bzinit keeps reading the output pipe after the service
+# exits, so both lines reach /data/logs/test-orphan.log. Dormant until
+# `bzctl start test-orphan`.
+[Service]
+name      = "test-orphan"
+binary    = "/system/bin/sh"
+arguments = ["-c", "(sleep 2; echo orphan wrote after its parent) & echo parent exits"]
+restart   = "never"
+autostart = "false"

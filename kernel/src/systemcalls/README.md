@@ -43,7 +43,7 @@ Step by step:
 2. **SVC.** The CPU switches to EL1 and jumps to `VBAR_EL1 + 0x400`. `ELR_EL1` holds the address after the `svc` (ARM ARM §D1.10.1, preferred return address), so `dispatch` never advances it.
 3. **`vectors.S`.** `__exception_sync_el0` saves the `ExceptionFrame` and the FP/SIMD block on the process's kernel stack. See [arch](../arch/README.md).
 4. **`exception_handler_sync_el0`** (`arch/arm64/exceptions/mod.rs`) checks that the `svc` lies inside the vDSO page (`vdso::svc_is_from_vdso`). A `svc` anywhere else kills the process with SIGSYS. Then it reads the number from `ESR_EL1.ISS[15:0]`.
-5. **`dispatch`** reads `x0`-`x5` from the frame, calls the handler, stores the `i64` result in `frame.x[0]`, and calls `signals::deliver_pending_signals`. If the call returned `EINTR` only because the process was stopped and then continued, `dispatch` moves `ELR` back 4 bytes onto the `svc` and restores `x0`, so the call runs again (like Linux `ERESTARTSYS`).
+5. **`dispatch`** reads `x0`-`x5` from the frame, calls the handler, stores the `i64` result in `frame.x[0]`, and calls `signals::deliver_pending_signals`. If the call returned `EINTR` only because the process was stopped and then continued, `dispatch` moves `ELR` back 4 bytes onto the `svc` and restores `x0`, so the call runs again (like Linux `ERESTARTSYS`). The same happens when a handler installed with `SA_RESTART` runs and the call is one Linux restarts (`restartable_with_sa_restart`: read, write, ioctl, open, wait, socket and message-queue calls; never poll, select, epoll_wait, nanosleep or futex): `deliver_pending_signals` points the context saved for `sigreturn` back at the `svc`, so the call runs again once the handler returns.
 6. **Return.** `restore_exception_frame_el0` reloads the registers and executes `eret`; the `ret` in the vDSO slot returns to musl.
 
 Return values follow Linux: a non-negative result, or a negated errno (`EINVAL` is `-22`). The constants are at the top of `mod.rs`.
@@ -140,7 +140,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 ## Limitations
 
 - Limitation: read-only mounts are not modelled, so `access(W_OK)` never answers `EROFS`.
-- Limitation: no `SA_RESTART`, no `SA_SIGINFO`, and `sa_mask` is ignored (bz-23t).
+- Limitation: no `SA_SIGINFO`, and `sa_mask` is ignored (bz-23t).
 - Limitation: `FUTEX_WAIT` ignores its timeout, and `fork`/`exec` from a thread that is not the leader are not supported (bz-avx).
 - Limitation: file-backed `MAP_SHARED` behaves like `MAP_PRIVATE` (bz-6mm).
 - Not implemented: POSIX timers (`sys_timer_create` and friends return `ENOSYS`), `clock_settime` (`EPERM`), and the `ITIMER_VIRTUAL` / `ITIMER_PROF` interval timers.

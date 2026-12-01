@@ -16,19 +16,22 @@ use crate::fs::poll::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
 /// Scan with `scan` until it reports something ready, `deadline_tick`
 /// passes (`None`: never) or a signal the caller must act on arrives.
 ///
-/// `scan` returns (ready count or negative errno, whether a descriptor in
-/// the set needs a scan every tick, see `fs::poll::needs_periodic_scan`).
-/// Returns the count (0 on timeout), the errno, or EINTR.
+/// `scan` returns the ready count or a negative errno, and pushes the
+/// readiness key of every descriptor it looked at (`fs::poll::watch_key`):
+/// only an announcement on one of those keys ends the sleep. Returns the
+/// count (0 on timeout), the errno, or EINTR.
 ///
 /// Each round reads the readiness sequence *before* scanning, so a change
 /// during the scan makes the wait return at once instead of being missed.
 pub(super) unsafe fn wait_for_ready(
     deadline_tick: Option<u64>,
-    mut scan: impl FnMut() -> (i64, bool),
+    mut scan: impl FnMut(&mut alloc::vec::Vec<usize>) -> i64,
 ) -> i64 {
+    let mut keys = alloc::vec::Vec::new();
     loop {
         let seen = crate::fs::poll::sequence();
-        let (ready, periodic) = scan();
+        keys.clear();
+        let ready = scan(&mut keys);
         if ready != 0 {
             return ready;
         }
@@ -46,13 +49,7 @@ pub(super) unsafe fn wait_for_ready(
         if interrupted {
             return EINTR;
         }
-        let wake_tick = if periodic {
-            let next_tick = crate::platform::qemu_virt::timer::current_tick() + 1;
-            Some(deadline_tick.map_or(next_tick, |deadline| deadline.min(next_tick)))
-        } else {
-            deadline_tick
-        };
-        crate::fs::poll::wait_for_change(seen, wake_tick);
+        crate::fs::poll::wait_for_change(seen, deadline_tick, &keys);
     }
 }
 
@@ -119,9 +116,8 @@ unsafe fn poll_descriptors(fds_ptr: *mut u8, nfds: usize, deadline_tick: Option<
         }
     };
 
-    let result = wait_for_ready(deadline_tick, || {
+    let result = wait_for_ready(deadline_tick, |keys| {
         let mut ready_count = 0i64;
-        let mut periodic = false;
         for entry in poll_table.chunks_exact_mut(POLLFD_SIZE) {
             let fd = i32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
             let events = u16::from_le_bytes([entry[4], entry[5]]) as u32;
@@ -133,7 +129,7 @@ unsafe fn poll_descriptors(fds_ptr: *mut u8, nfds: usize, deadline_tick: Option<
                 match current_file(fd) {
                     None => POLLNVAL,
                     Some(description) => {
-                        periodic |= crate::fs::poll::needs_periodic_scan(&description);
+                        keys.push(crate::fs::poll::watch_key(&description));
                         crate::fs::poll::descriptor_events(&description) & (events | POLLERR | POLLHUP)
                     }
                 }
@@ -143,7 +139,7 @@ unsafe fn poll_descriptors(fds_ptr: *mut u8, nfds: usize, deadline_tick: Option<
                 ready_count += 1;
             }
         }
-        (ready_count, periodic)
+        ready_count
     });
     if result < 0 {
         return result;
@@ -278,19 +274,18 @@ unsafe fn select_descriptors(
 
     let mut out_read = FdSet::EMPTY;
     let mut out_write = FdSet::EMPTY;
-    let result = wait_for_ready(deadline_tick, || {
+    let result = wait_for_ready(deadline_tick, |keys| {
         out_read = FdSet::EMPTY;
         out_write = FdSet::EMPTY;
         let mut ready_count = 0i64;
-        let mut periodic = false;
         for fd in 0..nfds as usize {
             if !in_read.is_set(fd) && !in_write.is_set(fd) {
                 continue;
             }
             // Closed by another thread since the check above: Linux
             // reports EBADF then too.
-            let Some(description) = current_file(fd as i32) else { return (EBADF, false) };
-            periodic |= crate::fs::poll::needs_periodic_scan(&description);
+            let Some(description) = current_file(fd as i32) else { return EBADF };
+            keys.push(crate::fs::poll::watch_key(&description));
             let events = crate::fs::poll::descriptor_events(&description);
             if in_read.is_set(fd) && events & (POLLIN | POLLHUP | POLLERR) != 0 {
                 out_read.set(fd);
@@ -301,7 +296,7 @@ unsafe fn select_descriptors(
                 ready_count += 1;
             }
         }
-        (ready_count, periodic)
+        ready_count
     });
     if result < 0 {
         return result;

@@ -172,6 +172,10 @@ impl Inode for DevTty {
         unsafe { crate::drivers::tty::tty_poll_events() }
     }
 
+    fn readiness(&self) -> Option<&crate::fs::poll::Readiness> {
+        Some(crate::drivers::tty::tty_readiness())
+    }
+
     fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let bytes_read = unsafe { crate::drivers::tty::tty_read_bytes(buf) };
         // ponytail: FsError has no "interrupted" variant, so a read of

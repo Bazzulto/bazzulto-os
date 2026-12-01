@@ -34,7 +34,7 @@ use bazzulto_io::directory::Directory;
 use bazzulto_io::file::File;
 use bazzulto_io::stream::{stdout, stderr};
 use service::{ServiceDefinition, ServiceState};
-use supervisor::{boot_services, forward_service_output, next_deadline, now_milliseconds, reap_children, run_due_timers, write_state, DisplayPipe};
+use supervisor::{boot_services, forward_leftover_output, forward_service_output, next_deadline, now_milliseconds, reap_children, run_due_timers, write_state, DisplayPipe};
 use dependency::topological_order;
 
 // ---------------------------------------------------------------------------
@@ -104,8 +104,9 @@ fn main() {
     //     pipe (the "self-pipe trick"), so the exit wakes `poll` even if it
     //     happens between the reap and the `poll`;
     //   - `bzctl` connects to the control socket;
-    //   - a service writes to its stdout or stderr: one chunk goes into its
-    //     log (supervisor.rs, "Service output");
+    //   - a service, or a child it left behind, writes to its stdout or
+    //     stderr: one chunk goes into its log (supervisor.rs, "Service
+    //     output");
     //   - the next deadline comes (the timeout; none: no limit).
     // A request may set a deadline to "now" (`bzctl start`); the next round
     // acts on it at once.
@@ -125,14 +126,22 @@ fn main() {
         }
 
         // struct pollfd { fd: i32, events: i16, revents: i16 }, one per
-        // descriptor: the child-exit pipe, the control socket, then the
-        // output pipe of every service that has one. A negative fd (no
-        // pipe, no socket) is skipped by poll.
+        // descriptor: the child-exit pipe, the control socket, then every
+        // output pipe: of a running service, or left over from a run that
+        // exited (`None`, `Some(fd)` below). A negative fd (no pipe, no
+        // socket) is skipped by poll.
         let mut watched = Vec::from([child_exit_pipe, control_listener.unwrap_or(-1)]);
-        let services_with_output: Vec<usize> = (0..services.len())
-            .filter(|&index| services[index].output_pipe >= 0)
-            .collect();
-        watched.extend(services_with_output.iter().map(|&index| services[index].output_pipe));
+        let mut services_with_output: Vec<(usize, Option<i32>)> = Vec::new();
+        for (index, service) in services.iter().enumerate() {
+            if service.output_pipe >= 0 {
+                services_with_output.push((index, None));
+                watched.push(service.output_pipe);
+            }
+            for &(fd, _) in &service.leftover_output {
+                services_with_output.push((index, Some(fd)));
+                watched.push(fd);
+            }
+        }
         let mut entries = alloc::vec![0u8; watched.len() * 8];
         for (entry, fd) in entries.chunks_exact_mut(8).zip(&watched) {
             entry[0..4].copy_from_slice(&fd.to_le_bytes());
@@ -145,9 +154,13 @@ fn main() {
             // pipe gets going again before a control request is answered.
             // POLLHUP alone (every writer gone) is read too: the read
             // returns end of file and closes the pipe.
-            for (slot, &index) in services_with_output.iter().enumerate() {
-                if revents(slot + 2) & (POLLIN | POLLHUP | POLLERR) != 0 {
-                    forward_service_output(&mut services[index]);
+            for (slot, &(index, leftover)) in services_with_output.iter().enumerate() {
+                if revents(slot + 2) & (POLLIN | POLLHUP | POLLERR) == 0 {
+                    continue;
+                }
+                match leftover {
+                    None => forward_service_output(&mut services[index]),
+                    Some(fd) => forward_leftover_output(&mut services[index], fd),
                 }
             }
             if let Some(listener) = control_listener {

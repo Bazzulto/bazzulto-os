@@ -163,6 +163,7 @@ All are mode 0644: anyone may read them (`bzctl logs`, `bzctl status`), only roo
 ```mermaid
 sequenceDiagram
     participant S as service (fd 1, fd 2)
+    participant C as a child the service left behind
     participant P as its output pipe
     participant B as bzinit main loop
     participant F as /data/logs/name.log
@@ -178,12 +179,15 @@ sequenceDiagram
         B->>F: the rest goes to a new name.log
     end
     S->>S: exit
-    B->>P: reap: read what is left, close the pipe
+    B->>B: reap: the pipe becomes a leftover
+    C->>P: a child of the service still writes
+    B->>P: read it into name.log, like a running service
+    B->>P: end of file (or 30 s): close the pipe
 ```
 
 - **No line is lost or split by a rotation.** The cut falls after the last newline that still fits; only a single line longer than `log_max_bytes` is cut. Only one old generation (`.log.1`) is kept, so a service's logs take at most about twice the limit.
 - **The loop is not held up.** The read ends are non-blocking and one round reads at most `LOG_CHUNK_BYTES` (4 KiB) from each readable pipe, so a chatty service cannot starve reaping, restarts or `bzctl`. The disk write is synchronous; while it runs, a service that fills its pipe (64 KiB) waits in `write`, which bounds bzinit's memory.
-- **Exit.** When a service is reaped, `close_service_output` saves what is still in the pipe (at most 64 KiB, so leftover children that keep writing cannot hold bzinit) and closes it. A child of the service that outlives it and writes later gets `EPIPE`.
+- **Exit.** When a service is reaped, its pipe is not closed: a child it started (`sh -c 'job &'`, a daemon that forked) may hold a write end and write after its parent is gone. `keep_reading_after_exit` moves the read end to `ServiceState::leftover_output`; the main loop polls it and reads it into the same log until every writer has closed it (end of file), which for a service without such children is the next round. A child that detached and never closes its descriptors would pin the pipe, and a descriptor in PID 1, forever (one more per restart of a crash-looping service), so after 30 s (`LEFTOVER_OUTPUT_MILLISECONDS`) bzinit reads what is left (at most 64 KiB), closes the pipe and logs `closed the output of its children after 30 s`; the child's later writes get `EPIPE`. The fixture `test-orphan` exercises it.
 - **No `/data/logs`.** The file is opened for every chunk through `open_log_file`, so a removed directory or log file is created again with the next line.
 - **No pipe.** If `pipe` fails, the service writes `/data/logs/<name>.log` directly, as before this design, and that file is rotated only when the service starts.
 

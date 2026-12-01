@@ -33,7 +33,7 @@ What counts as debt, and how to add an item: [README](README.md).
 
 - Where: the unlink and rename permission checks (`PARENT_MODIFY_ACCESS` in `systemcalls/io.rs` and `systemcalls/posix_abi.rs`).
 - Limitation: `S_ISVTX` on a directory does not restrict who may delete or rename in it.
-- Impact: in a shared temporary directory any user can delete another user's files.
+- Impact: in the shared temporary directories (`/tmp`, a tmpfs, and `/data/temp`, both mode 1777) any user can delete another user's files.
 - Fix: with the sticky bit set, allow the change only to the owner of the file, the owner of the directory, or root (POSIX.1-2017 §4.6 / `unlink`).
 - Issue: none yet.
 

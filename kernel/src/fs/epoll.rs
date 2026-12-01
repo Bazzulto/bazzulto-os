@@ -11,11 +11,37 @@
 //
 // Design:
 //   - EpollInstance implements Inode; installed as a FileDescriptor::InoFile.
-//   - Readiness is level-triggered: every epoll_wait asks each watched
-//     descriptor (`fs::poll::descriptor_events`); EPOLLET and EPOLLONESHOT
-//     are not implemented.
-//   - epoll_wait sleeps in `fs::poll::wait_for_change`, like poll: woken by
-//     any readiness change, the deadline or a signal.
+//   - Every epoll_wait asks each watched descriptor for its readiness
+//     (`fs::poll::descriptor_events`). By default an interest is
+//     level-triggered: reported on every call while the file is ready.
+//   - EPOLLET (edge-triggered) reports a ready file only when its readiness
+//     changed since the last report. The edge is an announcement: the
+//     file's `Readiness` counts the changes on its input side (data
+//     arrived, the writers left) and on its output side (room freed, the
+//     readers left), and the interest remembers both counts at its last
+//     report. A new write to a pipe that still holds unread data is a new
+//     edge, as on Linux (each write wakes the wait queue); a partial read
+//     is not an edge for EPOLLIN. The first epoll_wait after ADD or MOD
+//     reports a file that is already ready (Linux `ep_insert` polls it).
+//   - EPOLLONESHOT disarms the interest once it was reported: it stays
+//     registered but reports nothing, error and hang-up included, until
+//     EPOLL_CTL_MOD arms it again (epoll_ctl(2)).
+//   - EPOLLEXCLUSIVE is accepted and has no effect: every epoll_wait
+//     watching the file wakes, which epoll_ctl(2) allows ("one or more").
+//   - epoll_wait sleeps in `fs::poll::wait_for_change` on the keys of the
+//     armed interests: woken by a change to one of those files, the
+//     deadline or a signal.
+//   - An epoll descriptor watched by poll or another epoll is readable
+//     while an epoll_wait on it would report something.
+//
+// ```mermaid
+// stateDiagram-v2
+//     [*] --> Armed: EPOLL_CTL_ADD / MOD
+//     Armed --> Armed: ready, level-triggered: reported every call
+//     Armed --> Armed: ready, EPOLLET, new edge: reported, counts kept
+//     Armed --> Disarmed: reported with EPOLLONESHOT
+//     Disarmed --> Armed: EPOLL_CTL_MOD
+// ```
 //
 // Reference:
 //   Linux fs/eventpoll.c.
@@ -41,6 +67,18 @@ pub const EPOLLERR: u32 = 0x0008;
 
 /// EPOLLHUP — hang-up on fd.
 pub const EPOLLHUP: u32 = 0x0010;
+
+/// EPOLLONESHOT — report once, then stay silent until EPOLL_CTL_MOD.
+pub const EPOLLONESHOT: u32 = 1 << 30;
+
+/// EPOLLET — edge-triggered: report a change, not a state.
+pub const EPOLLET: u32 = 1 << 31;
+
+/// How deep an epoll descriptor may be polled through other epoll
+/// descriptors (Linux fs/eventpoll.c `EP_MAX_NESTS`); deeper, or an epoll
+/// that watches itself, reads as not ready instead of recursing forever.
+const MAX_NESTING: usize = 4;
+static NESTING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 // ---------------------------------------------------------------------------
 // epoll_ctl operation codes (Linux ABI values)
@@ -86,6 +124,52 @@ struct EpollInterest {
     event_mask: u32,
     /// Opaque user data echoed back in `epoll_wait` results.
     user_data: u64,
+    /// EPOLLET: the file's (input, output) change counts at the last
+    /// report (`fs::poll::Readiness::generations`); `None` until the first.
+    reported_generations: Option<(u64, u64)>,
+    /// EPOLLONESHOT: reported since the last ADD or MOD.
+    disarmed: bool,
+}
+
+impl EpollInterest {
+    fn new(watched_fd: i32, event_mask: u32, user_data: u64) -> Self {
+        Self { watched_fd, event_mask, user_data, reported_generations: None, disarmed: false }
+    }
+
+    /// What this interest would report now: the events, and the change
+    /// counts to remember for EPOLLET. `None` when it reports nothing (not
+    /// ready, disarmed, no new edge, or the descriptor was closed). Pushes
+    /// the key to sleep on for an armed interest.
+    ///
+    /// # Safety
+    /// System call context, no lock held.
+    unsafe fn pending(&self, keys: &mut Vec<usize>) -> Option<(u32, (u64, u64))> {
+        if self.disarmed {
+            return None;
+        }
+        // A descriptor closed since epoll_ctl reports nothing (Linux
+        // drops the registration when the file goes).
+        let description = crate::systemcalls::current_file(self.watched_fd)?;
+        keys.push(crate::fs::poll::watch_key(&description));
+        // EPOLLERR and EPOLLHUP are always reported (epoll_ctl(2)).
+        let events = crate::fs::poll::descriptor_events(&description)
+            & (self.event_mask | EPOLLERR | EPOLLHUP);
+        if events == 0 {
+            return None;
+        }
+        let generations = crate::fs::poll::descriptor_readiness(&description)
+            .map_or((0, 0), crate::fs::poll::Readiness::generations);
+        if self.event_mask & EPOLLET != 0 {
+            if let Some((input, output)) = self.reported_generations {
+                let new_input = events & crate::fs::poll::INPUT_EVENTS != 0 && generations.0 != input;
+                let new_output = events & crate::fs::poll::OUTPUT_EVENTS != 0 && generations.1 != output;
+                if !new_input && !new_output {
+                    return None;
+                }
+            }
+        }
+        Some((events, generations))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -141,7 +225,7 @@ impl EpollInstance {
                 return -17; // EEXIST
             }
         }
-        inner.interests.push(EpollInterest { watched_fd, event_mask, user_data });
+        inner.interests.push(EpollInterest::new(watched_fd, event_mask, user_data));
         0
     }
 
@@ -162,6 +246,8 @@ impl EpollInstance {
     }
 
     /// Modify the event mask and user data for an already-registered fd.
+    /// This also re-arms an EPOLLONESHOT interest and forgets the last
+    /// EPOLLET report, so a file that is ready now is reported again.
     ///
     /// Returns `Ok(())` on success or `-ENOENT` (-2) if the fd is not found.
     ///
@@ -171,18 +257,17 @@ impl EpollInstance {
         let inner = &mut *self.inner.get();
         for interest in &mut inner.interests {
             if interest.watched_fd == watched_fd {
-                interest.event_mask = event_mask;
-                interest.user_data = user_data;
+                *interest = EpollInterest::new(watched_fd, event_mask, user_data);
                 return 0;
             }
         }
         -2 // ENOENT
     }
 
-    /// Fill `output_events` with ready events, up to `max_events` entries.
-    ///
-    /// Returns the number of events written, and whether a watched
-    /// descriptor needs a scan every tick (`fs::poll::needs_periodic_scan`).
+    /// Fill `output_events` with ready events, up to `max_events` entries,
+    /// and push the readiness key of every armed interest to `keys` (what
+    /// epoll_wait sleeps on). Records the EPOLLET counts and disarms the
+    /// EPOLLONESHOT interests it reports. Returns the number of events.
     /// The caller must pass a slice of at least `max_events` `EpollEvent`s.
     ///
     /// # Safety
@@ -191,41 +276,48 @@ impl EpollInstance {
         &self,
         output_events: &mut [EpollEvent],
         max_events: usize,
-    ) -> (usize, bool) {
-        let inner = &*self.inner.get();
+        keys: &mut Vec<usize>,
+    ) -> usize {
+        let inner = &mut *self.inner.get();
         let mut count = 0usize;
-        let mut periodic = false;
 
-        for interest in &inner.interests {
+        for interest in &mut inner.interests {
             if count >= max_events {
                 break;
             }
-            // A descriptor closed since epoll_ctl reports nothing (Linux
-            // drops the registration when the file goes).
-            let Some(description) = crate::systemcalls::current_file(interest.watched_fd) else { continue };
-            periodic |= crate::fs::poll::needs_periodic_scan(&description);
-            // EPOLLERR and EPOLLHUP are always reported (epoll_ctl(2)).
-            let ready_events = crate::fs::poll::descriptor_events(&description)
-                & (interest.event_mask | EPOLLERR | EPOLLHUP);
-            if ready_events != 0 {
-                // Use core::ptr::write to work around the packed struct field
-                // alignment restriction (Rust rejects direct assignment via reference).
-                let event_ptr: *mut EpollEvent = &mut output_events[count];
-                // SAFETY: output_events[count] is a valid, writable EpollEvent.
-                core::ptr::write_unaligned(event_ptr, EpollEvent {
-                    events: ready_events,
-                    data: interest.user_data,
-                });
-                count += 1;
-            }
+            let Some((events, generations)) = interest.pending(keys) else { continue };
+            interest.reported_generations = Some(generations);
+            interest.disarmed = interest.event_mask & EPOLLONESHOT != 0;
+            // Use core::ptr::write to work around the packed struct field
+            // alignment restriction (Rust rejects direct assignment via reference).
+            let event_ptr: *mut EpollEvent = &mut output_events[count];
+            // SAFETY: output_events[count] is a valid, writable EpollEvent.
+            core::ptr::write_unaligned(event_ptr, EpollEvent { events, data: interest.user_data });
+            count += 1;
         }
-        (count, periodic)
+        count
     }
 }
 
 impl Inode for EpollInstance {
     fn inode_type(&self) -> InodeType { InodeType::CharDevice }
     fn stat(&self) -> InodeStat { InodeStat::char_device(self.inode_number) }
+
+    /// Readable while an epoll_wait would report an event (Linux
+    /// `ep_eventpoll_poll`); nothing is recorded or disarmed. It has no
+    /// `Readiness` of its own, so a poller of it wakes on any change.
+    fn poll_events(&self) -> u32 {
+        use core::sync::atomic::Ordering;
+        if NESTING.fetch_add(1, Ordering::AcqRel) >= MAX_NESTING {
+            NESTING.fetch_sub(1, Ordering::AcqRel);
+            return 0;
+        }
+        let mut keys = Vec::new();
+        // SAFETY: called from system call context with IRQs masked.
+        let ready = unsafe { (*self.inner.get()).interests.iter().any(|interest| interest.pending(&mut keys).is_some()) };
+        NESTING.fetch_sub(1, Ordering::AcqRel);
+        if ready { crate::fs::poll::POLLIN } else { 0 }
+    }
 
     fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, FsError> {
         Err(FsError::NotSupported) // use epoll_wait, not read()

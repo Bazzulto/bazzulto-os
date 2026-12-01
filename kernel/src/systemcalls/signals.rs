@@ -11,7 +11,15 @@ use crate::arch::arm64::exceptions::FP_STATE_BYTES;
 // ---------------------------------------------------------------------------
 
 /// Returns true if the process was stopped (and has been continued since).
-pub(super) unsafe fn deliver_pending_signals(frame: *mut ExceptionFrame) -> bool {
+///
+/// `restartable_call` is `Some(x0)` when `frame` returns from a system call
+/// that ended with EINTR and may be restarted (`dispatch`), x0 being its
+/// first argument. If the handler about to run was installed with
+/// SA_RESTART, the interrupted context saved for `sigreturn` is pointed
+/// back at the SVC with that argument, so the call runs again once the
+/// handler returns (Linux arch/arm64/kernel/signal.c `handle_signal`,
+/// -ERESTARTSYS).
+pub(super) unsafe fn deliver_pending_signals(frame: *mut ExceptionFrame, restartable_call: Option<u64>) -> bool {
     use crate::process::SignalAction;
 
     let mut stopped = false;
@@ -40,7 +48,7 @@ pub(super) unsafe fn deliver_pending_signals(frame: *mut ExceptionFrame) -> bool
                     }
                     None
                 }
-                SignalAction::Handler { va: handler_va, on_stack } => {
+                SignalAction::Handler { va: handler_va, on_stack, restart } => {
                     // SA_ONSTACK: switch to the alternate stack unless already on it.
                     // Reference: POSIX.1-2017 sigaltstack(2), sigaction(2) SA_ONSTACK.
                     let base_sp = match process.signal_stack {
@@ -53,7 +61,7 @@ pub(super) unsafe fn deliver_pending_signals(frame: *mut ExceptionFrame) -> bool
                     // POSIX.1-2017 sigaction(2): the delivered signal is blocked
                     // while its handler runs.
                     process.signal_mask = mask_to_restore | (1u64 << signal_number);
-                    Some((signal_number, handler_va, base_sp, mask_to_restore))
+                    Some((signal_number, handler_va, base_sp, mask_to_restore, restart))
                 }
             }
         });
@@ -69,10 +77,15 @@ pub(super) unsafe fn deliver_pending_signals(frame: *mut ExceptionFrame) -> bool
             None => break delivery,
         }
     };
-    let (signal_number, handler_va, base_sp, mask_to_restore) = match delivery {
+    let (signal_number, handler_va, base_sp, mask_to_restore, restart) = match delivery {
         Some(delivery) => delivery,
         None => return stopped,
     };
+    if let (true, Some(first_argument)) = (restart, restartable_call) {
+        // ELR is the instruction after the 4-byte SVC in the vDSO slot.
+        (*frame).elr -= 4;
+        (*frame).x[0] = first_argument;
+    }
 
     // Step 2 (lock released, so a demand-paging fault on the user stack can be
     // served): save the interrupted context. SIGNAL_FRAME_BYTES / 8 u64 words:
@@ -201,11 +214,12 @@ pub(super) unsafe fn sys_sigaction(
         match get_user(new_act_ptr as *const [u64; 2]) {
             Ok([handler_va, sa_flags]) => {
                 let on_stack = (sa_flags & crate::process::SA_ONSTACK as u64) != 0;
+                let restart = (sa_flags & crate::process::SA_RESTART as u64) != 0;
                 // SIG_DFL = 0, SIG_IGN = 1 per Linux ABI.
                 Some(match handler_va {
                     0 => crate::process::SignalAction::Default,
                     1 => crate::process::SignalAction::Ignore,
-                    va => crate::process::SignalAction::Handler { va, on_stack },
+                    va => crate::process::SignalAction::Handler { va, on_stack, restart },
                 })
             }
             Err(error) => return error,
@@ -225,12 +239,10 @@ pub(super) unsafe fn sys_sigaction(
     let old_action = crate::scheduler::with_scheduler(|scheduler| {
         let process = scheduler.current_process_mut().ok_or(ESRCH)?;
         let (handler_va, sa_flags_out) = match process.signal_handlers[signal_number as usize] {
-            crate::process::SignalAction::Handler { va, on_stack } => {
-                let flags = if on_stack {
-                    crate::process::SA_ONSTACK as u64
-                } else {
-                    0u64
-                };
+            crate::process::SignalAction::Handler { va, on_stack, restart } => {
+                let mut flags = 0u64;
+                if on_stack { flags |= crate::process::SA_ONSTACK as u64; }
+                if restart { flags |= crate::process::SA_RESTART as u64; }
                 (va, flags)
             }
             // SIG_IGN = 1 per Linux ABI.

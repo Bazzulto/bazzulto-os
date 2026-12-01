@@ -269,7 +269,10 @@ fn main() {
             //   */shadow, */root_secret.txt → 0600 (root only; root_secret.txt
             //       is the fixture that tests DAC denial for uid 1000)
             //   /system/bin/*, *.sh → 0755 (executables)
-            //   /home/user/*, /data/test/* → 0755 (BPM test programs)
+            //   /home/user/*, /data/test/* that are ELF programs → 0755
+            //       (BPM test programs). The data files next to them
+            //       (public.txt, pax.tar) keep 0644: the ELF magic
+            //       "\x7fELF" (ELF spec, e_ident[EI_MAG0..3]) tells them apart
             //   everything else → 0644 (world-readable)
             let file_mode = if path == "/system/bin/su" || path == "/system/bin/passwd" {
                 0o104755u32  // Setuid root: S_ISUID + rwxr-xr-x
@@ -277,7 +280,9 @@ fn main() {
                 0o100600u32
             } else if path.contains("/system/bin/") || path.ends_with(".sh") {
                 0o100755u32
-            } else if path.contains("/home/user/") || path.contains("/data/test/") {
+            } else if (path.contains("/home/user/") || path.contains("/data/test/"))
+                && entry.data.starts_with(b"\x7fELF")
+            {
                 0o100755u32
             } else {
                 0o100644u32

@@ -14,22 +14,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Fix: stop and continue every thread of the group together.
 - Issue: none yet.
 
-### Some blocking points ignore pending signals
-
-- Where: pipe and FIFO writes (`fs/pipe.rs`, `fs/fifo.rs`), `systemcalls/threads.rs` `sys_futex` (`FUTEX_WAIT`).
-- Limitation: these waits do not check `Process::has_actionable_signal()`, so they neither return `EINTR` nor stop.
-- Impact: a process blocked there cannot be interrupted or stopped until something else wakes it.
-- Fix: check `has_actionable_signal` in every blocking loop, as the read paths do.
-- Issue: none yet (semaphores, message queues and sockets: bz-rsn below).
-
-### IPC waits ignore pending signals
-
-- Where: `ipc/sem.rs`, `ipc/mqueue.rs`, `ipc/socket.rs` (calls to `block_current`).
-- Limitation: the waits do not check `has_actionable_signal`.
-- Impact: Ctrl-C or Ctrl-Z has no effect on a process waiting on a semaphore, a message queue or a socket.
-- Fix: the same check as the read paths, returning `EINTR`.
-- Issue: bz-rsn.
-
 ### A continued `nanosleep` sleeps the full time again
 
 - Where: `systemcalls/time.rs` `sys_nanosleep`, restarted by `dispatch` after a stop.
@@ -79,14 +63,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Impact: a program cannot recover from a forbidden access (for example a guard page it set with `mprotect`).
 - Fix: deliver these signals through the normal path, falling back to termination only when the handler is default or the fault repeats inside it.
 - Issue: bz-23t.
-
-### No `SA_RESTART`
-
-- Where: `systemcalls/signals.rs`; `systemcalls/mod.rs` `dispatch`.
-- Limitation: a call interrupted by a handler always returns `EINTR`; pipe reads now do too.
-- Impact: programs that rely on `SA_RESTART` (most of them) see spurious `EINTR`.
-- Fix: honour `SA_RESTART` in `dispatch`, using the same restart path as stop/continue.
-- Issue: none yet.
 
 ### Signal and syscall contract violations
 
@@ -173,14 +149,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Issue: none yet.
 
 ## IPC
-
-### One wake-up for every poller, and no edge-triggered epoll
-
-- Where: `fs/poll.rs` (`readiness_changed`, `Scheduler::wake_pollers`); `fs/epoll.rs`.
-- Limitation: there are no per-file wait queues. Every readiness change (a pipe write, a key press) wakes every task sleeping in `poll`, `select` or `epoll_wait`, which then scans all of its descriptors again. epoll is level-triggered only: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` are accepted and ignored, and an epoll descriptor polled itself always reads as ready.
-- Impact: with many pollers, each change costs a scan per poller; programs that rely on edge-triggered epoll see the same event again until they drain the file.
-- Fix: wait queues on pipes, sockets and terminals (Linux `wait_queue_head_t`), registered by the scan; edge-triggered state per epoll interest.
-- Issue: none yet.
 
 ### `SCM_RIGHTS` handles one control message and has no test
 

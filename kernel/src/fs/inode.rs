@@ -431,15 +431,23 @@ pub trait Inode: Send + Sync {
         None
     }
 
-        /// Which `poll` events hold for this file right now (`fs::poll`, Linux
+    /// Which `poll` events hold for this file right now (`fs::poll`, Linux
     /// values: POLLIN, POLLOUT, POLLERR, POLLHUP). The default fits a
     /// regular file or a directory: reading and writing never wait, so both
     /// are always ready (POSIX.1-2017 poll(): "Regular files shall always
     /// poll TRUE for reading and writing"). A file whose reads or writes
-    /// can block (a FIFO, a socket, a terminal) overrides it, and calls
-    /// `fs::poll::readiness_changed` whenever the answer may have changed.
+    /// can block (a FIFO, a socket, a terminal) overrides it, returns its
+    /// `Readiness` from `readiness`, and calls `Readiness::changed`
+    /// whenever the answer may have changed.
     fn poll_events(&self) -> u32 {
         crate::fs::poll::POLLIN | crate::fs::poll::POLLOUT
+    }
+
+    /// What a poller of this file sleeps on (`fs::poll::Readiness`). `None`
+    /// for a file whose readiness never changes, or that announces nothing:
+    /// a poller then wakes on any announcement (`fs::poll::ANY_KEY`).
+    fn readiness(&self) -> Option<&crate::fs::poll::Readiness> {
+        None
     }
 
     /// Return (volume identity, object id) when this is a Btrfs inode, so

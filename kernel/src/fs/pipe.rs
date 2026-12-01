@@ -3,7 +3,13 @@
 // Design choices (no Arc available without alloc feature flags issues):
 //   - PipeBuffer is heap-allocated as a Box and its address is wrapped in a
 //     RawPipe pointer together with a reference count maintained in the struct.
-//   - The scheduler is called to block/unblock readers and writers.
+//   - The scheduler is called to block/unblock readers and writers. A
+//     blocked reader or writer gives way to a signal: it returns EINTR (a
+//     writer that already moved bytes returns their count), and
+//     `systemcalls::dispatch` restarts the call after an SA_RESTART handler.
+//   - Pollers of either end sleep on the buffer's `Readiness` (`fs::poll`):
+//     a write announces the input side, a read the output side, the last
+//     close of an end the other side.
 //   - All access must be from a context with IRQs disabled (single-core invariant).
 //
 // Reference: POSIX.1-2017 §2.7 (pipe semantics).
@@ -36,6 +42,11 @@ pub struct PipeBuffer {
     blocked_reader: UnsafeCell<Option<crate::process::Pid>>,
     /// PID of a writer blocked waiting for space (None if none).
     blocked_writer: UnsafeCell<Option<crate::process::Pid>>,
+    /// What pollers of either end sleep on (`fs::poll`): the input side is
+    /// the read end (POLLIN, POLLHUP), the output side the write end
+    /// (POLLOUT, POLLERR). It lives in this heap buffer, so its address
+    /// does not change while the pipe exists.
+    readiness: crate::fs::poll::Readiness,
 }
 
 // SAFETY: single-core; access serialised by IRQ disabling.
@@ -52,7 +63,12 @@ impl PipeBuffer {
             read_end_count: AtomicUsize::new(1),
             blocked_reader: UnsafeCell::new(None),
             blocked_writer: UnsafeCell::new(None),
+            readiness: crate::fs::poll::Readiness::new(),
         })
+    }
+
+    pub fn readiness(&self) -> &crate::fs::poll::Readiness {
+        &self.readiness
     }
 
     pub fn available_to_read(&self) -> usize {
@@ -121,7 +137,8 @@ impl PipeBuffer {
         unsafe { *self.blocked_reader.get() }
     }
 
-    /// Wake the blocked reader (if any) after data has been written to the buffer.
+    /// Wake the blocked reader (if any) and the pollers of the read end
+    /// after data has been written to the buffer.
     ///
     /// Used by the TTY echo path to unblock bzdisplayd without going through
     /// the full `pipe_write_blocking` helper.  Safe to call with IRQs disabled.
@@ -134,7 +151,7 @@ impl PipeBuffer {
                 });
             }
         }
-        crate::fs::poll::readiness_changed();
+        self.readiness.changed(crate::fs::poll::POLLIN);
     }
 
     pub fn set_blocked_writer(&self, pid: Option<crate::process::Pid>) {
@@ -202,6 +219,8 @@ impl Drop for PipeHandle {
                             });
                         }
                     }
+                    // The write end now reports a broken pipe (POLLERR).
+                    buf.readiness.changed(crate::fs::poll::POLLOUT);
                 }
             }
             PipeEnd::WriteEnd => {
@@ -215,13 +234,11 @@ impl Drop for PipeHandle {
                             });
                         }
                     }
+                    // The read end now sees end of file (POLLHUP).
+                    buf.readiness.changed(crate::fs::poll::POLLIN);
                 }
             }
         }
-
-        // The other end now sees end of file (POLLHUP) or a broken pipe
-        // (POLLERR).
-        crate::fs::poll::readiness_changed();
 
         // Free the buffer only when BOTH ends are fully closed.
         let write_count = buf.write_end_count.load(Ordering::Acquire);
@@ -316,12 +333,21 @@ pub enum PipeWriteResult {
     /// Payload is the number of bytes written *before* the broken-pipe was
     /// detected (may be > 0 for partial writes on large buffers).
     BrokenPipe(usize),
+    /// A signal the process must act on arrived while the pipe was full
+    /// and nothing had been written yet: the call ends with EINTR (and
+    /// `dispatch` may restart it, SA_RESTART). Once some bytes went in, the
+    /// write returns their count instead (POSIX.1-2017 write(2): "If
+    /// write() is interrupted by a signal after it successfully writes
+    /// some data, it shall return the number of bytes written").
+    Interrupted,
 }
 
 /// Write all of `source` into the pipe, blocking if the buffer is full.
 ///
-/// Returns `PipeWriteResult::Written(n)` on success or
-/// `PipeWriteResult::BrokenPipe(n)` if all read ends are closed.
+/// Returns `PipeWriteResult::Written(n)` on success,
+/// `PipeWriteResult::BrokenPipe(n)` if all read ends are closed, and
+/// `Interrupted` (or the partial count) when a signal arrives while it
+/// waits for room, like every blocking call (the EINTR contract, CLAUDE.md).
 ///
 /// # Safety
 /// Must be called with IRQs disabled.
@@ -349,12 +375,27 @@ pub unsafe fn pipe_write_blocking(
             // Wake a blocked reader, and any poller waiting for POLLIN.
             buf.wake_blocked_reader();
         } else {
-            // Buffer full: block until a reader drains some data.
-            crate::scheduler::with_scheduler(|scheduler| {
+            // Buffer full: block until a reader drains some data, unless a
+            // signal must be acted on first. The check runs under the
+            // scheduler lock, where `send_signal_to` also runs, so a signal
+            // either is seen here or finds the writer blocked and wakes it.
+            let interrupted = crate::scheduler::with_scheduler(|scheduler| {
+                if scheduler.current_process().is_some_and(|process| process.has_actionable_signal()) {
+                    handle.buffer_mut().set_blocked_writer(None);
+                    return true;
+                }
                 let current_pid = scheduler.current_pid();
                 handle.buffer_mut().set_blocked_writer(Some(current_pid));
                 scheduler.block_current();
+                false
             });
+            if interrupted {
+                return if total_written > 0 {
+                    PipeWriteResult::Written(total_written)
+                } else {
+                    PipeWriteResult::Interrupted
+                };
+            }
         }
     }
 }
@@ -370,7 +411,7 @@ pub fn space_freed(buf: &PipeBuffer) {
             });
         }
     }
-    crate::fs::poll::readiness_changed();
+    buf.readiness.changed(crate::fs::poll::POLLOUT);
 }
 
 /// `poll` events of one end of a pipe (Linux fs/pipe.c `pipe_poll`):

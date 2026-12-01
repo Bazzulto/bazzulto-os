@@ -117,17 +117,37 @@ pub(super) unsafe fn sys_futex(
                 table.entry(uaddr).or_insert_with(VecDeque::new).push_back(current_pid);
             }
 
-            // Sleep indefinitely; FUTEX_WAKE will transition us to Ready.
-            crate::scheduler::with_scheduler(|scheduler| {
-                if let Some(process) = scheduler.current_process_mut() {
-                    process.state = crate::process::ProcessState::Sleeping {
-                        wake_at_tick: u64::MAX,
-                    };
+            // Sleep until FUTEX_WAKE makes us Ready, unless a signal the
+            // process must act on is pending (the EINTR contract, CLAUDE.md):
+            // the check and the sleep share the scheduler lock with
+            // `send_signal_to`, which wakes a sleeping task.
+            let signalled_before_sleep = crate::scheduler::with_scheduler(|scheduler| {
+                let Some(process) = scheduler.current_process_mut() else { return false };
+                if process.has_actionable_signal() {
+                    return true;
                 }
+                process.state = crate::process::ProcessState::Sleeping {
+                    wake_at_tick: u64::MAX,
+                };
                 scheduler.schedule();
+                false
             });
 
-            0
+            // Still in the queue: FUTEX_WAKE did not pick us, a signal (or
+            // nothing: a spurious wake-up, which FUTEX_WAIT may return as 0)
+            // did. Leave the queue so a later FUTEX_WAKE is not wasted on us.
+            let still_queued = {
+                let table = &mut *FUTEX_TABLE.0.get();
+                table.get_mut(&uaddr).is_some_and(|queue| {
+                    let before = queue.len();
+                    queue.retain(|pid| *pid != current_pid);
+                    queue.len() != before
+                })
+            };
+            let signalled = signalled_before_sleep || (still_queued && crate::scheduler::with_scheduler(|scheduler| {
+                scheduler.current_process().is_some_and(|process| process.has_actionable_signal())
+            }));
+            if signalled { EINTR } else { 0 }
         }
 
         FUTEX_WAKE => {
@@ -309,15 +329,14 @@ pub(super) unsafe fn sys_epoll_wait(
         Ok(old_mask) => old_mask,
         Err(error) => return error,
     };
-    let ready_count = super::multiplexing::wait_for_ready(deadline_tick, || {
-        let (count, periodic) = EPOLL_INSTANCE_TABLE.get_and_call(
+    let ready_count = super::multiplexing::wait_for_ready(deadline_tick, |keys| {
+        EPOLL_INSTANCE_TABLE.get_and_call(
             inode_number,
             // SAFETY: syscall context; slice length bounded by effective_max.
             |instance| unsafe {
-                instance.collect_ready_events(&mut event_buffer[..effective_max], effective_max)
+                instance.collect_ready_events(&mut event_buffer[..effective_max], effective_max, keys)
             },
-        ).unwrap_or((0, false));
-        (count as i64, periodic)
+        ).unwrap_or(0) as i64
     });
     super::signals::end_temporary_signal_mask(old_mask, ready_count);
     if ready_count <= 0 {

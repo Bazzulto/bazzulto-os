@@ -12,7 +12,13 @@
  *     early, with the right event: POLLIN, POLLHUP, POLLERR;
  *   - a caught signal ends the wait with EINTR, an ignored one (SIGCHLD of
  *     an exiting child) does not end it at all;
- *   - ppoll's mask is in force only during the call.
+ *   - ppoll's mask is in force only during the call;
+ *   - a poller sleeps until a file it watches changes: writes to another
+ *     pipe, and ticks with nothing typed on the terminal, do not wake it
+ *     (counted by PollWakeups in /proc/<pid>/status);
+ *   - epoll's EPOLLET reports a change once, EPOLLONESHOT reports once
+ *     until EPOLL_CTL_MOD, and an epoll descriptor polls as ready only
+ *     while it has something to report.
  *
  * Each "other process" is a child that sleeps WAKE_MS and then acts, so a
  * wait that ends much earlier did not block, and one that ends much later
@@ -394,6 +400,135 @@ static void test_timespec_and_timeval_calls(void)
     close(pipe_fds[1]);
 }
 
+/* How many times this process came back from a poll sleep so far. */
+static long poll_wakeups(void)
+{
+    char path[64], text[512];
+    snprintf(path, sizeof(path), "/proc/%d/status", (int)getpid());
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t count = read(fd, text, sizeof(text) - 1);
+    close(fd);
+    if (count <= 0) return -1;
+    text[count] = 0;
+    char *line = strstr(text, "PollWakeups:");
+    return line ? strtol(line + strlen("PollWakeups:"), NULL, 10) : -1;
+}
+
+static void test_targeted_wakeups(void)
+{
+    int watched[2], other[2];
+    CHECK(pipe(watched) == 0 && pipe(other) == 0);
+
+    /* The child sleeps in poll on `watched` only; the parent writes twenty
+     * times to `other`, then once to `watched`. The child wakes exactly
+     * once, for the last write, and reports its wake-ups as exit status. */
+    pid_t child = fork();
+    if (child == 0) {
+        long before = poll_wakeups();
+        struct pollfd entry = { watched[0], POLLIN, 0 };
+        int ready = poll(&entry, 1, -1);
+        long woken = poll_wakeups() - before;
+        _exit(ready == 1 && entry.revents == POLLIN ? (int)woken : 100);
+    }
+    sleep_ms(WAKE_MS);
+    for (int round = 0; round < 20; round++) {
+        CHECK(write(other[1], "o", 1) == 1);
+        sleep_ms(10);
+    }
+    CHECK(write(watched[1], "w", 1) == 1);
+    int status = -1;
+    CHECK(waitpid(child, &status, 0) == child);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 1) {
+        printf("FAIL a poller of one pipe woke %d times for writes to another (expected 1)\n",
+               WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        failures++;
+    }
+    close(watched[0]); close(watched[1]);
+    close(other[0]); close(other[1]);
+
+    /* The terminal: nothing is typed for 50 ticks, so a poll of it sleeps
+     * through until its deadline, one wake-up (it used to look every tick). */
+    long before = poll_wakeups();
+    struct pollfd terminal = { 0, POLLIN, 0 };
+    CHECK(poll(&terminal, 1, 500) == 0);
+    long woken = poll_wakeups() - before;
+    if (woken != 1) {
+        printf("FAIL a poller of the idle terminal woke %ld times in 500 ms (expected 1)\n", woken);
+        failures++;
+    }
+}
+
+static void test_epoll_edge_and_oneshot(void)
+{
+    int pipe_fds[2];
+    CHECK(pipe(pipe_fds) == 0);
+    char buffer[8];
+    struct epoll_event event;
+
+    /* Level-triggered: reported on every call while bytes wait. */
+    int level = epoll_create1(0);
+    event = (struct epoll_event){ .events = EPOLLIN, .data.u64 = 1 };
+    CHECK(epoll_ctl(level, EPOLL_CTL_ADD, pipe_fds[0], &event) == 0);
+
+    /* Edge-triggered: reported when bytes arrive, not again until more do. */
+    int edge = epoll_create1(0);
+    event = (struct epoll_event){ .events = EPOLLIN | EPOLLET, .data.u64 = 2 };
+    CHECK(epoll_ctl(edge, EPOLL_CTL_ADD, pipe_fds[0], &event) == 0);
+    CHECK(epoll_wait(edge, &event, 1, 0) == 0);
+    CHECK(write(pipe_fds[1], "ab", 2) == 2);
+    CHECK(epoll_wait(edge, &event, 1, 0) == 1 && event.events == EPOLLIN && event.data.u64 == 2);
+    CHECK(epoll_wait(edge, &event, 1, 0) == 0);
+    CHECK(epoll_wait(level, &event, 1, 0) == 1 && event.data.u64 == 1);
+    CHECK(epoll_wait(level, &event, 1, 0) == 1);
+    /* A partial read is no new edge for EPOLLIN; a new write is (Linux). */
+    CHECK(read(pipe_fds[0], buffer, 1) == 1);
+    CHECK(epoll_wait(edge, &event, 1, 0) == 0);
+    CHECK(write(pipe_fds[1], "c", 1) == 1);
+    CHECK(epoll_wait(edge, &event, 1, 0) == 1 && event.events == EPOLLIN);
+    CHECK(epoll_wait(edge, &event, 1, 0) == 0);
+    CHECK(read(pipe_fds[0], buffer, sizeof(buffer)) == 2);
+    /* An edge from another process ends a blocking wait. */
+    pid_t child = write_later(pipe_fds[1]);
+    long long start = now_ms();
+    CHECK(epoll_wait(edge, &event, 1, -1) == 1 && event.events == EPOLLIN);
+    CHECK_ABOUT(now_ms() - start, WAKE_MS);
+    reap(child);
+    CHECK(read(pipe_fds[0], buffer, sizeof(buffer)) == 1);
+    /* Edge-triggered EPOLLOUT: the empty pipe is writable, reported once. */
+    int edge_out = epoll_create1(0);
+    event = (struct epoll_event){ .events = EPOLLOUT | EPOLLET, .data.u64 = 3 };
+    CHECK(epoll_ctl(edge_out, EPOLL_CTL_ADD, pipe_fds[1], &event) == 0);
+    CHECK(epoll_wait(edge_out, &event, 1, 0) == 1 && event.events == EPOLLOUT);
+    CHECK(epoll_wait(edge_out, &event, 1, 0) == 0);
+
+    /* One-shot: reported once, then silent, new bytes included, until MOD. */
+    int oneshot = epoll_create1(0);
+    event = (struct epoll_event){ .events = EPOLLIN | EPOLLONESHOT, .data.u64 = 4 };
+    CHECK(epoll_ctl(oneshot, EPOLL_CTL_ADD, pipe_fds[0], &event) == 0);
+    CHECK(write(pipe_fds[1], "d", 1) == 1);
+    CHECK(epoll_wait(oneshot, &event, 1, 0) == 1 && event.data.u64 == 4);
+    CHECK(epoll_wait(oneshot, &event, 1, 0) == 0);
+    CHECK(write(pipe_fds[1], "e", 1) == 1);
+    CHECK(epoll_wait(oneshot, &event, 1, 0) == 0);
+    event = (struct epoll_event){ .events = EPOLLIN | EPOLLONESHOT, .data.u64 = 5 };
+    CHECK(epoll_ctl(oneshot, EPOLL_CTL_MOD, pipe_fds[0], &event) == 0);
+    CHECK(epoll_wait(oneshot, &event, 1, 0) == 1 && event.data.u64 == 5);
+    CHECK(epoll_wait(oneshot, &event, 1, 0) == 0);
+
+    /* An epoll descriptor is readable only while it has an event to report
+     * (it used to read as ready always). */
+    struct pollfd outer = { oneshot, POLLIN, 0 };
+    CHECK(poll(&outer, 1, 0) == 0);
+    outer.fd = level;
+    CHECK(poll(&outer, 1, 0) == 1 && outer.revents == POLLIN);
+    CHECK(read(pipe_fds[0], buffer, sizeof(buffer)) == 2);
+    CHECK(poll(&outer, 1, 0) == 0);
+
+    close(level); close(edge); close(edge_out); close(oneshot);
+    close(pipe_fds[0]); close(pipe_fds[1]);
+}
+
 int main(void)
 {
     test_poll_pipe();
@@ -403,6 +538,8 @@ int main(void)
     test_poll_pty();
     test_signals();
     test_timespec_and_timeval_calls();
+    test_targeted_wakeups();
+    test_epoll_edge_and_oneshot();
     if (failures == 0) {
         printf("PASS test_poll\n");
         return 0;
