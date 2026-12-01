@@ -5,7 +5,7 @@
 //! in `numbers`, the vDSO page (baked at compile time) will invoke the wrong
 //! handler.  These assertions catch that at build time.
 //!
-//! Reference: docs/wiki/System-Calls.md (authoritative ABI table).
+//! Reference: docs/specs/syscall-abi.md (authoritative ABI table).
 
 use crate::systemcalls::numbers;
 use super::{SVC_BASE, VDSO_SLOT_COUNT};
@@ -223,6 +223,10 @@ abi_frozen!(SYNC            == 172);
 abi_frozen!(FACCESSAT       == 173);
 abi_frozen!(LINKAT          == 174);
 abi_frozen!(SYMLINKAT       == 175);
+abi_frozen!(PPOLL           == 176);
+abi_frozen!(PSELECT6        == 177);
+abi_frozen!(RENAMEAT2       == 178);
+abi_frozen!(EPOLL_PWAIT     == 179);
 
 // Verify the SVC encoding formula produces the correct instruction.
 const _: () = {
@@ -233,9 +237,9 @@ const _: () = {
     }
 };
 
-// Verify slot count covers the highest syscall number (SYMLINKAT = 175).
+// Verify slot count covers the highest syscall number (EPOLL_PWAIT = 179).
 const _: () = {
-    if VDSO_SLOT_COUNT <= 175 {
-        panic!("VDSO_SLOT_COUNT must be > 175 (SYMLINKAT)");
+    if VDSO_SLOT_COUNT <= 179 {
+        panic!("VDSO_SLOT_COUNT must be > 179 (EPOLL_PWAIT)");
     }
 };

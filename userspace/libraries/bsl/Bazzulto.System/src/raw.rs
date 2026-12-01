@@ -523,6 +523,16 @@ pub fn raw_futex(word: *mut u32, operation: i32, value: u32, timeout: *const u64
     vdso_call!(SLOT_FUTEX, word, operation, value, timeout)
 }
 
+/// `poll(fds, count, timeout_milliseconds)`: wait until one of the `count`
+/// Linux `struct pollfd` entries at `fds` (`{ fd: i32, events: i16,
+/// revents: i16 }`) is ready, the timeout passes (negative: no limit) or a
+/// signal arrives (`-EINTR`). Returns how many entries have a non-zero
+/// `revents`.
+#[inline]
+pub fn raw_poll(fds: *mut u8, count: usize, timeout_milliseconds: i32) -> i64 {
+    vdso_call!(SLOT_POLL, fds, count, timeout_milliseconds)
+}
+
 /// `fcntl(fd, command, argument)`.
 #[inline]
 pub fn raw_fcntl(fd: i32, command: i32, argument: u64) -> i64 {

@@ -199,6 +199,12 @@ pub struct DirEntry {
 // FsError
 // ---------------------------------------------------------------------------
 
+/// renameat2(2) flag: fail with EEXIST instead of replacing the new name.
+/// Linux value (include/uapi/linux/fs.h).
+pub const RENAME_NOREPLACE: u32 = 1 << 0;
+/// renameat2(2) flag: exchange the two names atomically. Linux value.
+pub const RENAME_EXCHANGE: u32 = 1 << 1;
+
 /// Error type for Inode operations.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FsError {
@@ -409,11 +415,31 @@ pub trait Inode: Send + Sync {
     }
 
     /// Move this directory's entry `name` to `new_name` in `new_parent`,
-    /// replacing what is there, in one atomic step. `NotSupported` makes
-    /// `rename()` fall back to `link_child` followed by `unlink`.
-    fn rename_child(&self, name: &str, new_parent: &Arc<dyn Inode>, new_name: &str) -> Result<(), FsError> {
-        let _ = (name, new_parent, new_name);
+    /// replacing what is there, in one atomic step. `flags` are renameat2's
+    /// `RENAME_NOREPLACE` (fail with `AlreadyExists` if `new_name` exists)
+    /// and `RENAME_EXCHANGE` (swap the two names; `NotFound` if `new_name`
+    /// does not exist). `NotSupported` makes `rename()` fall back to
+    /// `link_child` and `unlink`.
+    fn rename_child(&self, name: &str, new_parent: &Arc<dyn Inode>, new_name: &str, flags: u32) -> Result<(), FsError> {
+        let _ = (name, new_parent, new_name, flags);
         Err(FsError::NotSupported)
+    }
+
+    /// The PTY pair this inode is the master side of (`/dev/ptmx`), for
+    /// the ioctls that act on the pair: TIOCGPTN, TIOCGWINSZ, TIOCSWINSZ.
+    fn pty_master_index(&self) -> Option<usize> {
+        None
+    }
+
+        /// Which `poll` events hold for this file right now (`fs::poll`, Linux
+    /// values: POLLIN, POLLOUT, POLLERR, POLLHUP). The default fits a
+    /// regular file or a directory: reading and writing never wait, so both
+    /// are always ready (POSIX.1-2017 poll(): "Regular files shall always
+    /// poll TRUE for reading and writing"). A file whose reads or writes
+    /// can block (a FIFO, a socket, a terminal) overrides it, and calls
+    /// `fs::poll::readiness_changed` whenever the answer may have changed.
+    fn poll_events(&self) -> u32 {
+        crate::fs::poll::POLLIN | crate::fs::poll::POLLOUT
     }
 
     /// Return (volume identity, object id) when this is a Btrfs inode, so

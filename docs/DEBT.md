@@ -27,9 +27,6 @@ Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
   se detiene hasta que despierta por otra causa.
 - Un `nanosleep` detenido y continuado vuelve a dormir el tiempo completo, no
   el que faltaba.
-- `poll` sin descriptores y con timeout termina antes de tiempo (devuelve 0)
-  si llega una señal que se descarta, como SIGCONT a un trabajo que corre;
-  `nanosleep` ya vuelve a dormir en ese caso.
 - No hay grupos huérfanos: SIGTSTP/SIGTTIN/SIGTTOU detienen igual, y nadie
   recibe SIGHUP + SIGCONT cuando su grupo queda huérfano.
 - Escribir en el terminal desde segundo plano nunca da SIGTTOU (no hay
@@ -44,9 +41,7 @@ Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
 - Igual SIGSYS por una `svc` fuera de la página del vDSO, y SIGBUS, SIGILL o
   SIGTRAP por las demás excepciones síncronas de EL0 (PC o SP desalineado,
   instrucción indefinida, `brk`).
-- `ppoll()` de musl pasa un `timespec` a la syscall 49, que espera
-  milisegundos: solo `poll()` y `pause()` la llaman bien. `wordexp()` sigue
-  ejecutando `/bin/sh`, que no existe.
+- `wordexp()` sigue ejecutando `/bin/sh`, que no existe.
 - Un read de `/dev/tty` (el inode, no el descriptor del terminal) interrumpido
   por una señal devuelve 0 bytes en vez de `EINTR`; por eso tampoco se
   reinicia tras una detención (SIGTTIN incluido) y el programa ve fin de
@@ -145,11 +140,6 @@ pasar sus buffers al heap.
   `/data/logs/bazzulto.log` y cada servicio su salida en
   `/data/logs/<servicio>.log`, rotado solo al arrancar el servicio),
   `bztimed`, `bztty` (terminales virtuales) ni health checks.
-- `spawn` ignora `FD_CLOEXEC`: un servicio sin `user` ni `arguments` hereda
-  el socket de control de `bzinit`.
-- El bucle de `bzinit` despierta cada 100 ms para recoger hijos: el kernel no
-  tiene una espera que combine hijos, sockets y tiempo.
-- El socket de control está en `/system/run` (disco), no en `//ram:/run/`.
 
 ---
 

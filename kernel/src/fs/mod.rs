@@ -11,6 +11,7 @@ pub mod mount;
 pub mod name_bytes;
 pub mod partition;
 pub mod pipe;
+pub mod poll;
 pub mod procfs;
 pub mod ramfs;
 pub mod tmpfs;

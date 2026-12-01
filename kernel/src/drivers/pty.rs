@@ -207,19 +207,22 @@ pub fn pty_slave_inode(index: usize) -> Arc<dyn Inode> {
     })
 }
 
-/// Return the number of bytes available to read from the slave-to-master buffer.
-///
-/// Used by epoll to determine whether the master fd is readable.
+/// `poll` events of one side of PTY `index`: `rings` picks the ring that
+/// side reads from and the one it writes to.
 ///
 /// # Safety
 /// Must be called with IRQs disabled.
-pub unsafe fn pty_master_readable_count(index: usize) -> usize {
+unsafe fn pty_poll_events(index: usize, rings: fn(&PtyPair) -> (&PtyRingBuffer, &PtyRingBuffer)) -> u32 {
+    use crate::fs::poll::{POLLIN, POLLOUT};
     with_pty_table(|table| {
-        if index < PTY_MAX && table[index].allocated {
-            table[index].slave_to_master.available()
-        } else {
-            0
+        if index >= PTY_MAX || !table[index].allocated {
+            return crate::fs::poll::POLLHUP;
         }
+        let (incoming, outgoing) = rings(&table[index]);
+        let mut events = 0;
+        if incoming.available() > 0 { events |= POLLIN; }
+        if outgoing.available() < PTY_RING_BUFFER_SIZE { events |= POLLOUT; }
+        events
     })
 }
 
@@ -270,9 +273,24 @@ pub struct PtyMasterInode {
 unsafe impl Send for PtyMasterInode {}
 unsafe impl Sync for PtyMasterInode {}
 
+/// The last descriptor of the master closed: the pair goes back to the pool
+/// (an open slave then reads nothing and writes into the void).
+impl Drop for PtyMasterInode {
+    fn drop(&mut self) {
+        // SAFETY: descriptors are closed from system call context, IRQs masked.
+        unsafe { pty_free(self.pty_index) };
+    }
+}
+
 impl Inode for PtyMasterInode {
     fn inode_type(&self) -> InodeType { InodeType::CharDevice }
+    fn pty_master_index(&self) -> Option<usize> { Some(self.pty_index) }
     fn stat(&self) -> InodeStat { InodeStat::char_device(self.inode_number) }
+    fn poll_events(&self) -> u32 {
+        // Readable when the slave wrote something; writable while the
+        // master-to-slave ring has room. SAFETY: syscall context.
+        unsafe { pty_poll_events(self.pty_index, |pair| (&pair.slave_to_master, &pair.master_to_slave)) }
+    }
 
     fn read_at(&self, _offset: u64, destination: &mut [u8]) -> Result<usize, FsError> {
         // Master reads what the slave wrote (slave_to_master direction).
@@ -286,6 +304,10 @@ impl Inode for PtyMasterInode {
                 }
             })
         };
+        if bytes_read > 0 {
+            // Space was freed for the other side's writes.
+            crate::fs::poll::readiness_changed();
+        }
         Ok(bytes_read)
     }
 
@@ -301,6 +323,10 @@ impl Inode for PtyMasterInode {
                 }
             })
         };
+        if bytes_written > 0 {
+            // The other side has bytes to read.
+            crate::fs::poll::readiness_changed();
+        }
         Ok(bytes_written)
     }
 
@@ -334,6 +360,10 @@ impl Inode for PtySlaveInode {
     fn inode_type(&self) -> InodeType { InodeType::CharDevice }
     fn is_terminal(&self) -> bool { true }
     fn stat(&self) -> InodeStat { InodeStat::char_device(self.inode_number) }
+    fn poll_events(&self) -> u32 {
+        // The mirror image of the master. SAFETY: syscall context.
+        unsafe { pty_poll_events(self.pty_index, |pair| (&pair.master_to_slave, &pair.slave_to_master)) }
+    }
 
     fn read_at(&self, _offset: u64, destination: &mut [u8]) -> Result<usize, FsError> {
         // Slave reads what the master wrote (master_to_slave direction).
@@ -347,6 +377,10 @@ impl Inode for PtySlaveInode {
                 }
             })
         };
+        if bytes_read > 0 {
+            // Space was freed for the other side's writes.
+            crate::fs::poll::readiness_changed();
+        }
         Ok(bytes_read)
     }
 
@@ -362,6 +396,10 @@ impl Inode for PtySlaveInode {
                 }
             })
         };
+        if bytes_written > 0 {
+            // The other side has bytes to read.
+            crate::fs::poll::readiness_changed();
+        }
         Ok(bytes_written)
     }
 

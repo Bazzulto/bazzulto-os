@@ -40,14 +40,14 @@ $ bzctl logs -n 20 bzdisplayd
 | `bzctl restart <service>` | root | Stop it if it runs, then start it. Also brings back a `failed` service. |
 | `bzctl logs [-n N] <service>` | anyone | Print `/data/logs/<service>.log`, or only its last N lines. `-n` may also follow the name. |
 
-The statuses are `pending`, `running`, `waiting` (to restart after a backoff delay), `stopping`, `failed` and `stopped`; [the bzinit README](../bzinit/README.md#the-life-of-a-service) draws how a service moves between them. `start`, `stop` and `restart` return as soon as `bzinit` has accepted the request: the service starts within 100 ms, and `stop` may take up to the stop timeout. Use `bzctl status` to see the result.
+The statuses are `pending`, `running`, `waiting` (to restart after a backoff delay), `stopping`, `failed` and `stopped`; [the bzinit README](../bzinit/README.md#the-life-of-a-service) draws how a service moves between them. `start`, `stop` and `restart` return as soon as `bzinit` has accepted the request: the service starts right after the reply, and `stop` may take up to the stop timeout. Use `bzctl status` to see the result.
 
 Exit status: 0 on success; 1 when `bzinit` refuses the request (`unknown service`), cannot be reached, or the caller is not root, with the reason on stderr; 2 for a wrong command line, with the usage on stderr.
 
 ## Who calls it, and what it calls
 
 - Run by a user from the shell. It is a normal `/system/bin` program.
-- `start`, `stop`, `restart` and `status` connect to `/system/run/bzinit.sock` (`protocol::CONTROL_SOCKET_PATH`) with `raw_socket` and `raw_connect`, send one line and read the reply; the protocol is in [the bzinit README](../bzinit/README.md#the-control-socket).
+- `start`, `stop`, `restart` and `status` connect to `/run/bzinit.sock` (`protocol::CONTROL_SOCKET_PATH`) with `raw_socket` and `raw_connect`, send one line and read the reply; the protocol is in [the bzinit README](../bzinit/README.md#the-control-socket).
 - `status` reads `/data/logs/services.state` when the connection is refused, which is the case for every user but root.
 - `logs` reads `/data/logs/<service>.log` through `bazzulto_io::file::File`.
 

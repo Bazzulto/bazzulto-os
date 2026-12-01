@@ -13,7 +13,7 @@ See [ARCHITECTURE.md](../../../ARCHITECTURE.md) for where it sits, [the boot wal
 2. `src/service.rs` `ServiceDefinition::from_bytes`: what a `.service` file may say. The numbers that drive restarts are in `src/service_policy.rs` `ServicePolicy::from_toml`.
 3. `src/supervisor.rs` `spawn_service` and `spawn_process`: how a service gets its standard file descriptors and its identity (uid, capabilities).
 4. `src/supervisor.rs` `reap_children`, `handle_child_exit` and `run_due_timers`: the life of a service after it starts (the state diagram below).
-5. `src/control.rs` `start_control_socket` and `answer`: the control socket that `bzctl` talks to; the wire format is `src/protocol.rs`.
+5. `src/control.rs` `open_control_socket`, `serve_one` and `answer`: the control socket that `bzctl` talks to; the wire format is `src/protocol.rs`.
 
 ## What happens at boot
 
@@ -26,8 +26,8 @@ flowchart TD
     E --> F["dependency::topological_order"]
     F --> G["DisplayPipe::create"]
     G --> H["boot_services"]
-    H --> I["control::start_control_socket (thread)"]
-    I --> J["main loop: reap_children, run_due_timers, write_state, sleep"]
+    H --> I["control::open_control_socket, open_child_exit_pipe"]
+    I --> J["main loop: reap_children, run_due_timers, write_state,<br/>poll child-exit pipe + control socket until the next deadline"]
 ```
 
 - `process_disk_mounts` reads `/system/config/disk-mounts`. Each line is `device mountpoint filesystem` (`fat32`, `bafs` or `tmpfs`). The kernel has already mounted the root Btrfs volume; this step adds the rest, such as the second disk at `/home/user`. A failed mount is logged and skipped.
@@ -91,21 +91,38 @@ stateDiagram-v2
 
 **The backoff.** `src/service_policy.rs` `decide_after_exit` counts quick exits: an exit at most `restart_window_seconds` after the start adds one, a later exit resets the count to zero. The delay before the next start is `restart_delay_seconds`: 1 s for the first exit in a row, doubling for each further quick exit, capped at `restart_delay_max_seconds`. With the defaults, a service that dies at once is started again after 1, 2, 4 and 8 seconds, and its fifth quick exit makes it `failed`. `bzctl status` shows the count as RETRIES. A spawn that fails counts as a run of zero seconds. `bzctl start` and `bzctl restart` reset the count.
 
-**Why there is no sleep in the loop.** A restart may be due while nothing else happens, and while one service waits, another may exit or `bzctl` may ask for something. So bzinit keeps a deadline per service (`ServiceState::restart_at`, `ServiceState::kill_at`, on the monotonic clock) and the main loop in `main.rs` does one tick at a time: reap with `WNOHANG`, act on the deadlines that have passed, then sleep until the next deadline, but never longer than `MAXIMUM_SLEEP_MILLISECONDS` (100 ms). The cap exists because the kernel has no single blocking call that wakes on "a child exited, a socket is readable or a time came" (`poll` reports every descriptor as ready at once), so bzinit notices an exit at most 100 ms late.
+**One loop, one `poll`.** A restart may be due while nothing else happens, and while one service waits, another may exit or `bzctl` may ask for something. So bzinit keeps a deadline per service (`ServiceState::restart_at`, `ServiceState::kill_at`, on the monotonic clock) and the main loop in `main.rs` does one round at a time: reap with `WNOHANG`, act on the deadlines that have passed, then sleep in `poll` on two descriptors until the next deadline (no deadline: no time limit):
+
+- the read end of the child-exit pipe. The kernel sends SIGCHLD to bzinit when a child exits, and the handler `on_child_exit` writes one byte to the pipe (the "self-pipe trick"). An exit between the reap and the `poll` thus still wakes the `poll`: the byte is waiting. Both ends are non-blocking and close-on-exec;
+- the control socket: a `bzctl` connection waits.
+
+So an exit is noticed at once, and an idle bzinit sleeps in the kernel (`State: blocked` in `/proc/1/status`) instead of waking on a timer.
+
+```mermaid
+sequenceDiagram
+    participant S as service
+    participant K as kernel
+    participant B as bzinit (main loop)
+    B->>K: poll(child-exit pipe, control socket, timeout = next deadline)
+    S->>K: exit
+    K->>B: SIGCHLD: on_child_exit writes 1 byte to the pipe
+    K-->>B: poll returns (EINTR or POLLIN)
+    B->>B: drain the pipe, reap_children, run_due_timers, write_state
+    B->>K: poll again
+```
 
 ## The control socket
 
-`bzctl start`, `stop` and `restart` are requests to bzinit on the `AF_UNIX` stream socket `/system/run/bzinit.sock` (`protocol::CONTROL_SOCKET_PATH`).
+`bzctl start`, `stop` and `restart` are requests to bzinit on the `AF_UNIX` stream socket `/run/bzinit.sock` (`protocol::CONTROL_SOCKET_PATH`).
 
 ```mermaid
 sequenceDiagram
     participant C as bzctl
-    participant T as bzinit control thread (control.rs serve)
     participant M as bzinit main loop (main.rs)
-    C->>T: connect, "stop test-sleeper\n"
-    T->>T: lock table, apply_command: SIGTERM, status stopping, kill_at
-    T-->>C: "ok\n", close
-    M->>M: tick: kill_at passed? SIGKILL; exit reaped: status stopped
+    C->>M: connect (poll: POLLIN on the listener), "stop test-sleeper\n"
+    M->>M: control::serve_one, apply_command: SIGTERM, status stopping, kill_at
+    M-->>C: "ok\n", close
+    M->>M: next rounds: kill_at passed? SIGKILL; exit reaped: status stopped
 ```
 
 **The protocol** (`src/protocol.rs`), one request per connection:
@@ -120,14 +137,14 @@ server: ok\n          or          error <message>\n            always the last l
 - `start` starts a `stopped`, `failed` or `waiting` service now; it does nothing to a `running` one, and makes a `stopping` one start again once it has exited.
 - `stop` sends `SIGTERM` to a running service and `SIGKILL` `stop_timeout_seconds` later if it is still alive. A `waiting` or `failed` service becomes `stopped` at once. A `stopped` service is never restarted until `start` or `restart`.
 - `restart` is `stop` then `start` for a running service, and `start` otherwise.
-- Errors: `empty request`, `unknown command`, `missing service name`, `too many arguments`, `unknown service`, `request too long or not UTF-8` (more than 256 bytes before the newline).
-- The client reads up to the closing `ok` or `error` line, not to end of file: a service started while the connection is open may inherit bzinit's end of it (see Limitations).
+- Errors: `empty request`, `unknown command`, `missing service name`, `too many arguments`, `unknown service`, `request too long, too slow or not UTF-8` (more than 256 bytes before the newline, or no newline within `REQUEST_TIMEOUT_MILLISECONDS`, 1 s: bzinit answers on its only thread, so a silent client must not hold back restarts and reaping).
+- The client reads up to the closing `ok` or `error` line; bzinit closes the connection right after it.
 
 **Who may use it.** The socket file belongs to root with mode 0600, and the kernel refuses `connect` without write permission on the socket file (`kernel/src/ipc/socket.rs` `sys_connect`, as Linux does). So only root gets a connection, and every request on the socket, `status` included, comes from root. The kernel has no `SO_PEERCRED` (`getsockopt` is not implemented), so bzinit cannot ask who is on the other end; the file mode is the whole check. Other users read the state from `/data/logs/services.state` instead (`bzctl status` does that for them).
 
-**Where it lives.** The FHS spec (`docs/specs/system-files-and-folders.md`) puts sockets in `//ram:/run/`, a RAM file system. That path does not exist yet: the kernel has no `//ram:` scheme and no way to mount a tmpfs from userspace. So the socket is in `/system/run` on the Btrfs root, and its name survives a reboot as a dead socket. `start_control_socket` removes that name before `bind`, which would otherwise fail with `EADDRINUSE`.
+**Where it lives.** In `/run`, the runtime directory of the FHS spec (`docs/specs/system-files-and-folders.md`): a tmpfs the kernel mounts at boot (`fs/mount.rs` `vfs_init`), owned by root with mode 0755 and empty at every boot, so no dead name from an earlier boot is left to remove. The socket is created with `SOCK_CLOEXEC`, so no service inherits it (the kernel's `spawn` closes close-on-exec descriptors as `exec` does).
 
-**Why a thread.** `accept` and `read` block, and the kernel has no working `poll` for sockets, so a second thread (`bazzulto_system::thread::Thread::spawn`) serves the socket while the main thread runs the loop. They share the service table through a `bazzulto_concurrency::Mutex`. The control thread never spawns: the kernel makes a child the child of the thread that created it, and the main loop's `wait` would not see it. `apply_command` only changes states and deadlines; `start` sets `restart_at` to now and the main loop starts the service on its next tick.
+**One thread.** The request is answered on the main loop's thread, between two rounds. `apply_command` only changes states and deadlines; `start` sets `restart_at` to now, and the next round starts the service at once. Only this thread spawns and waits: the kernel makes a child the child of the thread that created it.
 
 ## Logs
 
@@ -146,26 +163,26 @@ Rotation is checked when a service starts, because bzinit only owns the file at 
 - Caller: the kernel. `kernel/src/main.rs` `kernel_main` marks `/system/bin/bzinit` kernel-exec-only (`vfs_mark_kernel_exec_only`), spawns it with `loader::spawn_from_vfs`, records it with `Scheduler::set_init_pid`, and gives it uid 0 and `CAP_ALL`. No userspace process can exec `bzinit` again.
 - It starts `bzdisplayd`, `permissiond` and `sh` (see their READMEs: [bzdisplayd](../bzdisplayd/README.md), [permissiond](../permissiond/README.md)).
 - [bzctl](../bzctl/README.md) talks to it on the control socket and reads its state and log files.
-- It uses the Bazzulto Standard Library (BSL, `userspace/libraries/bsl`): `bazzulto_system::raw` for system calls (`raw_socket`, `raw_bind`, `raw_listen`, `raw_accept` among them), `bazzulto_system::thread` for the control thread, `bazzulto_concurrency::Mutex`, and `bazzulto_io` for files, directories and `mount`.
+- It uses the Bazzulto Standard Library (BSL, `userspace/libraries/bsl`): `bazzulto_system::raw` for system calls (`raw_socket`, `raw_bind`, `raw_listen`, `raw_accept`, `raw_poll` among them), `bazzulto_system::signal` for the SIGCHLD handler, and `bazzulto_io` for files, directories and `mount`.
 
 ## Contracts
 
 - **Standard descriptors of a service.** `spawn_service` points bzinit's own fd 0/1/2 where the child's must go, spawns, and restores them from `dup` copies: the display server reads the display pipe on fd 0; a `display_output` service writes the pipe on fd 1 and 2; any other service writes its log file on fd 1 and 2. Any new spawn path must restore them too, or bzinit's own messages go into the pipe or a log.
 - **Two ways to spawn.** A service without `user` and without `arguments` is started with `raw_spawn_with_capabilities`, which inherits uid 0 and receives the `capabilities` mask (the kernel checks `CAP_SETCAP` in `sys_spawn`). Any other is started with `fork`, `setgid`/`setuid` when it has a `user`, then `exec`; it receives no `capabilities` mask and a fixed environment (`PATH=/system/bin`, `LD_LIBRARY_PATH=/system/lib`, `HOME=/home/user`). An `exec` failure exits with 127.
-- **Close inherited descriptors.** The forked child closes fds 3 to 63 before `exec`. Without that, the shell keeps copies of the pipe ends, and the pipe's writer count can reach zero at the wrong time; `bzdisplayd` then reads end-of-file and stops drawing.
+- **Close inherited descriptors.** The forked child closes fds 3 to 63 before `exec`, so a service gets none of bzinit's other descriptors (the display pipe's ends, the saved copies of 0 to 2). The `spawn` path relies on close-on-exec instead, for the descriptors that have it.
 - **`argv[0]` is never empty.** musl's dynamic loader reads `argv[0]` before anything else, so `spawn_process` always passes the binary path.
-- **Only the main thread spawns and reaps.** See "Why a thread".
+- **One thread spawns and reaps.** See "One thread".
 - The exit status in the log is the POSIX-encoded wait status (exit code in bits 15:8, signal in bits 6:0).
 
 ## Files
 
 | File | Role |
 |---|---|
-| `src/main.rs` | Entry point, boot steps, disk mounts, service file loading, main loop. |
+| `src/main.rs` | Entry point, boot steps, disk mounts, service file loading, main loop, SIGCHLD and the child-exit pipe. |
 | `src/service.rs` | `ServiceDefinition` (parsed file), `ServiceState` and `ServiceStatus` (run time), user and capability lookup. |
 | `src/service_policy.rs` | `ServicePolicy` (restart, stop and log keys), `decide_after_exit`, `restart_delay_seconds`. No system calls. |
 | `src/supervisor.rs` | `DisplayPipe`, spawning, exits, deadlines, `apply_command`, `write_state`, `log_event`, service logs. |
-| `src/control.rs` | The control socket and its thread. |
+| `src/control.rs` | The control socket: open it, answer one connection. |
 | `src/protocol.rs` | Request parsing and reply framing, shared with `bzctl`. No system calls. |
 | `src/dependency.rs` | `topological_order`: Kahn's algorithm over the `after` lists. On a cycle the remaining services are started in file order. |
 | `src/compat.rs` | Required directories and POSIX compatibility symlinks. |
@@ -175,9 +192,6 @@ Host unit tests: `userspace/system/bzinit-tests` includes `service_policy.rs`, `
 
 ## Limitations
 
-- Limitation: an exit is noticed up to 100 ms late (`MAXIMUM_SLEEP_MILLISECONDS`), because the kernel has no wait that combines children, sockets and time.
-- Limitation: a service started with `spawn` (no `user`, no `arguments`) inherits every descriptor bzinit has open, the listening control socket included: the kernel's `sys_spawn` copies the whole table and ignores `FD_CLOEXEC`. If a `bzctl` connection is open at that moment, the service holds bzinit's end until it exits; that is why the client stops at the closing line instead of end of file. See `docs/debt/init-services.md`.
 - Limitation: a service log is rotated only when the service starts, so one that runs for a long time and writes a lot grows past `log_max_bytes`. Rotating a file while its writer has it open needs a log daemon (`bzlogd`, roadmap M11, bz-dj0).
-- Limitation: the control socket lives on disk in `/system/run`, not in `//ram:/run/` as the FHS spec says (see "Where it lives").
 - `resolve_user` reads at most the first 1024 bytes of `/system/config/passwd`.
 - The status of a service spawned with `fork` is set to `running` before `exec` has succeeded; an `exec` failure shows up later as an exit with status 127.

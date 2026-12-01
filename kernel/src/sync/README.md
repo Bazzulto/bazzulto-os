@@ -48,14 +48,14 @@ sequenceDiagram
 
 ## Who calls it, and what it calls
 
-- `SpinLock` is called by: `process::Process` (`file_descriptor_table: Arc<SpinLock<FileDescriptorTable>>`), `fs::btrfs` (`VOLUMES`, the list of mounted volumes), and `systemcalls/system.rs` (`HOST_NAME`). `memory/heap.rs` only mentions it as the planned replacement for masking IRQs. It calls only `core::sync::atomic`.
+- `SpinLock` is called by: `process::Process` (`file_descriptor_table: Arc<SpinLock<FileDescriptorTable>>`), `fs::vfs` (`DirectoryPath`, an open directory's remembered path), `fs::btrfs` (`VOLUMES`, the list of mounted volumes), and `systemcalls/system.rs` (`HOST_NAME`). `memory/heap.rs` only mentions it as the planned replacement for masking IRQs. It calls only `core::sync::atomic`.
 - `Mutex` is called by: `fs::btrfs`, `fs::fat32`, `fs::bafs_driver` (one lock per mounted volume) and `platform::qemu_virt::virtio_blk` (`DEVICE_LOCKS`, one per disk). It calls the scheduler (`with_scheduler`, `block_current_uninterruptible`, `end_uninterruptible_wait`, `unblock`, `is_live_task`).
 
 ## Contracts
 
 - **Not interrupt-safe.** `lock` does not mask IRQs. If an interrupt handler tries to take a lock that the interrupted code holds on the same CPU, the CPU deadlocks. Today this is avoided because the kernel runs with IRQs masked during system calls; do not take a `SpinLock` from an IRQ handler.
 - **Not re-entrant.** Locking the same `SpinLock` twice on one CPU deadlocks.
-- **Hold it briefly, and never across a sleep.** Waiters burn CPU; on one CPU, a task spinning on a lock whose owner sleeps spins forever with IRQs masked. Use `Mutex` for anything held across disk I/O. Limitation: the file descriptor table is still held across reads and writes that may sleep (bz-7fk; [debt](../../../docs/debt/filesystems.md)).
+- **Hold it briefly, and never across a sleep.** Waiters burn CPU; on one CPU, a task spinning on a lock whose owner sleeps spins forever with IRQs masked. Use `Mutex` for anything held across disk I/O. The file descriptor table follows this: a system call takes the open file description (`Arc<FileDescriptor>`) out under the lock and does its I/O after releasing it (`fs/vfs.rs` `FileDescriptorTable`, bz-7fk). An open directory's remembered path (`fs::vfs::DirectoryPath`) is locked only to copy or rewrite it.
 - **`Mutex` needs a context that can sleep when contended.** Not the idle task (use `try_lock`), and not inside `with_scheduler` (the slow path takes the scheduler lock; contention there panics instead of deadlocking).
 - **`force_unlock` is for emergencies only**, after the guard was forgotten with `core::mem::forget`. Nothing calls it today.
 

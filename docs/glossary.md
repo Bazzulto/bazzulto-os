@@ -143,6 +143,10 @@ A small C standard library. Bazzulto keeps it as an unmodified submodule and app
 A lock whose waiters sleep in the scheduler instead of spinning, so its owner may itself sleep (wait for the disk) while holding it.
 The kernel's `Mutex` in [`kernel/src/sync/mutex.rs`](../kernel/src/sync/mutex.rs).
 
+**Open file description.**
+What `open`, `pipe` or `socket` creates: the open file with its offset. A file descriptor is a number in a process's table that refers to one; `dup`, `fork` and SCM_RIGHTS make more numbers refer to the same description (POSIX.1-2017 §3.258).
+In the kernel it is `FileDescriptor`, held through an `Arc` in [`kernel/src/fs/vfs.rs`](../kernel/src/fs/vfs.rs) `FileDescriptorTable`.
+
 **PID 1 (init).**
 The first user process, `bzinit`, started by the kernel; it starts all services and adopts orphaned processes.
 See `set_init_pid` in [`kernel/src/scheduler/mod.rs`](../kernel/src/scheduler/mod.rs) and [`userspace/system/bzinit/`](../userspace/system/bzinit/README.md).
@@ -154,6 +158,9 @@ Driver: [`kernel/src/drivers/uart.rs`](../kernel/src/drivers/uart.rs); spec DDI 
 **PL031.**
 The ARM real-time clock on QEMU `virt` at `0x09010000`, read once at boot for the wall-clock time.
 Driver: [`kernel/src/platform/qemu_virt/rtc.rs`](../kernel/src/platform/qemu_virt/rtc.rs).
+
+**Poll / readiness.**
+Whether a read or write on an open file would return at once (POLLIN, POLLOUT) or the other end is gone (POLLHUP, POLLERR); `poll`, `select` and `epoll_wait` sleep until a file is ready. See [`kernel/src/fs/poll.rs`](../kernel/src/fs/poll.rs).
 
 **Process group / session.**
 A process group is a set of processes that receive terminal signals together (Ctrl-C, Ctrl-Z); a session is a set of process groups sharing one controlling terminal.

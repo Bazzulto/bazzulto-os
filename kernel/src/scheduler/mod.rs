@@ -482,6 +482,9 @@ impl Scheduler {
                     self.enqueue_load_balanced_with_nice(pid, nice);
                 }
             }
+            // A readiness change whose producer could not take this lock
+            // (it ran inside it) reaches the pollers here, on the next tick.
+            self.wake_pollers();
 
             // Deliver SIGALRM to any process whose alarm deadline has passed.
             //
@@ -1314,6 +1317,35 @@ impl Scheduler {
         }
     }
 
+    /// Wake every task sleeping in poll, select or epoll_wait whose last
+    /// scan predates a readiness change (`fs::poll`). It rescans its
+    /// descriptors and sleeps again if none of them is ready: a change is
+    /// only a hint that one might be, so a spurious wake-up costs one scan.
+    pub fn wake_pollers(&mut self) {
+        if !crate::fs::poll::pollers_waiting() {
+            return;
+        }
+        let sequence = crate::fs::poll::sequence();
+        let woken: alloc::vec::Vec<Pid> = self.pool.slots.iter()
+            .filter_map(|slot| match slot {
+                ProcessSlot::Occupied(process)
+                    if process.poll_sequence.is_some_and(|seen| seen != sequence)
+                        && matches!(process.state, ProcessState::Blocked | ProcessState::Sleeping { .. }) =>
+                {
+                    Some(process.pid)
+                }
+                _ => None,
+            })
+            .collect();
+        for pid in woken {
+            if let Some(process) = self.pool.get_mut(pid) {
+                let nice = process.nice;
+                process.state = ProcessState::Ready;
+                self.enqueue_load_balanced_with_nice(pid, nice);
+            }
+        }
+    }
+
     /// Transition a process from `Sleeping` (or any non-Running state) to
     /// `Ready` and push it onto the run queue.
     ///
@@ -1671,6 +1703,16 @@ impl Scheduler {
             None => return,
         };
 
+        // A zombie the parent may now reap: send it SIGCHLD (POSIX.1-2017
+        // _exit(): "a SIGCHLD shall be sent to the parent process"). Its
+        // default action is to ignore it; a parent that catches it learns
+        // of the exit while blocked elsewhere (bzinit wakes from poll that
+        // way). This covers every way a zombie appears: a process exits, a
+        // thread retires (its zombie goes to init, which must reap it), and
+        // a zombie is handed to init when its parent exits.
+        const SIGCHLD: u8 = 17;
+        self.send_signal_to(parent_pid, SIGCHLD);
+
         // Check if the parent is Waiting and interested in this child.
         let should_unblock = match self.pool.get(parent_pid) {
             Some(parent) => match parent.state {
@@ -1864,6 +1906,27 @@ where
     let result = function((*SCHEDULER_CELL.0.get()).assume_init_mut());
     scheduler_raw_lock_release();
     result
+}
+
+/// `with_scheduler` if the scheduler lock is free, else `None` without
+/// waiting. On this single CPU a taken lock means the caller itself is
+/// inside `with_scheduler` (IRQs are masked while it is held), where
+/// waiting would never end; `fs::poll::readiness_changed` uses it and
+/// leaves the work to the next tick in that case.
+///
+/// # Safety
+/// Must be called after `scheduler_init()`.
+pub unsafe fn try_with_scheduler<F, R>(function: F) -> Option<R>
+where
+    F: FnOnce(&mut Scheduler) -> R,
+{
+    if SCHEDULER_RAW_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        return None;
+    }
+    // SAFETY: SCHEDULER_CELL is initialized by scheduler_init(); lock held.
+    let result = function((*SCHEDULER_CELL.0.get()).assume_init_mut());
+    scheduler_raw_lock_release();
+    Some(result)
 }
 
 /// Schedule the next process from the idle loop (BSP or AP).

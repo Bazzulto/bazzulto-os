@@ -54,14 +54,14 @@ Return values follow Linux: a non-negative result, or a negated errno (`EINVAL` 
 |---|---|---|
 | `process.rs` | `EXIT`, `SPAWN`, `WAIT`, `FORK`, `EXEC`, `GETPID`, `CLONE`, `GETTID` | Process lifecycle. Calls `Scheduler::fork`, `Scheduler::clone_thread` and `loader::load_elf`. Also `kill_current_process`. |
 | `io.rs` | `WRITE`, `READ`, `OPEN`, `OPENAT`, `CLOSE`, `SEEK`, `PIPE`, `DUP`, `DUP2`, `CREAT`, `UNLINK`, `FSTAT`, `YIELD` | File descriptors and basic I/O through the VFS (`fs`). |
-| `vfs.rs` | `CHDIR`, `GETCWD`, `MKDIR`, `MKDIRAT`, `RMDIR`, `RENAME`, `RENAMEAT`, `GETDENTS64`, `TRUNCATE`, `FSYNC`, `SYNC`, `MKFIFO`, `MOUNT`, `UMASK` | Path and directory operations, and `copy_user_path_at` / `resolve_to_absolute_at`, which every path-taking call uses. |
+| `vfs.rs` | `CHDIR`, `GETCWD`, `MKDIR`, `MKDIRAT`, `RMDIR`, `RENAME`, `RENAMEAT`, `RENAMEAT2` (178: `RENAME_NOREPLACE`, `RENAME_EXCHANGE`), `GETDENTS64`, `TRUNCATE`, `FSYNC`, `SYNC`, `MKFIFO`, `MOUNT`, `UMASK` | Path and directory operations, and `copy_user_path_at` / `resolve_to_absolute_at`, which every path-taking call uses. |
 | `memory.rs` | `MMAP`, `MUNMAP`, `MPROTECT` | User memory regions; see [memory](../memory/README.md). |
 | `signals.rs` | `SIGACTION`, `KILL`, `SIGRETURN`, `SIGPROCMASK`, `SIGPENDING`, `SIGSUSPEND`, `SIGALTSTACK` | Signal state, plus `deliver_pending_signals`, which builds the user signal frame. |
 | `time.rs` | `CLOCK_GETTIME`, `NANOSLEEP`, `GETTIMEOFDAY` | Clocks and sleeping. |
 | `scheduler.rs` | `NICE`, `GETPRIORITY`, `SETRLIMIT`, `SETPGID`, `SETSID`, `TCGETPGRP`, `TCSETPGRP` | Priorities, limits, process groups, sessions and the terminal's foreground group (`terminal_foreground_pgid`, `terminal_read_check`). |
 | `terminal.rs` | `IOCTL`, `TCGETATTR`, `TCSETATTR` | Terminal control. |
-| `threads.rs` | `FUTEX`, `EPOLL_CREATE1`, `EPOLL_CTL`, `EPOLL_WAIT`, `SET_TLS`, `FRAMEBUFFER_MAP` | Futexes, epoll, thread pointer, framebuffer mapping. |
-| `multiplexing.rs` | `POLL`, `SELECT` | Waiting on several descriptors. |
+| `threads.rs` | `FUTEX`, `EPOLL_CREATE1`, `EPOLL_CTL`, `EPOLL_WAIT`, `EPOLL_PWAIT` (179), `SET_TLS`, `FRAMEBUFFER_MAP` | Futexes, epoll, thread pointer, framebuffer mapping. |
+| `multiplexing.rs` | `POLL`, `SELECT`, `PPOLL`, `PSELECT6` (176-177) | Waiting on several descriptors: scan with `fs::poll::descriptor_events`, sleep with `fs::poll::wait_for_change` (`wait_for_ready`, shared with `EPOLL_WAIT`). `ppoll` and `pselect6` take a `timespec` and a temporary signal mask. |
 | `identity.rs` | `GETUID`, `SETUID`, `SETREUID`, `SETGROUPS`, `CHMOD`, `CHOWN`, `UTIMENSAT` | User and group IDs, ownership, permissions. |
 | `system.rs` | `UNAME`, `SYSINFO`, `GETRUSAGE`, `PRCTL`, `ALARM`, `GETRANDOM`, `SETHOSTNAME`, `MACHINE_REBOOT` | System information and machine control. |
 | `bpm.rs` | `BPM_REGISTER`, `BPM_READ_REQUEST`, `BPM_RESPOND` | The channel between the kernel and `permissiond` for the Binary Permission Model. |
@@ -105,7 +105,8 @@ Flags: `AT_SYMLINK_NOFOLLOW` (fstatat, statx, fchownat, fchmodat, utimensat, fac
 
 These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](../../../CLAUDE.md#contracts-that-are-easy-to-break).
 
-- **The ABI is frozen.** Assigned numbers (0-175) never change, and new calls take the next free number. `vdso/abi_verify.rs` fails the build if a constant in `numbers` is renumbered. Adding a call means: a constant in `numbers`, an `abi_frozen!` line, an arm in `dispatch`, and enough `VDSO_SLOT_COUNT`.
+- **The ABI is frozen.** Assigned numbers (0-179) never change, and new calls take the next free number. `vdso/abi_verify.rs` fails the build if a constant in `numbers` is renumbered. Adding a call means: a constant in `numbers`, an `abi_frozen!` line, an arm in `dispatch`, and enough `VDSO_SLOT_COUNT`.
+- **I/O on a descriptor never holds the descriptor table.** Take the open file description with `current_file(fd)` (or `get_shared` under a short lock), then do the I/O with no lock held: it may sleep, and a sibling thread spinning on the table lock with IRQs masked would stop the CPU (bz-7fk). Drop a description taken out of the table (`close`, `close_all`, `close_on_exec`) after unlocking.
 - **IRQs are masked during a system call.** `dispatch` runs with `PSTATE.I = 1` from exception entry. A handler that blocks calls into the scheduler, which switches to another process.
 - **Do not touch user memory inside `with_scheduler`.** A user page may be demand-paged or copy-on-write; the fault handler serves it only when the scheduler lock is free. Copy into a kernel buffer first, then take the lock.
 - **Threads share an address space.** Look up page tables and `mmap_regions` through `Scheduler::current_address_space` / `current_address_space_mut`, never `current_process`.
@@ -130,7 +131,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 | [`scheduler.rs`](scheduler.rs) | Priority, limits, process groups, sessions, foreground group. |
 | [`terminal.rs`](terminal.rs) | ioctl and termios. |
 | [`threads.rs`](threads.rs) | futex, epoll, TLS, framebuffer. |
-| [`multiplexing.rs`](multiplexing.rs) | poll, select. |
+| [`multiplexing.rs`](multiplexing.rs) | poll, ppoll, select, pselect6, and the wait loop epoll shares. |
 | [`identity.rs`](identity.rs) | UIDs, GIDs, ownership, permissions, timestamps. |
 | [`system.rs`](system.rs) | uname, sysinfo, rusage, alarm, reboot. |
 | [`bpm.rs`](bpm.rs) | Binary Permission Model channel to `permissiond`. |
@@ -138,7 +139,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 
 ## Limitations
 
-- Limitation: `renameat2` shares `RENAMEAT` and ignores its flags (`RENAME_NOREPLACE`, `RENAME_EXCHANGE`); read-only mounts are not modelled, so `access(W_OK)` never answers `EROFS`.
+- Limitation: read-only mounts are not modelled, so `access(W_OK)` never answers `EROFS`.
 - Limitation: no `SA_RESTART`, no `SA_SIGINFO`, and `sa_mask` is ignored (bz-23t).
 - Limitation: `FUTEX_WAIT` ignores its timeout, and `fork`/`exec` from a thread that is not the leader are not supported (bz-avx).
 - Limitation: file-backed `MAP_SHARED` behaves like `MAP_PRIVATE` (bz-6mm).

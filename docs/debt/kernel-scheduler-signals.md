@@ -38,14 +38,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Fix: store the deadline and restart against it (Linux uses a restart block).
 - Issue: none yet.
 
-### `poll` with no descriptors ends early on a discarded signal
-
-- Where: `systemcalls/multiplexing.rs` `sys_poll`.
-- Limitation: with `nfds = 0` and a timeout, a signal that is then discarded (such as SIGCONT to a running job) ends the wait and returns 0. `nanosleep` already goes back to sleep in that case.
-- Impact: programs that use `poll(NULL, 0, ms)` as a sleep wake early.
-- Fix: resume the wait when the signal turns out to need no action.
-- Issue: none yet.
-
 ### No orphaned process groups
 
 - Where: `scheduler/mod.rs` (exit and reparenting); `deliver_pending_signals`.
@@ -181,6 +173,14 @@ What counts as debt, and how to add an item: [README](README.md).
 - Issue: none yet.
 
 ## IPC
+
+### One wake-up for every poller, and no edge-triggered epoll
+
+- Where: `fs/poll.rs` (`readiness_changed`, `Scheduler::wake_pollers`); `fs/epoll.rs`.
+- Limitation: there are no per-file wait queues. Every readiness change (a pipe write, a key press) wakes every task sleeping in `poll`, `select` or `epoll_wait`, which then scans all of its descriptors again. epoll is level-triggered only: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` are accepted and ignored, and an epoll descriptor polled itself always reads as ready.
+- Impact: with many pollers, each change costs a scan per poller; programs that rely on edge-triggered epoll see the same event again until they drain the file.
+- Fix: wait queues on pipes, sockets and terminals (Linux `wait_queue_head_t`), registered by the scan; edge-triggered state per epoll interest.
+- Issue: none yet.
 
 ### `SCM_RIGHTS` handles one control message and has no test
 

@@ -111,14 +111,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Fix: snapshot the dirty nodes and the new superblock under the lock, write them with only a commit mutex held, and keep them in `dirty_nodes` until the superblock is written, so readers never read a node from disk before it is complete.
 - Issue: bz-67n.
 
-### The descriptor table lock is held across I/O
-
-- Where: `kernel/src/systemcalls/io.rs` `read_into_kernel_buffer`, `write_kernel_buffer`; `Process::file_descriptor_table` (`Arc<SpinLock<FileDescriptorTable>>`).
-- Limitation: `read` and `write` keep the table's spinlock while the descriptor does its I/O, which may sleep (a pipe, and since bz-3x0 a disk file).
-- Impact: in a multi-threaded process, a thread that touches the descriptor table while another sleeps in such a read or write spins with IRQs masked, and the whole single-CPU machine stops.
-- Fix: open file descriptions with their own offset and lock, taken out of the table before the I/O (Linux `struct file`).
-- Issue: bz-7fk.
-
 ### Checksums are not verified on read; item offsets may differ from Linux
 
 - Where: `kernel/src/fs/btrfs/tree.rs` `read_node`; `BtrfsItem::offset` in the kernel and `tools/mkfs_btrfs`.

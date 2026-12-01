@@ -86,7 +86,6 @@ dependencies = [
 name = "bzinit"
 version = "0.1.0"
 dependencies = [
- "bazzulto-concurrency",
  "bazzulto-io",
  "bazzulto-system",
 ]

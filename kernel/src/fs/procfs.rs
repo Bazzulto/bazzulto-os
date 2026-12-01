@@ -16,7 +16,8 @@ use alloc::string::String;
 
 pub struct ProcSnapshot {
     pub data: Vec<u8>,
-    pub position: usize,
+    /// Shared by every descriptor of this open file (`dup`, `fork`).
+    pub position: crate::fs::vfs::FileOffset,
 }
 
 /// Open a procfs path.
@@ -104,7 +105,7 @@ fn procfs_process_status(pid_index: u16) -> Option<ProcSnapshot> {
     }) };
 
     let data = content?;
-    Some(ProcSnapshot { data, position: 0 })
+    Some(ProcSnapshot { data, position: crate::fs::vfs::FileOffset::new(0) })
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +134,7 @@ fn procfs_process_maps(pid_index: u16) -> Option<ProcSnapshot> {
     }) };
 
     let data = content?;
-    Some(ProcSnapshot { data, position: 0 })
+    Some(ProcSnapshot { data, position: crate::fs::vfs::FileOffset::new(0) })
 }
 
 // ---------------------------------------------------------------------------
@@ -151,7 +152,7 @@ fn procfs_meminfo() -> Option<ProcSnapshot> {
         free_kb,
         free_kb,
     );
-    Some(ProcSnapshot { data: text.into_bytes(), position: 0 })
+    Some(ProcSnapshot { data: text.into_bytes(), position: crate::fs::vfs::FileOffset::new(0) })
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +163,7 @@ fn procfs_meminfo() -> Option<ProcSnapshot> {
 /// the `commit=` interval in seconds, superblock commits since mount, and
 /// whether changes are waiting in memory for the next commit.
 fn procfs_btrfs() -> Option<ProcSnapshot> {
-    Some(ProcSnapshot { data: crate::fs::btrfs::proc_status().into_bytes(), position: 0 })
+    Some(ProcSnapshot { data: crate::fs::btrfs::proc_status().into_bytes(), position: crate::fs::vfs::FileOffset::new(0) })
 }
 
 // ---------------------------------------------------------------------------
@@ -210,7 +211,7 @@ fn procfs_cpuinfo() -> Option<ProcSnapshot> {
             cpu_revision,
         ));
     }
-    Some(ProcSnapshot { data: text.into_bytes(), position: 0 })
+    Some(ProcSnapshot { data: text.into_bytes(), position: crate::fs::vfs::FileOffset::new(0) })
 }
 
 // ---------------------------------------------------------------------------
@@ -234,7 +235,7 @@ fn procfs_uptime() -> Option<ProcSnapshot> {
         seconds, centiseconds,
         seconds, centiseconds,
     );
-    Some(ProcSnapshot { data: text.into_bytes(), position: 0 })
+    Some(ProcSnapshot { data: text.into_bytes(), position: crate::fs::vfs::FileOffset::new(0) })
 }
 
 /// Kernel stack high-water marks: the boot stack, and the deepest use of any
@@ -258,7 +259,7 @@ fn procfs_kstack() -> Option<ProcSnapshot> {
         "boot_stack_used {}\nprocess_stack_used {}\nstack_size {}\n",
         boot, process, KERNEL_STACK_SIZE,
     );
-    Some(ProcSnapshot { data: text.into_bytes(), position: 0 })
+    Some(ProcSnapshot { data: text.into_bytes(), position: crate::fs::vfs::FileOffset::new(0) })
 }
 
 // ---------------------------------------------------------------------------
@@ -266,11 +267,11 @@ fn procfs_kstack() -> Option<ProcSnapshot> {
 // ---------------------------------------------------------------------------
 
 impl ProcSnapshot {
-    pub fn read(&mut self, buf: &mut [u8]) -> usize {
-        let available = self.data.len().saturating_sub(self.position);
-        let to_read = buf.len().min(available);
-        buf[..to_read].copy_from_slice(&self.data[self.position..self.position + to_read]);
-        self.position += to_read;
+    pub fn read(&self, buf: &mut [u8]) -> usize {
+        let position = (self.position.get() as usize).min(self.data.len());
+        let to_read = buf.len().min(self.data.len() - position);
+        buf[..to_read].copy_from_slice(&self.data[position..position + to_read]);
+        self.position.set((position + to_read) as u64);
         to_read
     }
 }

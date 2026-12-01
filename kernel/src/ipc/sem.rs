@@ -392,8 +392,8 @@ pub unsafe fn sys_sem_close(fd: i32) -> i64 {
     });
     let closed = match fd_table_arc {
         Some(arc) => {
-            let mut guard = arc.lock();
-            guard.close(fd_index)
+            let closed = arc.lock().close(fd_index);
+            closed.is_some()
         }
         None => false,
     };

@@ -509,6 +509,41 @@ pub unsafe fn tty_receive_char(byte: u8) {
             cooked_mode_process_byte(state, byte);
         }
     }
+    // A poller waiting for POLLIN on the terminal scans again.
+    crate::fs::poll::readiness_changed();
+}
+
+/// `poll` events of the terminal: readable once `read` would return at
+/// once, which in cooked (canonical) mode means a whole line is ready and
+/// in raw mode any byte (POSIX.1-2017 §11.1.5 "Canonical Mode Input
+/// Processing"); always writable. Serial input arrives by polling the
+/// UART, so bytes waiting there are processed here first, as `read` would.
+///
+/// # Safety
+/// Must be called with IRQs disabled.
+pub unsafe fn tty_poll_events() -> u32 {
+    let state = &mut *TTY.0.get();
+    while let Some(byte) = uart_receive_nonblocking() {
+        match state.mode {
+            TtyMode::Raw => {
+                if state.line_buffer_length < TTY_LINE_BUFFER_CAPACITY {
+                    state.line_buffer[state.line_buffer_length] = byte;
+                    state.line_buffer_length += 1;
+                    tty_echo_bytes(state, &[byte]);
+                }
+            }
+            TtyMode::Cooked => cooked_mode_process_byte(state, byte),
+        }
+    }
+    let readable = match state.mode {
+        TtyMode::Raw => state.line_buffer_length > 0,
+        TtyMode::Cooked => state.line_ready,
+    };
+    if readable {
+        crate::fs::poll::POLLIN | crate::fs::poll::POLLOUT
+    } else {
+        crate::fs::poll::POLLOUT
+    }
 }
 
 // ---------------------------------------------------------------------------

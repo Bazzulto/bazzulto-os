@@ -57,7 +57,7 @@ Each folder below has its own README with a "Start reading here" list.
 | [`loader`](kernel/src/loader/README.md) | ELF loading, `PT_INTERP` (dynamic linker), initial stack, `spawn_from_vfs`. |
 | [`sync`](kernel/src/sync/README.md) | Ticket spinlock; sleeping mutex for state held across disk I/O. |
 | [`smp`](kernel/src/smp/README.md) | Per-CPU data and secondary-core entry (`ap_entry`). |
-| [`fs`](kernel/src/fs/README.md) | VFS and mount table, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, epoll. |
+| [`fs`](kernel/src/fs/README.md) | VFS and mount table, open file descriptions, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, poll readiness, epoll. |
 | [`drivers`](kernel/src/drivers/README.md) | PL011 UART, framebuffer console, TTY, PTY, input. |
 | [`hal`](kernel/src/hal/README.md) | Device-independent front ends for disk, keyboard, timer, IRQ and UART. |
 | [`platform`](kernel/src/platform/README.md) | QEMU `virt` specifics: DTB parsing, GICv2/v3, generic timer, PL031 RTC, virtio-mmio. |

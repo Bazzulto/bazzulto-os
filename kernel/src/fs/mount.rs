@@ -10,6 +10,7 @@
 //   "/"      → Btrfs root volume (tmpfs until the disk is mounted)
 //   "/dev"   → devfs
 //   "/proc"  → procfs
+//   "/run"   → tmpfs (runtime sockets and state, empty at every boot)
 //   "/home/user" → second Btrfs volume
 //
 // Path resolution rules (`MountTable::walk_components`):
@@ -386,6 +387,14 @@ pub unsafe fn vfs_init() {
 
     // Mount the virtual procfs at "/proc".
     table.mount("/proc", super::procfs::ProcfsRootInode::new(), "", "procfs");
+
+    // The runtime directory: sockets, pipes and state that must not outlive
+    // the boot (FHS 3.0 §3.15 "/run": "cleared at the beginning of the boot
+    // process"; docs/specs/system-files-and-folders.md, "//ram:/run/").
+    // A tmpfs of its own, mounted like /dev, so it stays when the disk takes
+    // over "/" and is empty at every boot. Owned by root, mode 0755: only
+    // root creates entries in it; services make subdirectories as needed.
+    table.mount("/run", TmpfsDir::new_with_mode(0o040755), "", "tmpfs");
 
     // Seed entropy from CNTPCT_EL0 (available after Phase 3).
     let cntpct: u64;

@@ -31,6 +31,14 @@ What counts as debt, and how to add an item: [README](README.md).
 
 - Where: `kernel/src/drivers/tty.rs`.
 - Limitation: there is no `ISIG`, `ICRNL`, `ONLCR`, `VMIN`/`VTIME` or `c_cc`. The Ctrl-C, Ctrl-Z and Ctrl-\ signals and the `\r` conversion exist only in canonical mode. `stty` offers only `icanon`, `echo` and the window size for that reason.
-- Impact: raw-mode programs cannot keep Ctrl-C as a signal; the editor recognises a lone Esc only when the next key arrives (no `VTIME`, no `poll` on the TTY).
+- Impact: raw-mode programs cannot keep Ctrl-C as a signal; the editor recognises a lone Esc only when the next key arrives (no `VTIME`).
 - Fix: implement these flags in the line discipline (POSIX.1-2017 §11.2), then widen `stty`.
 - Issue: none yet (related: bz-8kt).
+
+### Serial input is polled, so `poll` on the terminal looks every tick
+
+- Where: `kernel/src/drivers/tty.rs` (`uart_receive_nonblocking`, `tty_poll_events`); `fs/poll.rs` `needs_periodic_scan`.
+- Limitation: the PL011 receive interrupt is not used: bytes typed on the serial port are found only when something reads the UART. A task in `poll`, `select` or `epoll_wait` on the terminal therefore wakes once per tick (10 ms) to look; keyboard input (virtio) wakes it at once.
+- Impact: up to 10 ms latency and a wake-up per tick while a program polls the terminal; cooked `read` of the terminal still spins with `wfi` in the same way.
+- Fix: enable the PL011 RX interrupt (UARTIMSC.RXIM, PL011 TRM DDI 0183 §3.3.10), feed bytes to `tty_receive_char` from the handler, and drop the periodic scan.
+- Issue: none yet.
