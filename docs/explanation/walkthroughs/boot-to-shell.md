@@ -43,7 +43,7 @@ sequenceDiagram
 Where: [`Makefile`](../../../Makefile) `QEMU_COMMON` and `QEMU_BOOT_ESP`.
 
 What happens:
-QEMU emulates the `virt` board with a Cortex-A72 CPU and 2 GiB of RAM, with `acpi=off`, so the firmware describes the machine with a devicetree (step 4b).
+QEMU emulates the `virt` board with a Cortex-A72 CPU and 2 GiB of RAM, with `acpi=off`, so the firmware describes the machine with a devicetree (step 4b). Without `acpi=off` the firmware gives ACPI tables instead and the kernel reads those; `make test-matrix` boots that way too, but QEMU then describes its virtio-mmio disks only in AML, so that boot stops at step 11 until virtio-pci (release 1.1 phase P6).
 `-bios` loads edk2, an open-source UEFI firmware (`edk2-aarch64-code.fd`).
 `-device ramfb` gives the firmware a simple framebuffer, which later becomes the kernel's screen.
 Three virtio block devices are attached: `disk.img` (the Btrfs root, label `BAZZULTO`), `disk2.img` (Btrfs, label `BZZUTHOME`) and the `esp/` directory, which QEMU exposes as a FAT disk (`fat:rw:esp`).
@@ -52,7 +52,7 @@ edk2 scans the disks, finds the EFI System Partition (ESP) and runs its default 
 Why it is done this way: booting through real UEFI firmware and a real bootloader keeps the boot assumptions the same as on hardware, unlike QEMU's `-kernel` shortcut.
 The disk order does not matter: the kernel finds the root volume by its Btrfs label (step 11).
 
-Note: the default run starts one CPU (`QEMU_SMP=1`); `make test-matrix` also boots with four CPUs, at EL2, with a GICv3 and without a framebuffer (see [`tests/README.md`](../../../tests/README.md)).
+Note: the default run starts one CPU (`QEMU_SMP=1`); `make test-matrix` also boots with four CPUs, at EL2, with a GICv3, without a framebuffer, and from ACPI (see [`tests/README.md`](../../../tests/README.md)).
 
 ## Step 2: Limine loads the kernel
 
@@ -100,13 +100,15 @@ The kernel prints the bootloader name, the HHDM offset, the usable memory and it
 
 ## Step 4b: Phase 1b, which machine is this?
 
-Where: `kernel_main` ("Phase 1b"); [`kernel/src/platform/mod.rs`](../../../kernel/src/platform/mod.rs) `discover`; [`kernel/src/firmware/devicetree/`](../../../kernel/src/firmware/devicetree/README.md).
+Where: `kernel_main` ("Phase 1b"); [`kernel/src/platform/mod.rs`](../../../kernel/src/platform/mod.rs) `discover`; [`kernel/src/firmware/acpi/`](../../../kernel/src/firmware/acpi/README.md) and [`kernel/src/firmware/devicetree/`](../../../kernel/src/firmware/devicetree/README.md).
 
 What happens:
-`kernel_main` passes `discover` two facts from Limine: whether an ACPI RSDP exists and where the devicetree blob is.
-ACPI comes first ([baseline §1](../../specs/arm-platform-baseline.md#1-discovery-where-every-value-comes-from)); until the ACPI reader of phase P3 exists, a machine described by ACPI is refused, which is why QEMU runs with `-machine virt,acpi=off`.
-`Fdt::from_address` checks the blob; `machine::describe` reads the CPUs, the GIC, the timer interrupts, the console UART (`/chosen` `stdout-path`), PSCI, an optional PL031 and every `virtio,mmio` node.
-`discover` refuses the machine, with a `[platform] refused: ...` or `[dt] refused: ...` line on the framebuffer, if the boot CPU is not in `/cpus`, there is no GIC, the timer the kernel needs has no interrupt, or `CNTFRQ_EL0` is 0.
+`kernel_main` passes `discover` what Limine gave: the ACPI RSDP if there is one, the devicetree blob if there is one, and the memory map.
+ACPI comes first ([baseline §1](../../specs/arm-platform-baseline.md#1-discovery-where-every-value-comes-from)), and the two are never mixed.
+With an RSDP, `acpi::machine::describe` follows the RSDP to the XSDT, checks every checksum, and reads the FADT (PSCI and its conduit), the MADT (CPUs, the GIC and its redistributors), the GTDT (timer interrupts) and the SPCR (console UART); it reads the tables through the HHDM, and only inside the ACPI regions of the memory map.
+Without one, `Fdt::from_address` checks the blob and `machine::describe` reads the CPUs, the GIC, the timer interrupts, the console UART (`/chosen` `stdout-path`), PSCI, an optional PL031 and every `virtio,mmio` node.
+Both produce the same values (`firmware/description.rs`), kept as one `Machine`.
+`discover` refuses the machine, with a `[platform] refused: ...`, `[acpi] refused: ...` or `[dt] refused: ...` line on the framebuffer, if a table or the blob is broken, the boot CPU is not listed, there is no GIC, the timer the kernel needs has no interrupt, or `CNTFRQ_EL0` is 0.
 
 Why it is done this way: nothing in the kernel knows a machine. And it must happen before step 5: Limine maps no device registers, so `memory_init` can map only the ones the description names.
 
@@ -140,21 +142,21 @@ sequenceDiagram
     participant E as exceptions_init
     Main->>Main: per_cpu_init(0), the boot CPU's TPIDR_EL1
     Main->>P: hal::platform::init(hhdm_offset, Limine boot time)
-    P->>G: the GIC the devicetree described (v2, or v3 with this PE's redistributor)
-    P->>T: enable the timer INTID from the devicetree, arm CNTV (EL1) or CNTHP (EL2)
+    P->>G: the GIC the firmware described (v2, or v3 with this PE's redistributor)
+    P->>T: enable the timer INTID from the GTDT or devicetree, arm CNTV (EL1) or CNTHP (EL2)
     P->>S: first PSCI call, through the described conduit
     P->>P: boot time to hal::clock, UART receive interrupt
-    P->>V: probe every virtio,mmio window
+    P->>V: probe every virtio,mmio window (devicetree only)
     P->>E: VBAR_EL1 = exception_vectors, unmask IRQs
 ```
 
 What happens:
-`platform::init` works only from the machine description that step 4b (`discover`) read from the devicetree.
-It brings up the Generic Interrupt Controller (GIC) the devicetree names: a GICv2 at its distributor and CPU interface, or a GICv3, whose redistributor for this CPU it finds by matching `GICR_TYPER` against `MPIDR_EL1`.
-It registers the timer's handler (`hal::irq::set_handler`) for the timer interrupt the devicetree gives and enables it with its trigger, then `timer::init` arms the EL1 virtual timer, or the EL2 physical timer when the kernel runs at EL2.
-It asks the firmware's PSCI its version (the first PSCI call, through the `/psci` `method`).
+`platform::init` works only from the machine description that step 4b (`discover`) read from the ACPI tables or the devicetree; it first logs it (`Machine (ACPI, ...)` or `Machine (devicetree)`, then the GIC, timer, console and PSCI lines).
+It brings up the Generic Interrupt Controller (GIC) the firmware names: a GICv2 at its distributor and CPU interface, or a GICv3, whose redistributor for this CPU it finds by matching `GICR_TYPER` against `MPIDR_EL1` (in the MADT's GICR ranges, at each GICC's GICR address, or in the devicetree's regions).
+It registers the timer's handler (`hal::irq::set_handler`) for the timer interrupt the firmware gives and enables it with its trigger, then `timer::init` arms the EL1 virtual timer, or the EL2 physical timer when the kernel runs at EL2.
+It asks the firmware's PSCI its version (the first PSCI call, through the FADT's or `/psci`'s conduit).
 The wall-clock time at boot comes from Limine's "Date at Boot" (the firmware read the RTC); `hal::clock::set_boot_time` keeps it and copies it into the vDSO data page (`vdso_set_boot_rtc_seconds`) so `clock_gettime` can run in user space without a syscall.
-It registers the console UART's receive handler for the INTID the devicetree gives and enables that interrupt, and probes every `virtio,mmio` window so the disk and keyboard can be found in step 9.
+It registers the console UART's receive handler for the INTID the firmware gives and enables that interrupt, and probes every `virtio,mmio` window of the devicetree so the disk and keyboard can be found in step 9 (under ACPI there are none: QEMU lists them only in AML, which Bazzulto does not interpret).
 From now on every interrupt goes through `hal::irq::dispatch`, which calls the handler registered for its INTID.
 Last, `exceptions_init` writes the vector table address to VBAR_EL1 and clears the IRQ mask (`msr daifclr, #2`).
 
@@ -223,6 +225,7 @@ A Btrfs partition becomes `/` when its label matches `root=`; when `root=` is a 
 With the shipped `limine.conf` (`root=UUID=BA27-0001`), that fallback is what selects `disk.img`.
 A second pass mounts the first other Btrfs volume (`disk2.img`, `BZZUTHOME`) at `/home/user`.
 FAT32 partitions that are not root, such as the ESP, are left for `bzinit`.
+When no partition becomes `/` (no disk, or none with the volume), the kernel stops with `[storage] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller` ([baseline §11](../../specs/arm-platform-baseline.md#11-storage)) on the UART and the screen; under ACPI on QEMU this is where the boot ends.
 
 Why it is done this way: Btrfs is the root filesystem from v1.0 on; FAT32 root support is kept for older disk images (`make disk-fat32`).
 
@@ -339,6 +342,7 @@ It also collects the Shift-PgUp / Shift-PgDn keys from the terminal and moves th
 When no data arrives, it blinks the cursor.
 
 If no font is found, it stays resident without drawing (`render_loop_no_font`).
+If the machine has no framebuffer, or one in a format it cannot draw, it prints why and exits with status 69 (`EX_UNAVAILABLE`); `bzinit` then marks it `failed` instead of restarting it, and the console is the UART alone.
 
 ## Step 18: permissiond registers
 

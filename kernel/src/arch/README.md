@@ -72,13 +72,13 @@ flowchart LR
     HAL["hal::irq, hal::timer, hal::clock, hal::power, hal::platform"] --> GIC["arm64/gic: init, enable_interrupt, acknowledge, end_of_interrupt"]
     HAL --> TIMER["arm64/timer: init, handle_interrupt, current_tick"]
     HAL --> PSCI["arm64/psci: version, system_off, system_reset"]
-    BOARD["platform::init"] -->|"InterruptController from the devicetree"| GIC
+    BOARD["platform::init"] -->|"gic::Controller from the MADT or the devicetree"| GIC
     BOARD -->|"EL2 or EL1"| TIMER
 ```
 
-- **GIC** (`arm64/gic/`): `gic::init` takes the controller the devicetree described (GICv2 distributor and CPU interface, or GICv3 distributor and redistributor regions) and keeps the one active controller in an `enum` (`ActiveGic`), so callers never see `GicV2` or `GicV3` (GIC IHI 0048B, IHI 0069). The GICv2 routes SPIs to the CPU interface bit its own banked `GICD_ITARGETSR0` reports. The GICv3 finds the boot PE's redistributor by matching `GICR_TYPER.Affinity_Value` with `MPIDR_EL1` over every region (stopping at `GICR_TYPER.Last`), checks `GICD_PIDR2.ArchRev`, and uses affinity routing (`ARE_NS`, `GICD_IROUTER`) with every interrupt in Non-secure Group 1. Both program edge or level (`GICD_ICFGR`, `GICR_ICFGR1`) as the devicetree says.
-- **Generic Timer** (`arm64/timer.rs`): reads `CNTFRQ_EL0`, arms the EL1 virtual timer (CNTV, at EL1) or the EL2 physical timer (CNTHP, at EL2, through the `CNTP_*` names) every `TICK_INTERVAL_MS` (10 ms) and counts ticks (`current_tick`); `handle_interrupt` is registered with `hal::irq::set_handler` for the INTID the devicetree gives (ARM ARM DDI 0487 chapter D11; baseline §6).
-- **PSCI** (`arm64/psci.rs`): `PSCI_VERSION`, `SYSTEM_OFF` and `SYSTEM_RESET` through the HVC or SMC conduit the devicetree names (Arm DEN0022).
+- **GIC** (`arm64/gic/`): `gic::init` takes the controller the firmware described as a `gic::Controller`, which names no firmware (GICv2 distributor and CPU interface, or GICv3 distributor and redistributor regions: MADT GICR discovery ranges, one region per GICC `GICR Base Address`, or devicetree `reg` entries) and keeps the one active controller in an `enum` (`ActiveGic`), so callers never see `GicV2` or `GicV3` (GIC IHI 0048B, IHI 0069). The GICv2 routes SPIs to the CPU interface bit its own banked `GICD_ITARGETSR0` reports. The GICv3 finds the boot PE's redistributor by matching `GICR_TYPER.Affinity_Value` with `MPIDR_EL1` over every region (stopping at `GICR_TYPER.Last`), checks `GICD_PIDR2.ArchRev`, and uses affinity routing (`ARE_NS`, `GICD_IROUTER`) with every interrupt in Non-secure Group 1. Both program edge or level (`GICD_ICFGR`, `GICR_ICFGR1`) as the firmware says.
+- **Generic Timer** (`arm64/timer.rs`): reads `CNTFRQ_EL0`, arms the EL1 virtual timer (CNTV, at EL1) or the EL2 physical timer (CNTHP, at EL2, through the `CNTP_*` names) every `TICK_INTERVAL_MS` (10 ms) and counts ticks (`current_tick`); `handle_interrupt` is registered with `hal::irq::set_handler` for the INTID the GTDT or the devicetree gives (ARM ARM DDI 0487 chapter D11; baseline §6).
+- **PSCI** (`arm64/psci.rs`): `PSCI_VERSION`, `SYSTEM_OFF` and `SYSTEM_RESET` through the HVC or SMC conduit the FADT `ARM_BOOT_ARCH` or the devicetree `/psci` names (Arm DEN0022).
 - **CPU facts** (`arm64/cpu.rs`): the exception level (`CurrentEL`) and the boot PE's affinity (`MPIDR_EL1`).
 
 ## Contracts
@@ -115,6 +115,6 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 
 - Limitation: a user SIGSEGV, SIGBUS, SIGILL, SIGTRAP or SIGSYS from a fault always kills the process; it never runs a handler the process installed (bz-23t).
 - Limitation: the kernel is not preemptible. An IRQ taken at EL1 never switches process; only an IRQ taken at EL0 or a blocking system call does.
-- Limitation: only the boot CPU's GIC interface is set up (secondary cores stay off until SMP, roadmap v1.3), and LPIs and the ITS are not supported (P3, P5).
+- Limitation: only the boot CPU's GIC interface is set up (secondary cores stay off until SMP, roadmap v1.3), and LPIs and the ITS are not supported yet (P5).
 - Limitation: a kernel fault (`exception_handler_sync_el1` on anything but a recoverable user page or a user copy) prints the frame and halts the whole machine.
 - Open bug: an EL1 data abort inside `__exception_sync_el0` was seen once and looks like a kernel stack overflow while saving FP state (bz-r61).

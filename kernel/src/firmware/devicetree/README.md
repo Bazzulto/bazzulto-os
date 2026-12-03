@@ -2,6 +2,7 @@
 
 How the kernel learns the machine when the firmware describes it with a devicetree (the Arm EBBR recipe, EBBR §2.4).
 Limine passes the flattened devicetree blob (DTB) it got from UEFI (Limine PROTOCOL.md "Device Tree Blob Feature"); this folder reads it and answers the questions booting needs: how many CPUs, which interrupt controller and where, which interrupts the Generic Timer raises, which UART is the console, how to call PSCI, whether there is a PL031 clock, and where the virtio-mmio devices are.
+The answers are the values in [`../description.rs`](../description.rs), which the [ACPI reader](../acpi/README.md) produces too, so nothing after discovery knows which of the two described the machine.
 It does not program any device: `kernel/src/platform/` takes the answers and brings the hardware up, and `docs/specs/arm-platform-baseline.md` says which answers are required and how a machine without them is refused.
 
 Nothing here allocates, because the kernel needs the device addresses before its heap exists (it must map the registers first), and nothing here uses more than `core`, so the same files are compiled and tested on the host.
@@ -53,7 +54,7 @@ Sources: the Devicetree Specification v0.4 (DTSpec) and the Linux devicetree bin
 |---|---|
 | `mod.rs` | Module list. |
 | `fdt.rs` | The blob: header checks (`FdtError`), `Node`, properties, paths, aliases, phandles, parents. |
-| `machine.rs` | `describe` and `MachineDescription`: CPUs, GIC, timer, console, PSCI, RTC, virtio-mmio; `translate`, `regions`, `interrupt`. |
+| `machine.rs` | `describe` and `MachineDescription`: CPUs, GIC, timer, console, PSCI, RTC, virtio-mmio; `translate`, `regions`, `interrupt`. Re-exports the shared values of `../description.rs` (`Region`, `Interrupt`, `Trigger`, `TimerInterrupts`, `UartKind`, `ConsoleUart`, `PsciConduit`). |
 
 ## Limitations
 
