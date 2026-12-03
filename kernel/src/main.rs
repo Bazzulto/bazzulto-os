@@ -1,7 +1,8 @@
 //! Bazzulto OS — Rust kernel entry point
 //!
 //! This is the Rust rewrite of the Bazzulto AArch64 kernel.
-//! Boot path: QEMU virt → UEFI → Limine → _start (start.S) → kernel_main (here)
+//! Boot path: UEFI firmware → Limine (base revision 6) → _start (start.S) → kernel_main (here).
+//! The machine is learnt from the firmware's devicetree (`platform::discover`).
 
 #![no_std]
 #![no_main]
@@ -123,6 +124,22 @@ static mut DEVICE_TREE_BLOB_REQUEST: limine::DeviceTreeBlobRequest =
         revision: 0,
         response: core::ptr::null_mut(),
     };
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut RSDP_REQUEST: limine::RsdpRequest = limine::RsdpRequest {
+    id: limine::RSDP_REQUEST_ID,
+    revision: 0,
+    response: core::ptr::null_mut(),
+};
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut DATE_AT_BOOT_REQUEST: limine::DateAtBootRequest = limine::DateAtBootRequest {
+    id: limine::DATE_AT_BOOT_REQUEST_ID,
+    revision: 0,
+    response: core::ptr::null_mut(),
+};
 
 #[used]
 #[link_section = ".limine_requests"]
@@ -424,6 +441,28 @@ pub extern "C" fn kernel_main() -> ! {
     console::println("Phase 1 complete — framebuffer operational.");
 
     // -----------------------------------------------------------------------
+    // Phase 1b: what machine is this?
+    //
+    // The firmware's description of the machine (ACPI or a devicetree,
+    // docs/specs/arm-platform-baseline.md §1) says where every device is.
+    // It must be read now: memory_init maps the device registers it names,
+    // and nothing else can be reached before that. A machine the baseline
+    // does not accept is refused here, on the framebuffer.
+    // -----------------------------------------------------------------------
+    unsafe {
+        let acpi_present = !RSDP_REQUEST.response.is_null();
+        // The DTB pointer is an HHDM address in bootloader-reclaimable
+        // memory (Limine "Device Tree Blob Feature"); no response, no DTB.
+        let devicetree = if DEVICE_TREE_BLOB_REQUEST.response.is_null() {
+            None
+        } else {
+            let address = (*DEVICE_TREE_BLOB_REQUEST.response).address;
+            if address.is_null() { None } else { Some(address as *const u8) }
+        };
+        hal::platform::discover(acpi_present, devicetree);
+    }
+
+    // -----------------------------------------------------------------------
     // Phase 2: memory subsystem
     // -----------------------------------------------------------------------
 
@@ -474,7 +513,8 @@ pub extern "C" fn kernel_main() -> ! {
 
     // The kernel page table maps the device registers now, so the serial
     // console can start.
-    hal::uart::init(hhdm_offset);
+    // SAFETY: once, after discovery and after memory_init mapped the UART.
+    unsafe { hal::uart::init(hhdm_offset) };
     uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
     uart::puts("Phase 2 complete.\r\n");
     {
@@ -493,32 +533,6 @@ pub extern "C" fn kernel_main() -> ! {
     // Phase 3: exceptions + GIC + timer
     // -----------------------------------------------------------------------
 
-    // Retrieve the DTB physical address from the Limine response (if provided).
-    // Limine maps the DTB into its own address space; we pass the virtual address
-    // directly since Limine runs in the same HHDM-mapped address space as the kernel.
-    // The address is treated as a physical address for the HHDM-offset calculation
-    // inside platform_init.  If Limine did not provide a DTB, pass 0.
-    let dtb_phys_addr: u64 = unsafe {
-        if !DEVICE_TREE_BLOB_REQUEST.response.is_null() {
-            let resp = &*DEVICE_TREE_BLOB_REQUEST.response;
-            if !resp.address.is_null() {
-                // The DTB address provided by Limine is a virtual address within the
-                // HHDM.  Convert back to physical by subtracting hhdm_offset.
-                let virt_addr = resp.address as u64;
-                if virt_addr >= hhdm_offset {
-                    virt_addr - hhdm_offset
-                } else {
-                    // Address is not in HHDM — use as-is (may be identity-mapped).
-                    virt_addr
-                }
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    };
-
     unsafe {
         // The boot CPU's per-CPU block first: `platform_init` unmasks IRQs,
         // and the first timer tick reads it (`smp::current_cpu`). Set any
@@ -526,7 +540,13 @@ pub extern "C" fn kernel_main() -> ! {
         // panics; it did, on a host slow enough to let 10 ms pass. The boot
         // CPU is always cpu_id 0 (Phase 3.5).
         smp::per_cpu_init(0);
-        hal::platform::init(hhdm_offset, dtb_phys_addr);
+        // The bootloader's boot time (Limine "Date at Boot Feature"), if any.
+        let boot_time = if DATE_AT_BOOT_REQUEST.response.is_null() {
+            None
+        } else {
+            Some((*DATE_AT_BOOT_REQUEST.response).timestamp)
+        };
+        hal::platform::init(hhdm_offset, boot_time);
     }
 
     {

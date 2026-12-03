@@ -15,6 +15,10 @@ pub enum Conduit {
     Smc,
 }
 
+/// PSCI_VERSION, SMC32 function ID (DEN0022E §5.1.1): returns the major
+/// version in bits [30:16] and the minor in bits [15:0].
+const PSCI_VERSION: u64 = 0x8400_0000;
+
 /// SYSTEM_OFF, SMC32 function ID (DEN0022D §5.15).
 const PSCI_SYSTEM_OFF: u64 = 0x8400_0008;
 
@@ -27,6 +31,27 @@ unsafe fn call_no_return(conduit: Conduit, function_id: u64) -> ! {
         Conduit::Hvc => asm!("hvc #0", in("x0") function_id, options(nostack, noreturn)),
         Conduit::Smc => asm!("smc #0", in("x0") function_id, options(nostack, noreturn)),
     }
+}
+
+/// Ask the firmware which PSCI version it implements, as (major, minor).
+/// The first call the kernel makes (baseline §9). Under SMCCC (Arm DEN0028)
+/// a call clobbers x0-x17 at most; x0 holds the result.
+///
+/// # Safety
+/// `conduit` must be the one the firmware described.
+pub unsafe fn version(conduit: Conduit) -> (u32, u32) {
+    let result: u64;
+    match conduit {
+        Conduit::Hvc => asm!("hvc #0", inout("x0") PSCI_VERSION => result,
+            out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+            out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _,
+            out("x14") _, out("x15") _, out("x16") _, out("x17") _, options(nostack)),
+        Conduit::Smc => asm!("smc #0", inout("x0") PSCI_VERSION => result,
+            out("x1") _, out("x2") _, out("x3") _, out("x4") _, out("x5") _, out("x6") _, out("x7") _,
+            out("x8") _, out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _,
+            out("x14") _, out("x15") _, out("x16") _, out("x17") _, options(nostack)),
+    }
+    (((result >> 16) & 0x7FFF) as u32, (result & 0xFFFF) as u32)
 }
 
 /// Power the machine off.

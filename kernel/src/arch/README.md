@@ -6,14 +6,16 @@ New to the code base? Read [ARCHITECTURE.md](../../../ARCHITECTURE.md) first, an
 
 ## Start reading here
 
-1. `arm64/boot/start.S` `_start`: the kernel's first instruction after Limine hands over. It selects `SP_EL1`, sets up the 64 KiB boot stack, paints it, and calls `kernel_main` (in `kernel/src/main.rs`).
+1. `arm64/boot/start.S` `_start`: the kernel's first instruction after Limine hands over. It selects `SP_EL1` (`SP_EL2` at EL2), enables FP/SIMD (`CPACR_EL1.FPEN`), sets up the 64 KiB boot stack, paints it, and calls `kernel_main` (in `kernel/src/main.rs`).
 2. `arm64/exceptions/vectors.S` `exception_vectors`: the vector table. Read the table first, then the stubs `__exception_sync_el0` and `__exception_irq_el0` below it.
 3. `arm64/exceptions/mod.rs` `ExceptionFrame`: the 288-byte record of the interrupted CPU state. Every handler receives a pointer to it in `x0`.
 4. `arm64/exceptions/mod.rs` `exception_handler_sync_el0`: where a system call (`svc`) or a user page fault is classified and sent on.
 
 ## How an exception enters and leaves
 
-The CPU jumps to `VBAR_EL1 + offset`, where the offset depends on where the exception came from and what kind it is (ARM ARM DDI 0487 §D1.10.2). `exceptions_init` writes `VBAR_EL1`; `platform::qemu_virt::platform_init` (reached through `hal::platform::init`) calls it after the GIC is ready.
+The CPU jumps to `VBAR_EL1 + offset`, where the offset depends on where the exception came from and what kind it is (ARM ARM DDI 0487 §D1.10.2). `exceptions_init` writes `VBAR_EL1`; `platform::init` (reached through `hal::platform::init`) calls it after the GIC is ready.
+
+**At EL2.** Limine base revision 6 enters the kernel at EL2 with VHE (`HCR_EL2.{E2H,TGE}` = 1) when the firmware ran at EL2 and the CPU has FEAT_VHE. Then every `*_EL1` name the kernel uses (`VBAR_EL1`, `ELR_EL1`, `SPSR_EL1`, `ESR_EL1`, `FAR_EL1`, `SCTLR_EL1`, `TCR_EL1`, `TTBR0/1_EL1`, `MAIR_EL1`, `CPACR_EL1`, `CNTKCTL_EL1`, `TPIDR_EL1`) reaches the EL2 register, exceptions from EL0 are taken to EL2 through the same table, the "EL1" rows below mean "the kernel's level", and the `TLBI ...E1` and `AT S1E1W` instructions act on the EL2&0 translation regime (ARM ARM DDI 0487 §D5.6, "Virtualization Host Extensions"). Only three things differ, each asking `arm64::cpu::kernel_runs_at_el2`: the timer (CNTHP instead of CNTV), the GICv3 system register enable (`ICC_SRE_EL2`), and PSCI (an HVC from EL2 would trap to the kernel itself).
 
 | Offset from `VBAR_EL1` | Taken from | Kind | Stub in `vectors.S` | Rust handler |
 |---|---|---|---|---|
@@ -58,25 +60,26 @@ top of KernelStack ────────────────────�
 
 ## Who calls it, and what it calls
 
-- Called by: the CPU (exceptions), Limine (`_start`), `platform_init` (`exceptions_init`), `Scheduler::fork` (uses `fork_child_resume` as the child's first return address).
+- Called by: the CPU (exceptions), Limine (`_start`), `platform::init` (`exceptions_init`, `gic::init`, `timer::init`, `psci::version`), `hal` (the rest), `Scheduler::fork` (uses `fork_child_resume` as the child's first return address).
 - Calls: `systemcalls::dispatch`, `systemcalls::deliver_pending_signals`, `systemcalls::kill_current_process`, `memory::handle_page_fault`, `hal::irq::dispatch`, `hal::timer::current_tick`, `scheduler::with_scheduler`, `vdso::svc_is_from_vdso`, and `drivers::uart` for fault reports.
 
 ## Arm-architected drivers
 
-These drivers implement hardware whose programming model the Arm architecture publishes, the same on every Arm BSA system (DEN0094). They know no address and no interrupt number: the platform layer passes those in, and the rest of the kernel reaches them only through [`hal`](../hal/README.md).
+These drivers implement hardware whose programming model the Arm architecture publishes, the same on every Arm BSA system (DEN0094). They know no address and no interrupt number: the platform layer passes in what the firmware described, and the rest of the kernel reaches them only through [`hal`](../hal/README.md).
 
 ```mermaid
 flowchart LR
     HAL["hal::irq, hal::timer, hal::clock, hal::power, hal::platform"] --> GIC["arm64/gic: init, enable_interrupt, acknowledge, end_of_interrupt"]
     HAL --> TIMER["arm64/timer: init, handle_interrupt, current_tick"]
-    HAL --> PSCI["arm64/psci: system_off, system_reset"]
-    BOARD["platform::qemu_virt::platform_init"] -->|"version, frame addresses"| GIC
-    BOARD --> TIMER
+    HAL --> PSCI["arm64/psci: version, system_off, system_reset"]
+    BOARD["platform::init"] -->|"InterruptController from the devicetree"| GIC
+    BOARD -->|"EL2 or EL1"| TIMER
 ```
 
-- **GIC** (`arm64/gic/`): `gic::init` takes the version (2 or 3) and the physical bases of the distributor, CPU interface and redistributor, and keeps the one active controller in an `enum` (`ActiveGic`), so callers never see `GicV2` or `GicV3` (GIC IHI 0048B, IHI 0069).
-- **Generic Timer** (`arm64/timer.rs`): reads `CNTFRQ_EL0`, arms the EL1 physical timer every `TICK_INTERVAL_MS` (10 ms) and counts ticks (`current_tick`); `handle_interrupt` is registered with `hal::irq::set_handler` for the timer's INTID (ARM ARM DDI 0487 chapter D11).
-- **PSCI** (`arm64/psci.rs`): `SYSTEM_OFF` and `SYSTEM_RESET` through the HVC or SMC conduit the caller names (Arm DEN0022D).
+- **GIC** (`arm64/gic/`): `gic::init` takes the controller the devicetree described (GICv2 distributor and CPU interface, or GICv3 distributor and redistributor regions) and keeps the one active controller in an `enum` (`ActiveGic`), so callers never see `GicV2` or `GicV3` (GIC IHI 0048B, IHI 0069). The GICv2 routes SPIs to the CPU interface bit its own banked `GICD_ITARGETSR0` reports. The GICv3 finds the boot PE's redistributor by matching `GICR_TYPER.Affinity_Value` with `MPIDR_EL1` over every region (stopping at `GICR_TYPER.Last`), checks `GICD_PIDR2.ArchRev`, and uses affinity routing (`ARE_NS`, `GICD_IROUTER`) with every interrupt in Non-secure Group 1. Both program edge or level (`GICD_ICFGR`, `GICR_ICFGR1`) as the devicetree says.
+- **Generic Timer** (`arm64/timer.rs`): reads `CNTFRQ_EL0`, arms the EL1 virtual timer (CNTV, at EL1) or the EL2 physical timer (CNTHP, at EL2, through the `CNTP_*` names) every `TICK_INTERVAL_MS` (10 ms) and counts ticks (`current_tick`); `handle_interrupt` is registered with `hal::irq::set_handler` for the INTID the devicetree gives (ARM ARM DDI 0487 chapter D11; baseline §6).
+- **PSCI** (`arm64/psci.rs`): `PSCI_VERSION`, `SYSTEM_OFF` and `SYSTEM_RESET` through the HVC or SMC conduit the devicetree names (Arm DEN0022).
+- **CPU facts** (`arm64/cpu.rs`): the exception level (`CurrentEL`) and the boot PE's affinity (`MPIDR_EL1`).
 
 ## Contracts
 
@@ -88,19 +91,20 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 - **Kernel faults on user pages.** `exception_handler_sync_el1` serves a fault on a user address only when the scheduler lock is not held (`scheduler_lock_is_held`), because the fault handler itself takes that lock. A fault it cannot serve is redirected only if `ELR_EL1` is one of the two access instructions in `user_access.rs` (`redirect_faulting_user_access`, an exception table with two entries): the copy returns the bytes left and the system call returns `EFAULT`. Those instructions are `LDTRB`/`STTRB`, checked with EL0 permissions. Any other faulting kernel instruction halts, so user memory is touched only through the `systemcalls` copy helpers, and never inside `with_scheduler`.
 - **IRQs are masked on entry** (the CPU sets `PSTATE.I`). The restore macros mask them again before writing `ELR_EL1` and `SPSR_EL1`, because a handler may have unmasked them and a nested IRQ would overwrite those registers.
 - **Kernel stack overflow.** Before pushing anything at EL1, `check_kernel_stack` probes the stack with `AT S1E1W`. If the guard page is hit, it switches to a per-CPU emergency stack (`KERNEL_STACK_OVERFLOW_STACKS`) and reports through `exception_handler_kernel_stack_overflow`, instead of faulting again on every push. It borrows `TPIDRRO_EL0` as a scratch register; Bazzulto userspace never reads it.
-- **Limine boot state.** `start.S` relies on the Limine protocol: EL1, MMU on, HHDM mapped, interrupts masked. It sets `SPSel` because exception entry at EL1 always uses `SP_EL1` (ARM ARM §D1.10.1).
+- **Limine boot state.** `start.S` relies on Limine base revision 6: EL1 or EL2 with VHE, MMU on, HHDM mapped for RAM only, interrupts masked, `PSTATE.SPSel` 0, FP/SIMD trapped. It sets `SPSel` because exception entry always uses the current level's stack pointer (ARM ARM §D1.10.1) and sets `CPACR_EL1.FPEN` before any Rust code, because the compiler may emit FP/SIMD instructions anywhere.
 
 ## Files
 
 | File | Role |
 |---|---|
 | [`mod.rs`](mod.rs) | Declares `arm64`. |
-| [`arm64/mod.rs`](arm64/mod.rs) | Declares `boot`, `exceptions`, `gic`, `psci`, `timer` and `user_access`. |
+| [`arm64/mod.rs`](arm64/mod.rs) | Declares `boot`, `cpu`, `exceptions`, `gic`, `psci`, `timer` and `user_access`. |
+| [`arm64/cpu.rs`](arm64/cpu.rs) | `current_exception_level`, `kernel_runs_at_el2`, `affinity`. |
 | [`arm64/gic/mod.rs`](arm64/gic/mod.rs) | The active GIC (`ActiveGic`), `init`, `enable_interrupt`, `acknowledge`, `end_of_interrupt`, `INTID_SPURIOUS`. |
 | [`arm64/gic/gicv2.rs`](arm64/gic/gicv2.rs) | GICv2 distributor and CPU interface (IHI 0048B). |
 | [`arm64/gic/gicv3.rs`](arm64/gic/gicv3.rs) | GICv3 distributor and redistributor; CPU interface through `ICC_*_EL1` (IHI 0069). |
-| [`arm64/timer.rs`](arm64/timer.rs) | EL1 physical timer, `current_tick`, `TICK_INTERVAL_MS`, counter reads. |
-| [`arm64/psci.rs`](arm64/psci.rs) | PSCI `system_off`, `system_reset`, `Conduit`. |
+| [`arm64/timer.rs`](arm64/timer.rs) | The tick timer (CNTV at EL1, CNTHP at EL2), `current_tick`, `TICK_INTERVAL_MS`, counter reads. |
+| [`arm64/psci.rs`](arm64/psci.rs) | PSCI `version`, `system_off`, `system_reset`, `Conduit`. |
 | [`arm64/boot/start.S`](arm64/boot/start.S) | `_start`, the boot stack (`stack_bottom`..`stack_top`) and its guard page `boot_stack_guard`. |
 | [`arm64/boot/mod.rs`](arm64/boot/mod.rs) | Notes that `start.S` is assembled by `build.rs` and placed first in `.text`. |
 | [`arm64/exceptions/vectors.S`](arm64/exceptions/vectors.S) | Vector table, save/restore macros, `check_kernel_stack`, `kernel_stack_overflow`, `fork_child_resume`. |
@@ -111,7 +115,6 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 
 - Limitation: a user SIGSEGV, SIGBUS, SIGILL, SIGTRAP or SIGSYS from a fault always kills the process; it never runs a handler the process installed (bz-23t).
 - Limitation: the kernel is not preemptible. An IRQ taken at EL1 never switches process; only an IRQ taken at EL0 or a blocking system call does.
-- Limitation: the timer uses the EL1 physical timer (`CNTP_*`); the baseline asks for the virtual timer at EL1 and the EL2 physical timer at EL2 (P2, bz-i35.2).
 - Limitation: only the boot CPU's GIC interface is set up (secondary cores stay off until SMP, roadmap v1.3), and LPIs and the ITS are not supported (P3, P5).
 - Limitation: a kernel fault (`exception_handler_sync_el1` on anything but a recoverable user page or a user copy) prints the frame and halts the whole machine.
 - Open bug: an EL1 data abort inside `__exception_sync_el0` was seen once and looks like a kernel stack overflow while saving FP state (bz-r61).

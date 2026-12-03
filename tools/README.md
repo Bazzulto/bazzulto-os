@@ -84,7 +84,7 @@ Every timestamp is the build time.
 | `mkfs_btrfs/Cargo.toml` | Depends on `crc32c` and `uuid` (random filesystem and device UUIDs). |
 | `mkfatimg/src/main.rs` | FAT32 image writer: `create_image`, `install_file`, `install_tree`, `ensure_dir`. |
 | `mkfatimg/Cargo.toml` | Depends on `fatfs`. |
-| `check_hardware_boundary.py` | Not an image tool: the hardware boundary check `make test` runs first (`make check-hardware-boundary`). It fails when kernel code outside `kernel/src/platform/` names `qemu_virt` (outside `hal/` too), holds a QEMU `virt` device address, or sets an INTID constant to a literal. Its docstring lists the rules. |
+| `check_hardware_boundary.py` | Not an image tool: the hardware boundary check `make test` runs first (`make check-hardware-boundary`). It fails when any file under `kernel/src/` names a board module (`qemu_virt`), holds a QEMU `virt` device address, or sets an INTID constant to a literal: since release 1.1 phase P2 every such value is read from the firmware. Its docstring lists the rules. |
 | `hardware_boundary_allowlist.txt` | Accepted exceptions to that check, `<path> <literal> <reason>`; a stale entry fails the check, so the list only shrinks. |
 
 ## Limitations

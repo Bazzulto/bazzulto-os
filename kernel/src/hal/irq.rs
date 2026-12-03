@@ -5,8 +5,8 @@
 // exception calls `dispatch`, which asks the interrupt controller which
 // INTID fired, calls that INTID's handler and signals the end of the
 // interrupt. Nothing here knows which device sits on which INTID: the
-// driver that found the device (from the firmware description or, until
-// P2, from a board constant in `platform/`) says so when it registers.
+// driver that found the device (from the firmware description) says so
+// when it registers.
 //
 // ```mermaid
 // sequenceDiagram
@@ -27,6 +27,7 @@ use core::cell::UnsafeCell;
 
 use crate::arch::arm64::gic::{self, InterruptPriority, INTID_SPURIOUS};
 use crate::drivers::uart;
+pub use crate::firmware::devicetree::machine::Interrupt;
 
 /// A handler takes the `argument` given at registration, so one function
 /// can serve several devices (virtio-blk passes its disk index).
@@ -62,13 +63,14 @@ pub fn set_handler(intid: u32, handler: InterruptHandler, argument: usize) {
     unsafe { (*HANDLERS.0.get())[intid as usize] = Some(RegisteredHandler { handler, argument }) };
 }
 
-/// Enable device interrupt `intid` in the interrupt controller, at the
-/// priority every peripheral shares.
+/// Enable a device interrupt in the interrupt controller, at the priority
+/// every peripheral shares, edge- or level-triggered as the firmware
+/// described it.
 ///
 /// # Safety
 /// Must be called after `hal::platform::init` brought up the controller.
-pub unsafe fn enable(intid: u32) {
-    gic::enable_interrupt(intid, InterruptPriority::Peripheral);
+pub unsafe fn enable(interrupt: Interrupt) {
+    gic::enable_interrupt(interrupt.intid, InterruptPriority::Peripheral, interrupt.trigger);
 }
 
 /// Handle one pending interrupt: acknowledge, call its handler, end it.

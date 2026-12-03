@@ -1,9 +1,9 @@
-// platform/qemu_virt/virtio_blk.rs — VirtIO block device driver.
+// drivers/virtio/block.rs - VirtIO block device driver.
 //
 // Uses virtio-mmio legacy (v1) transport with a single requestq (queue 0).
 // Each read or write is a 3-descriptor chain: header → data → status; a
 // cache flush is header → status. One request is in flight per disk at a
-// time: the disk's `DEVICE_LOCKS` mutex is held from submission to
+// time: the disk's `Disk::request_slot` mutex is held from submission to
 // completion, because the chain and the DMA bounce page are per disk.
 //
 // I/O is synchronous for the caller but not for the CPU. How the caller
@@ -19,12 +19,18 @@
 //
 // Reference: virtio spec 1.1 §5.2, §4.2.3, §4.2.4 (legacy MMIO), §2.6
 // (split virtqueues; §2.7 in the 1.0 numbering).
-// IRQ routing: QEMU virt wires virtio-mmio slot N to GIC SPI (16+N) = INTID (48+N).
+//
+// Which devices exist, where their registers are and which interrupt each
+// raises come from the firmware (`drivers::virtio`, filled from the
+// devicetree `virtio,mmio` nodes); this driver assumes none of it. There
+// is no limit on the number of disks: each is a heap-allocated `Disk`.
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use super::virtio_mmio;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use crate::process::Pid;
 use crate::sync::Mutex;
 
@@ -192,22 +198,27 @@ impl DiskState {
     }
 }
 
-/// Maximum number of simultaneously supported virtio-blk instances.
-const MAX_BLKS: usize = 4;
-
-/// One request slot per disk: held from submission to completion, and
-/// across the copy to or from the bounce page. A sleeping lock, because its
-/// holder sleeps while the device works.
-static DEVICE_LOCKS: [Mutex<()>; MAX_BLKS] = [
-    Mutex::new(()), Mutex::new(()), Mutex::new(()), Mutex::new(()),
-];
+/// One initialised disk. Boxed, so its address stays fixed while the list
+/// of disks grows: the interrupt handler finds it through that address.
+struct Disk {
+    /// One request slot per disk: held from submission to completion, and
+    /// across the copy to or from the bounce page. A sleeping lock, because
+    /// its holder sleeps while the device works.
+    request_slot: Mutex<()>,
+    state: core::cell::UnsafeCell<DiskState>,
+}
 
 struct SyncCell<T>(core::cell::UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
-static DISK_STATES: SyncCell<[DiskState; MAX_BLKS]> = SyncCell(core::cell::UnsafeCell::new([
-    DiskState::uninit(), DiskState::uninit(), DiskState::uninit(), DiskState::uninit(),
-]));
+/// The initialised disks, in the order `init_all` found them: index 0 is
+/// diska. Pushed to only during single-threaded boot.
+static DISKS: SyncCell<Vec<Box<Disk>>> = SyncCell(core::cell::UnsafeCell::new(Vec::new()));
+
+fn disk(disk_index: usize) -> Option<&'static Disk> {
+    // SAFETY: see `DISKS`; read after boot, entries are never removed.
+    unsafe { (&*DISKS.0.get()).get(disk_index).map(|disk| &**disk) }
+}
 
 // ---------------------------------------------------------------------------
 // MMIO helpers
@@ -266,7 +277,7 @@ unsafe fn take_completion(state: &mut DiskState) -> bool {
 /// Submit one request and wait for it. `data` is the bounce page's
 /// physical address and length for a read or write, `None` for a flush.
 ///
-/// The caller holds the disk's `DEVICE_LOCKS` entry.
+/// The caller holds the disk's `request_slot`.
 unsafe fn blk_do_request(
     state: &mut DiskState,
     request_type: u32,
@@ -380,16 +391,16 @@ unsafe fn blk_do_request(
 /// is busy and the caller cannot sleep (the idle loop's periodic commit
 /// then retries later).
 unsafe fn with_device<R>(disk_index: usize, failure: R, request: impl FnOnce(&mut DiskState, WaitMode) -> R) -> R {
-    if disk_index >= MAX_BLKS { return failure; }
+    let Some(disk) = disk(disk_index) else { return failure };
     let mode = current_wait_mode();
     let _slot = match mode {
-        WaitMode::Sleep => DEVICE_LOCKS[disk_index].lock(),
-        WaitMode::Poll => match DEVICE_LOCKS[disk_index].try_lock() {
+        WaitMode::Sleep => disk.request_slot.lock(),
+        WaitMode::Poll => match disk.request_slot.try_lock() {
             Some(guard) => guard,
             None => return failure,
         },
     };
-    let state = &mut (*DISK_STATES.0.get())[disk_index];
+    let state = &mut *disk.state.get();
     if !state.initialized || state.dma_buf_virt == 0 {
         return failure;
     }
@@ -400,29 +411,32 @@ unsafe fn with_device<R>(disk_index: usize, failure: R, request: impl FnOnce(&mu
 // Public API (implements hal::disk)
 // ---------------------------------------------------------------------------
 
-/// Initialise the N-th virtio-blk instance (0-indexed).
-///
-/// Returns `true` if a device was found and initialised, `false` if no
-/// device at that index exists.  Callers should loop from index 0 upward
-/// until this function returns `false`.
+/// Initialise every virtio-blk device the firmware described, in order,
+/// and return how many work. A device that fails is reported and skipped.
 ///
 /// # Safety
-/// Must be called after `virtio_mmio::enumerate()` and HHDM mapping.
-pub unsafe fn disk_init_instance(hhdm_offset: u64, instance: usize) -> bool {
-    if instance >= MAX_BLKS {
-        return false;
-    }
-    let state = &mut (*DISK_STATES.0.get())[instance];
-    *state = DiskState::uninit();
-
-    // Find the N-th virtio-blk device (DeviceID 2).
-    let (physical_base, slot) = match virtio_mmio::find_device_by_index(2, instance) {
-        Some(pair) => pair,
-        None => {
-            return false;
+/// Single-threaded boot, after `drivers::virtio::register` ran for every
+/// described window, with the heap and the scheduler up.
+pub unsafe fn init_all(hhdm_offset: u64) -> usize {
+    let mut instance = 0usize;
+    while let Some(device) = super::find_device_by_index(super::DEVICE_ID_BLOCK, instance) {
+        instance += 1;
+        let disk = Box::new(Disk {
+            request_slot: Mutex::new(()),
+            state: core::cell::UnsafeCell::new(DiskState::uninit()),
+        });
+        let index = (&*DISKS.0.get()).len();
+        if init_disk(hhdm_offset, &disk, index, device) {
+            (&mut *DISKS.0.get()).push(disk);
         }
-    };
+    }
+    (&*DISKS.0.get()).len()
+}
 
+/// Bring up one device as disk `index`.
+unsafe fn init_disk(hhdm_offset: u64, disk: &Disk, index: usize, device: super::VirtioMmioDevice) -> bool {
+    let state = &mut *disk.state.get();
+    let physical_base = device.physical_base;
     state.mmio_virt_base = hhdm_offset + physical_base;
     let base = state.mmio_virt_base;
 
@@ -508,20 +522,22 @@ pub unsafe fn disk_init_instance(hhdm_offset: u64, instance: usize) -> bool {
     mmio_write(base, REG_LEGACY_QUEUE_ALIGN, BLK_VIRTQUEUE_ALIGN);
     mmio_write(base, REG_LEGACY_QUEUE_PFN, (queue_phys / PAGE_SIZE) as u32);
 
-    // Step 7: register this disk's handler for the slot's INTID, then
-    // enable it in the interrupt controller (in that order, so the first
-    // interrupt already finds the handler).
-    state.irq_intid = super::virtio_mmio::VIRTIO_MMIO_INTID_BASE + slot;
-    crate::hal::irq::set_handler(state.irq_intid, disk_interrupt, instance);
-    crate::hal::irq::enable(state.irq_intid);
+    // Step 7: register this disk's handler for the interrupt the firmware
+    // described, then enable it in the interrupt controller (in that
+    // order, so the first interrupt already finds the handler). The
+    // handler's argument is the `Disk`'s address, which the box keeps
+    // fixed.
+    state.irq_intid = device.interrupt.intid;
+    crate::hal::irq::set_handler(state.irq_intid, disk_interrupt, disk as *const Disk as usize);
+    crate::hal::irq::enable(device.interrupt);
 
     // Step 8: DRIVER_OK
     mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
 
     state.initialized = true;
 
-    crate::drivers::uart::puts("[blk] disk");
-    crate::drivers::uart::putc(b'a' + instance as u8);
+    crate::drivers::uart::puts("[blk] ");
+    crate::drivers::uart::puts(&disk_name(index));
     crate::drivers::uart::puts(" initialized, capacity=");
     crate::drivers::uart::put_hex(state.capacity_sectors);
     crate::drivers::uart::puts(if state.flush_supported { " sectors, flush\r\n" } else { " sectors, no flush\r\n" });
@@ -594,22 +610,35 @@ pub unsafe fn disk_flush(disk_index: usize) -> bool {
 }
 
 pub fn disk_capacity(disk_index: usize) -> u64 {
-    if disk_index >= MAX_BLKS { return 0; }
-    unsafe { (*DISK_STATES.0.get())[disk_index].capacity_sectors }
+    // SAFETY: `capacity_sectors` is written once at init.
+    disk(disk_index).map_or(0, |disk| unsafe { (*disk.state.get()).capacity_sectors })
+}
+
+/// The letters after "disk" for disk `index`: a to z, then aa, ab, ...,
+/// like Linux names `sda` to `sdz` and then `sdaa`.
+pub fn disk_name(index: usize) -> alloc::string::String {
+    let mut letters = alloc::vec::Vec::new();
+    let mut remaining = index + 1;
+    while remaining > 0 {
+        remaining -= 1;
+        letters.push(b'a' + (remaining % 26) as u8);
+        remaining /= 26;
+    }
+    letters.reverse();
+    alloc::format!("disk{}", core::str::from_utf8(&letters).unwrap_or("?"))
 }
 
 /// Interrupt handler registered with `hal::irq::set_handler`; the argument
-/// is the disk index given at registration.
-fn disk_interrupt(disk_index: usize) {
-    // SAFETY: called from the EL1 IRQ handler, after `disk_init_instance`.
-    unsafe { disk_irq_handler(disk_index) };
+/// is the address of the `Disk` given at registration.
+fn disk_interrupt(disk_address: usize) {
+    // SAFETY: called from the EL1 IRQ handler; the `Disk` lives forever.
+    unsafe { disk_irq_handler(&*(disk_address as *const Disk)) };
 }
 
-unsafe fn disk_irq_handler(disk_index: usize) {
-    if disk_index >= MAX_BLKS { return; }
+unsafe fn disk_irq_handler(disk: &Disk) {
     // A raw pointer, not `&mut`: the requester that sleeps on this disk
     // holds a reference to the same state across its wait.
-    let state = core::ptr::addr_of_mut!((*DISK_STATES.0.get())[disk_index]);
+    let state = disk.state.get();
     if !(*state).initialized {
         return;
     }

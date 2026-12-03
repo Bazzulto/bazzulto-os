@@ -1,14 +1,15 @@
 // arch/arm64/gic/mod.rs - The Arm Generic Interrupt Controller, either version.
 //
 // Arm BSA DEN0094 lets a generic system have a GICv2 or a GICv3; which one
-// is a fact of the machine, read from the firmware description by the
-// platform layer and passed to `init`. This module keeps the one active
+// is a fact of the machine, read from the firmware description (the
+// devicetree, `firmware::devicetree::machine::InterruptController`) and
+// passed to `init`. This module keeps the one active
 // controller and hides the version from everyone else: callers enable,
 // acknowledge and end interrupts by INTID and never see `GicV2` or `GicV3`.
 //
 // ```mermaid
 // flowchart LR
-//     P["platform_init"] -->|"init(version, bases)"| G["gic::ACTIVE_GIC"]
+//     P["platform::init"] -->|"init(InterruptController)"| G["gic::ACTIVE_GIC"]
 //     H["hal::irq"] -->|"enable_interrupt, acknowledge, end_of_interrupt"| G
 //     G --> V2["GicV2 (GICD + GICC MMIO)"]
 //     G --> V3["GicV3 (GICD + GICR MMIO, ICC_* system registers)"]
@@ -23,6 +24,7 @@ pub mod gicv3;
 use core::cell::UnsafeCell;
 
 use crate::drivers::uart;
+use crate::firmware::devicetree::machine::{InterruptController, Trigger};
 
 /// INTID the CPU interface returns when no interrupt is pending. It is the
 /// same value in both versions (IHI 0048B §3.3, IHI 0069 §2.2.1), so callers
@@ -61,51 +63,52 @@ fn active_gic() -> &'static ActiveGic {
     }
 }
 
-/// Bring up the interrupt controller the firmware described.
-///
-/// `version` is 2 or 3. A GICv3 needs its redistributor base
-/// (`redistributor_phys`); a GICv2 its CPU interface base
-/// (`cpu_interface_phys`). A version 3 without a redistributor address
-/// falls back to the GICv2 programming model, as before 1.1.
+/// Bring up the interrupt controller the firmware described, for the
+/// boot PE whose MPIDR affinity is `affinity`. A GICv3 must pass the
+/// checks of `GicV3::new` and `GicV3::init`; the error is the refusal text.
 ///
 /// # Safety
-/// Must be called once, from EL1 on the boot CPU, with IRQs masked, after
-/// the controller's MMIO frames are mapped in the HHDM.
+/// Must be called once, on the boot PE, with IRQs masked, after the
+/// controller's registers are mapped in the HHDM.
 pub unsafe fn init(
-    version: u8,
-    distributor_phys: u64,
-    cpu_interface_phys: u64,
-    redistributor_phys: u64,
+    controller: &InterruptController,
     hhdm_offset: u64,
-) {
-    let gic = if version == 3 && redistributor_phys != 0 {
-        uart::puts("GIC: GICv3 detected\r\n");
-        let gic = gicv3::GicV3::new(distributor_phys, redistributor_phys, hhdm_offset);
-        gic.init();
-        ActiveGic::Version3(gic)
-    } else {
-        uart::puts("GIC: GICv2 detected\r\n");
-        let gic = gicv2::GicV2::new(distributor_phys, cpu_interface_phys, hhdm_offset);
-        gic.init();
-        ActiveGic::Version2(gic)
+    affinity: u32,
+    kernel_at_el2: bool,
+) -> Result<(), &'static str> {
+    let gic = match *controller {
+        InterruptController::GicV2 { distributor, cpu_interface } => {
+            uart::puts("GIC: GICv2\r\n");
+            let mut gic = gicv2::GicV2::new(distributor.base, cpu_interface.base, hhdm_offset);
+            gic.init();
+            ActiveGic::Version2(gic)
+        }
+        InterruptController::GicV3 { distributor, redistributors } => {
+            uart::puts("GIC: GICv3\r\n");
+            let gic = gicv3::GicV3::new(distributor, redistributors.iter(), redistributors.stride, hhdm_offset, affinity)?;
+            gic.init(kernel_at_el2)?;
+            ActiveGic::Version3(gic)
+        }
     };
     *ACTIVE_GIC.0.get() = Some(gic);
+    Ok(())
 }
 
-/// Enable interrupt `intid` at `priority`.
+/// Enable interrupt `intid` at `priority`, edge- or level-triggered as
+/// the firmware described it.
 ///
 /// # Safety
-/// Must be called after `init`, from EL1.
-pub unsafe fn enable_interrupt(intid: u32, priority: InterruptPriority) {
+/// Must be called after `init`.
+pub unsafe fn enable_interrupt(intid: u32, priority: InterruptPriority, trigger: Trigger) {
     match active_gic() {
         ActiveGic::Version2(gic) => gic.enable_interrupt(intid, match priority {
             InterruptPriority::Timer => gicv2::PRIORITY_TIMER,
             InterruptPriority::Peripheral => gicv2::PRIORITY_PERIPHERAL,
-        }),
+        }, trigger),
         ActiveGic::Version3(gic) => gic.enable_interrupt(intid, match priority {
             InterruptPriority::Timer => gicv3::PRIORITY_TIMER,
             InterruptPriority::Peripheral => gicv3::PRIORITY_PERIPHERAL,
-        }),
+        }, trigger),
     }
 }
 

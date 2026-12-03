@@ -1,288 +1,279 @@
-// arch/arm64/gic/gicv3.rs - ARM GICv3 interrupt controller driver.
+// arch/arm64/gic/gicv3.rs - Arm GICv3 (and GICv4) interrupt controller driver.
 //
-// GICv3 splits the interrupt controller into:
-//   - Distributor (GICD): global, configures and enables SPIs.
-//   - Redistributor (GICR): per-CPU, configures PPIs and SGIs.
-//   - CPU Interface: accessed via system registers (ICC_*_EL1), not MMIO.
+// A GICv3 has three parts (GIC Architecture Specification IHI 0069,
+// "GIC Partitioning"):
 //
-// Reference: ARM GICv3 and GICv4 Architecture Specification IHI 0069.
+//   - the Distributor (GICD, MMIO): one per system; owns the SPIs.
+//   - one Redistributor (GICR, MMIO) per PE: owns that PE's SGIs and PPIs.
+//     Each is two 64 KiB frames, RD_base then SGI_base (four frames with
+//     GICv4 virtual LPIs), packed in one or more redistributor regions.
+//   - the CPU interface: system registers ICC_*_EL1, not MMIO.
+//
+// Nothing about the machine is assumed. The distributor and the
+// redistributor regions come from the firmware (devicetree `arm,gic-v3`
+// `reg`); the PE's own redistributor is found by walking the regions and
+// matching GICR_TYPER.Affinity_Value against this PE's MPIDR affinity,
+// stopping at GICR_TYPER.Last; the number of SPIs is GICD_TYPER's; the
+// architecture revision is checked in GICD_PIDR2.
+//
+// Bazzulto uses Non-secure Group 1 interrupts only (baseline §5), with
+// affinity routing (GICD_CTLR.ARE_NS): every SPI is put in Group 1 and
+// routed to the boot PE through GICD_IROUTER<n>, every SGI and PPI in
+// Group 1 in the PE's redistributor, and only ICC_IGRPEN1_EL1 is enabled.
+//
+// ```mermaid
+// flowchart LR
+//     D["GICD: SPIs 32+, IGROUPR, IROUTER, ICFGR, ISENABLER"] --> C["CPU interface ICC_IAR1_EL1 / ICC_EOIR1_EL1"]
+//     R["this PE's GICR SGI frame: PPIs 16-31, IGROUPR0, ICFGR1, ISENABLER0"] --> C
+// ```
+//
+// At EL2 (VHE) the kernel's own system register interface is enabled by
+// ICC_SRE_EL2; the ICC_*_EL1 registers it then uses are the same ones
+// (they are not redirected by HCR_EL2.E2H).
 
-use core::ptr::{read_volatile, write_volatile};
 use core::arch::asm;
+use core::ptr::{read_volatile, write_volatile};
 
-// ---------------------------------------------------------------------------
-// GICD register offsets
-// Reference: IHI 0069 §8.9 (GICD registers).
-// ---------------------------------------------------------------------------
+use crate::firmware::devicetree::machine::{Region, Trigger};
 
-/// GICD_CTLR — Distributor Control Register.
-/// Bit [0] = EnableGrp0, bit [1] = EnableGrp1NS.
-/// IHI 0069 §8.9.4.
-const GICD_CTLR: usize = 0x000;
+// GICD registers (IHI 0069, "The GIC Distributor register map").
+const GICD_CTLR: usize = 0x0000;
+const GICD_TYPER: usize = 0x0004;
+const GICD_IGROUPR: usize = 0x0080;
+const GICD_ISENABLER: usize = 0x0100;
+const GICD_ICENABLER: usize = 0x0180;
+const GICD_IPRIORITYR: usize = 0x0400;
+const GICD_ICFGR: usize = 0x0C00;
+const GICD_IROUTER: usize = 0x6000;
+const GICD_PIDR2: usize = 0xFFE8;
 
-/// GICD_ISENABLER — Set-Enable Registers (one bit per INTID).
-/// Register n covers INTIDs 32n … 32n+31.
-/// IHI 0069 §8.9.7.
-const GICD_ISENABLER_BASE: usize = 0x100;
+/// GICD_CTLR bit 31, RWP: a write to GICD_CTLR or GICD_ICENABLER is still
+/// taking effect.
+const GICD_CTLR_RWP: u32 = 1 << 31;
+/// GICD_CTLR as written from the Non-secure state: bit 4 ARE_NS (affinity
+/// routing), bit 1 EnableGrp1A, bit 0 EnableGrp1 (with GICD_CTLR.DS = 1,
+/// one Security state, the same bits are ARE, EnableGrp1 and EnableGrp0;
+/// no interrupt is left in Group 0, so enabling it changes nothing).
+const GICD_CTLR_ARE_AND_GROUP1: u32 = (1 << 4) | (1 << 1) | (1 << 0);
 
-/// GICD_IPRIORITYR — Priority Registers (one byte per INTID).
-/// IHI 0069 §8.9.11.
-const GICD_IPRIORITYR_BASE: usize = 0x400;
+// GICR registers, RD_base frame (IHI 0069, "The GIC Redistributor register map").
+const GICR_CTLR: usize = 0x0000;
+const GICR_TYPER: usize = 0x0008;
+const GICR_WAKER: usize = 0x0014;
+/// GICR_CTLR bit 3, RWP: a write to GICR_ICENABLER0 is still taking effect.
+const GICR_CTLR_RWP: u32 = 1 << 3;
+/// GICR_TYPER bit 4, Last: the last redistributor of its region.
+const GICR_TYPER_LAST: u64 = 1 << 4;
+/// GICR_TYPER bit 1, VLPIS: GICv4 virtual LPIs, so each redistributor has
+/// four 64 KiB frames instead of two.
+const GICR_TYPER_VLPIS: u64 = 1 << 1;
+/// GICR_WAKER bit 1 ProcessorSleep, bit 2 ChildrenAsleep.
+const GICR_WAKER_PROCESSOR_SLEEP: u32 = 1 << 1;
+const GICR_WAKER_CHILDREN_ASLEEP: u32 = 1 << 2;
+/// Size of one redistributor without and with virtual LPI frames.
+const REDISTRIBUTOR_STRIDE_GICV3: u64 = 2 * 0x10000;
+const REDISTRIBUTOR_STRIDE_GICV4: u64 = 4 * 0x10000;
 
-/// GICD_ICFGR — Interrupt Configuration Registers (2 bits per INTID).
-/// Bit 1 = 1 → edge-triggered; bit 1 = 0 → level-sensitive.
-/// IHI 0069 §8.9.6.
-const GICD_ICFGR_BASE: usize = 0xC00;
+// GICR registers, SGI_base frame (the second 64 KiB frame).
+const GICR_SGI_FRAME: usize = 0x10000;
+const GICR_IGROUPR0: usize = 0x0080;
+const GICR_ISENABLER0: usize = 0x0100;
+const GICR_ICENABLER0: usize = 0x0180;
+const GICR_IPRIORITYR: usize = 0x0400;
+const GICR_ICFGR1: usize = 0x0C04;
 
-// ---------------------------------------------------------------------------
-// GICR register offsets
-// The redistributor has two 64 KiB frames per CPU:
-//   Frame 0 (RD frame):  GICR_base + 0x00000  — wake / identity registers
-//   Frame 1 (SGI frame): GICR_base + 0x10000  — SGI/PPI enable/priority
-// Reference: IHI 0069 §9.
-// ---------------------------------------------------------------------------
-
-/// GICR_WAKER offset within the RD frame.
-/// Bit [1] = ProcessorSleep (write 0 to wake).
-/// Bit [2] = ChildrenAsleep (poll until 0 after clearing ProcessorSleep).
-/// IHI 0069 §9.3.12.
-const GICR_WAKER: usize = 0x014;
-
-/// Byte offset of the SGI/PPI frame from the start of one CPU's GICR block.
-const GICR_SGI_FRAME_OFFSET: usize = 0x10000;
-
-/// GICR_ISENABLER0 offset within the SGI/PPI frame.
-/// Controls enable state of SGIs (bits 0–15) and PPIs (bits 16–31).
-/// IHI 0069 §9.3.5.
-const GICR_ISENABLER0: usize = 0x100;
-
-/// GICR_IPRIORITYR base offset within the SGI/PPI frame.
-/// One byte per INTID, covering INTIDs 0–31.
-/// IHI 0069 §9.3.7.
-const GICR_IPRIORITYR_BASE: usize = 0x400;
-
-// ---------------------------------------------------------------------------
-// GICD_CTLR value
-// ---------------------------------------------------------------------------
-
-/// Enable Group 0 and Group 1 NS interrupts.
-/// IHI 0069 §8.9.4.
-const GICD_CTLR_ENABLE_GRP0_GRP1NS: u32 = 0x03;
-
-// ---------------------------------------------------------------------------
-// Priority constants
-// ---------------------------------------------------------------------------
-
-/// Allow all interrupt priorities (CPU interface priority mask).
-/// IHI 0069 §9.5.1 ICC_PMR_EL1.
-const PRIORITY_MASK_ALL: u64 = 0xFF;
-
-/// Highest priority (value 0).
+// Priorities: lower is more urgent. The timer must preempt a pending
+// device interrupt, so it gets the highest.
 const PRIORITY_HIGHEST: u8 = 0x00;
-
-/// Default priority for peripheral interrupts.
 const PRIORITY_DEFAULT: u8 = 0xA0;
-
-/// Priority for the timer interrupt (highest, so preemption works).
+/// ICC_PMR_EL1 = 0xFF lets every priority through.
+const PRIORITY_MASK_ALL: u64 = 0xFF;
 pub const PRIORITY_TIMER: u8 = PRIORITY_HIGHEST;
-
-/// Priority for other peripheral interrupts.
 pub const PRIORITY_PERIPHERAL: u8 = PRIORITY_DEFAULT;
 
-// ---------------------------------------------------------------------------
-// GicV3 — driver state
-// ---------------------------------------------------------------------------
+/// ICC_SRE_ELx bit 0 SRE (use the system register interface) and, in
+/// ICC_SRE_EL2, bit 3 Enable (let EL1 use it too).
+const ICC_SRE_SRE: u64 = 1 << 0;
+const ICC_SRE_EL2_ENABLE: u64 = 1 << 3;
 
 pub struct GicV3 {
-    /// Virtual base address of the GIC Distributor.
-    gicd_virt_base: usize,
-    /// Virtual base address of the GIC Redistributor (CPU 0 block).
-    gicr_virt_base: usize,
+    /// HHDM address of the distributor.
+    gicd: usize,
+    /// HHDM address of this PE's redistributor (its RD_base frame).
+    gicr: usize,
+    /// GICD_IROUTER value that routes an SPI to this PE.
+    route_to_this_pe: u64,
 }
 
 impl GicV3 {
-    /// Construct a GICv3 driver from physical base addresses and HHDM offset.
+    /// Find this PE's redistributor and check the architecture revision.
+    /// `affinity` is this PE's MPIDR affinity packed as GICR_TYPER packs it
+    /// (`arch::arm64::cpu::affinity`). `stride` is the devicetree's
+    /// `redistributor-stride`, if it has one.
     ///
     /// # Safety
-    /// `gicd_phys` and `gicr_phys` must be the correct physical addresses for
-    /// the GICv3 on this platform.  `hhdm_offset` must be the HHDM direct-map
-    /// offset so that `phys + hhdm_offset` is a valid virtual address.
-    pub unsafe fn new(gicd_phys: u64, gicr_phys: u64, hhdm_offset: u64) -> Self {
-        Self {
-            gicd_virt_base: (gicd_phys + hhdm_offset) as usize,
-            gicr_virt_base: (gicr_phys + hhdm_offset) as usize,
+    /// The distributor and every redistributor region must be mapped at
+    /// `hhdm_offset + physical address`.
+    pub unsafe fn new(
+        distributor: Region,
+        redistributor_regions: impl Iterator<Item = Region>,
+        stride: Option<u64>,
+        hhdm_offset: u64,
+        affinity: u32,
+    ) -> Result<Self, &'static str> {
+        let gicd = (distributor.base + hhdm_offset) as usize;
+        // GICD_PIDR2 bits [7:4], ArchRev: 3 for GICv3, 4 for GICv4.
+        let architecture_revision = (read_volatile((gicd + GICD_PIDR2) as *const u32) >> 4) & 0xF;
+        if architecture_revision != 3 && architecture_revision != 4 {
+            return Err("GIC version in GICD_PIDR2.ArchRev not 3 or 4 not supported (BSA DEN0094 RB_GIC_01)");
         }
-    }
-
-    /// Perform the full GICv3 initialisation sequence.
-    ///
-    /// Sequence per IHI 0069 §4.1.1:
-    ///   1. Enable ICC_SRE_EL1 (system register interface).
-    ///   2. Wake the redistributor (clear GICR_WAKER.ProcessorSleep).
-    ///   3. Disable the distributor; configure SPI priorities; re-enable.
-    ///   4. Set ICC_PMR_EL1 to allow all priorities.
-    ///   5. Set ICC_BPR1_EL1 = 0 (all priority bits used as group priority).
-    ///   6. Enable Group 1 NS interrupts via ICC_IGRPEN1_EL1.
-    ///
-    /// # Safety
-    /// Must be called from EL1, exactly once, before any interrupts are unmasked.
-    pub unsafe fn init(&self) {
-        // Step 1: Enable the system register interface.
-        // ICC_SRE_EL1 bit [0] = SRE.  Must be set before any other ICC_* access.
-        // IHI 0069 §8.5.18 ICC_SRE_EL1.
-        let mut sre: u64;
-        asm!("mrs {}, ICC_SRE_EL1", out(reg) sre);
-        sre |= 1;
-        asm!("msr ICC_SRE_EL1, {}", in(reg) sre);
-        asm!("isb");
-
-        // Step 2: Wake the redistributor for CPU 0.
-        // Clear ProcessorSleep (bit 1) and poll until ChildrenAsleep (bit 2) = 0.
-        // IHI 0069 §9.3.12.
-        let waker_addr = (self.gicr_virt_base + GICR_WAKER) as *mut u32;
-        let mut waker = read_volatile(waker_addr);
-        waker &= !2; // clear ProcessorSleep
-        write_volatile(waker_addr, waker);
-        // Poll until ChildrenAsleep = 0.
-        loop {
-            let w = read_volatile(waker_addr);
-            if w & 4 == 0 {
-                break;
+        for region in redistributor_regions {
+            let mut frame = region.base;
+            while frame + REDISTRIBUTOR_STRIDE_GICV3 <= region.base + region.size {
+                let typer = read_volatile((frame + hhdm_offset + GICR_TYPER as u64) as *const u64);
+                if (typer >> 32) as u32 == affinity {
+                    // GICD_IROUTER: Aff3 in bits [39:32], Aff2:Aff1:Aff0 in
+                    // [23:0], bit 31 (IRM) 0 = route to exactly this PE.
+                    let route_to_this_pe = (((affinity >> 24) as u64) << 32) | (affinity & 0x00FF_FFFF) as u64;
+                    return Ok(GicV3 { gicd, gicr: (frame + hhdm_offset) as usize, route_to_this_pe });
+                }
+                if typer & GICR_TYPER_LAST != 0 {
+                    break;
+                }
+                frame += stride.unwrap_or(if typer & GICR_TYPER_VLPIS != 0 {
+                    REDISTRIBUTOR_STRIDE_GICV4
+                } else {
+                    REDISTRIBUTOR_STRIDE_GICV3
+                });
             }
         }
+        Err("no GICv3 redistributor for the boot CPU (GIC IHI 0069 GICR_TYPER)")
+    }
 
-        // Step 3: Configure and enable the distributor.
-        // Disable first so we can safely write configuration registers.
+    /// Initialise the distributor, this PE's redistributor and its CPU
+    /// interface; leave every interrupt disabled.
+    ///
+    /// # Safety
+    /// Once, on the boot PE, IRQs masked, before any `enable_interrupt`.
+    pub unsafe fn init(&self, kernel_at_el2: bool) -> Result<(), &'static str> {
+        // 1. The system register interface. At EL2 ICC_SRE_EL2 controls the
+        //    kernel's own access; at EL1 ICC_SRE_EL1. SRE may be fixed to 0
+        //    by a higher level: read it back. An ISB makes the change apply
+        //    to the ICC_* accesses that follow (IHI 0069 ICC_SRE_EL1, ICC_SRE_EL2).
+        let sre: u64;
+        if kernel_at_el2 {
+            asm!("mrs {0}, ICC_SRE_EL2", "orr {0}, {0}, {1}", "msr ICC_SRE_EL2, {0}", "isb", "mrs {0}, ICC_SRE_EL2",
+                 inout(reg) 0u64 => sre, in(reg) ICC_SRE_SRE | ICC_SRE_EL2_ENABLE);
+        } else {
+            asm!("mrs {0}, ICC_SRE_EL1", "orr {0}, {0}, {1}", "msr ICC_SRE_EL1, {0}", "isb", "mrs {0}, ICC_SRE_EL1",
+                 inout(reg) 0u64 => sre, in(reg) ICC_SRE_SRE);
+        }
+        if sre & ICC_SRE_SRE == 0 {
+            return Err("GICv3 system register interface disabled by firmware (GIC IHI 0069 ICC_SRE_EL1)");
+        }
+
+        // 2. The distributor: off while it is set up, every SPI disabled,
+        //    in Group 1, at the default priority and routed to this PE.
         self.gicd_write(GICD_CTLR, 0);
-
-        let spi_count = self.read_spi_count();
-        for i in 0..spi_count {
-            let intid = 32 + i;
-            self.set_spi_priority(intid, PRIORITY_DEFAULT);
+        self.wait_for_distributor();
+        let spi_count = self.spi_count();
+        for first in (32..32 + spi_count).step_by(32) {
+            self.gicd_write(GICD_ICENABLER + (first / 32) as usize * 4, u32::MAX);
+            self.gicd_write(GICD_IGROUPR + (first / 32) as usize * 4, u32::MAX);
         }
+        self.wait_for_distributor();
+        for intid in 32..32 + spi_count {
+            write_volatile((self.gicd + GICD_IPRIORITYR + intid as usize) as *mut u8, PRIORITY_DEFAULT);
+            write_volatile((self.gicd + GICD_IROUTER + intid as usize * 8) as *mut u64, self.route_to_this_pe);
+        }
+        self.gicd_write(GICD_CTLR, GICD_CTLR_ARE_AND_GROUP1);
+        self.wait_for_distributor();
 
-        self.gicd_write(GICD_CTLR, GICD_CTLR_ENABLE_GRP0_GRP1NS);
+        // 3. This PE's redistributor: wake it (clear ProcessorSleep, wait
+        //    for ChildrenAsleep to clear), then every SGI and PPI disabled
+        //    and in Group 1.
+        let waker = (self.gicr + GICR_WAKER) as *mut u32;
+        write_volatile(waker, read_volatile(waker) & !GICR_WAKER_PROCESSOR_SLEEP);
+        while read_volatile(waker) & GICR_WAKER_CHILDREN_ASLEEP != 0 {}
+        let sgi_frame = self.gicr + GICR_SGI_FRAME;
+        write_volatile((sgi_frame + GICR_ICENABLER0) as *mut u32, u32::MAX);
+        while read_volatile((self.gicr + GICR_CTLR) as *const u32) & GICR_CTLR_RWP != 0 {}
+        write_volatile((sgi_frame + GICR_IGROUPR0) as *mut u32, u32::MAX);
 
-        // Step 4: Set priority mask to allow all interrupts.
-        // ICC_PMR_EL1.  IHI 0069 §8.5.17.
+        // 4. The CPU interface: let every priority through, use all
+        //    priority bits for preemption, enable Group 1.
         asm!("msr ICC_PMR_EL1, {}", in(reg) PRIORITY_MASK_ALL);
-
-        // Step 5: Set binary point register so all bits determine group priority.
-        // ICC_BPR1_EL1 = 0.  IHI 0069 §8.5.2.
         asm!("msr ICC_BPR1_EL1, xzr");
-
-        // Step 6: Enable Group 1 NS interrupts.
-        // ICC_IGRPEN1_EL1 bit [0] = EnableGrp1.  IHI 0069 §8.5.7.
         asm!("msr ICC_IGRPEN1_EL1, {}", in(reg) 1u64);
-
         asm!("isb");
+        Ok(())
     }
 
-    /// Enable a single interrupt at the given `intid` with the given `priority`.
-    ///
-    /// For PPIs (INTID 16–31): configures via GICR SGI/PPI frame.
-    /// For SPIs (INTID 32+):   configures via GICD.
+    /// Set the trigger and priority of `intid` and enable it: a PPI in this
+    /// PE's redistributor, an SPI in the distributor. The configuration is
+    /// written while the interrupt is disabled, as the ICFGR rules require.
     ///
     /// # Safety
-    /// Must be called after `init`.
-    pub unsafe fn enable_interrupt(&self, intid: u32, priority: u8) {
+    /// After `init`.
+    pub unsafe fn enable_interrupt(&self, intid: u32, priority: u8, trigger: Trigger) {
+        // Two ICFGR bits per INTID; the upper one set means edge-triggered.
+        let edge_bit = 2 << ((intid % 16) * 2);
+        let bit = 1u32 << (intid % 32);
         if intid < 32 {
-            // PPI/SGI: configure in the GICR SGI frame.
-            self.set_ppi_priority(intid, priority);
-            let sgi_base = self.gicr_virt_base + GICR_SGI_FRAME_OFFSET;
-            let reg_index = (intid / 32) as usize;
-            let bit_mask  = 1u32 << (intid % 32);
-            write_volatile(
-                (sgi_base + GICR_ISENABLER0 + reg_index * 4) as *mut u32,
-                bit_mask,
-            );
+            let sgi_frame = self.gicr + GICR_SGI_FRAME;
+            write_volatile((sgi_frame + GICR_IPRIORITYR + intid as usize) as *mut u8, priority);
+            if intid >= 16 {
+                let icfgr = (sgi_frame + GICR_ICFGR1) as *mut u32;
+                let value = read_volatile(icfgr);
+                write_volatile(icfgr, if trigger == Trigger::Edge { value | edge_bit } else { value & !edge_bit });
+            }
+            write_volatile((sgi_frame + GICR_ISENABLER0) as *mut u32, bit);
         } else {
-            // SPI: configure in the GICD.
-            self.set_spi_priority(intid, priority);
-            let reg_index = (intid / 32) as usize;
-            let bit_mask  = 1u32 << (intid % 32);
-            self.gicd_write(GICD_ISENABLER_BASE + reg_index * 4, bit_mask);
+            write_volatile((self.gicd + GICD_IPRIORITYR + intid as usize) as *mut u8, priority);
+            let icfgr_offset = GICD_ICFGR + (intid / 16) as usize * 4;
+            let value = self.gicd_read(icfgr_offset);
+            self.gicd_write(icfgr_offset, if trigger == Trigger::Edge { value | edge_bit } else { value & !edge_bit });
+            self.gicd_write(GICD_ISENABLER + (intid / 32) as usize * 4, bit);
         }
     }
 
-    /// Set the priority of a single interrupt by `intid`.
+    /// Acknowledge the highest-priority pending Group 1 interrupt
+    /// (ICC_IAR1_EL1 bits [23:0]); 1023 when none is pending.
     ///
     /// # Safety
-    /// Must be called after `init`.
-    pub unsafe fn set_priority(&self, intid: u32, priority: u8) {
-        if intid < 32 {
-            self.set_ppi_priority(intid, priority);
-        } else {
-            self.set_spi_priority(intid, priority);
-        }
-    }
-
-    /// Read ICC_IAR1_EL1 to acknowledge the highest-priority Group 1 interrupt.
-    ///
-    /// Returns the INTID.  A value of 1023 means no interrupt was pending
-    /// (spurious).
-    ///
-    /// # Safety
-    /// Must be called from an IRQ handler context at EL1.
+    /// EL1/EL2 IRQ handler.
     pub unsafe fn acknowledge(&self) -> u32 {
         let intid: u64;
-        // IHI 0069 §8.5.6 ICC_IAR1_EL1.
         asm!("mrs {}, ICC_IAR1_EL1", out(reg) intid);
-        (intid & 0xFFFFFF) as u32 // bits [23:0] = INTID
+        (intid & 0xFF_FFFF) as u32
     }
 
-    /// Write ICC_EOIR1_EL1 to signal end-of-interrupt for `intid`.
+    /// End interrupt `intid` (ICC_EOIR1_EL1; ICC_CTLR_EL1.EOImode stays 0,
+    /// so this also deactivates it).
     ///
     /// # Safety
-    /// Must be called after `acknowledge` returns a non-spurious INTID.
+    /// After `acknowledge` returned a non-spurious `intid`.
     pub unsafe fn end_of_interrupt(&self, intid: u32) {
-        // IHI 0069 §8.5.4 ICC_EOIR1_EL1.
         asm!("msr ICC_EOIR1_EL1, {}", in(reg) intid as u64);
     }
 
-    // -----------------------------------------------------------------------
-    // Private helpers
-    // -----------------------------------------------------------------------
-
-    /// Read GICD_TYPER to determine the number of SPI lines.
-    fn read_spi_count(&self) -> u32 {
-        // GICD_TYPER at offset 0x004.  Bits [4:0] = ITLinesNumber.
-        // SPI count = ITLinesNumber * 32.
-        // IHI 0069 §8.9.2.
-        let typer = unsafe { self.gicd_read(0x004) };
-        let it_lines = typer & 0x1F;
-        it_lines * 32
+    /// GICD_TYPER.ITLinesNumber [4:0]: 32 * (N + 1) INTIDs exist, the first
+    /// 32 being SGIs and PPIs, so 32 * N SPIs; INTIDs 1020-1023 are special.
+    fn spi_count(&self) -> u32 {
+        // SAFETY: the distributor is mapped (`new`).
+        let it_lines = unsafe { self.gicd_read(GICD_TYPER) } & 0x1F;
+        (it_lines * 32).min(1020 - 32)
     }
 
-    /// Write priority for an SPI (INTID >= 32) into GICD_IPRIORITYR.
-    unsafe fn set_spi_priority(&self, intid: u32, priority: u8) {
-        let reg_offset = GICD_IPRIORITYR_BASE + (intid as usize / 4) * 4;
-        let byte_shift = (intid % 4) * 8;
-        let mut val = self.gicd_read(reg_offset);
-        val &= !(0xFF << byte_shift);
-        val |= (priority as u32) << byte_shift;
-        self.gicd_write(reg_offset, val);
+    unsafe fn wait_for_distributor(&self) {
+        while self.gicd_read(GICD_CTLR) & GICD_CTLR_RWP != 0 {}
     }
 
-    /// Write priority for a PPI/SGI (INTID < 32) into GICR_IPRIORITYR.
-    unsafe fn set_ppi_priority(&self, intid: u32, priority: u8) {
-        let sgi_base   = self.gicr_virt_base + GICR_SGI_FRAME_OFFSET;
-        let reg_offset = GICR_IPRIORITYR_BASE + (intid as usize / 4) * 4;
-        let byte_shift = (intid % 4) * 8;
-        let ptr        = (sgi_base + reg_offset) as *mut u32;
-        let mut val    = read_volatile(ptr);
-        val &= !(0xFF << byte_shift);
-        val |= (priority as u32) << byte_shift;
-        write_volatile(ptr, val);
-    }
-
-    #[inline]
     unsafe fn gicd_read(&self, offset: usize) -> u32 {
-        read_volatile((self.gicd_virt_base + offset) as *const u32)
+        read_volatile((self.gicd + offset) as *const u32)
     }
 
-    #[inline]
     unsafe fn gicd_write(&self, offset: usize, value: u32) {
-        write_volatile((self.gicd_virt_base + offset) as *mut u32, value);
+        write_volatile((self.gicd + offset) as *mut u32, value);
     }
 }

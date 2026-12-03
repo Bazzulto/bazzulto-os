@@ -1,4 +1,6 @@
 pub mod console;
+pub mod pl031;
 pub mod pty;
 pub mod tty;
 pub mod uart;
+pub mod virtio;

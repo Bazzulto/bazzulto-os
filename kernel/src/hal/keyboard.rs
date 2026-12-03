@@ -1,5 +1,6 @@
-// hal/keyboard.rs - Keyboard HAL. Delegates to platform/qemu_virt/keyboard_virtio.rs.
+// hal/keyboard.rs - Keyboard HAL: the virtio-input keyboard, when the
+// firmware described one (`drivers/virtio/keyboard.rs`).
 
 pub fn init(hhdm_offset: u64) {
-    unsafe { crate::platform::qemu_virt::keyboard_virtio::keyboard_init(hhdm_offset) };
+    unsafe { crate::drivers::virtio::keyboard::keyboard_init(hhdm_offset) };
 }

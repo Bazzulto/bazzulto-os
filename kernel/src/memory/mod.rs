@@ -375,12 +375,12 @@ pub unsafe fn memory_init(
     }
 
     // Map the device registers the Limine memory map does not list (the
-    // interrupt controller, the UART, the virtio-mmio window). Which ranges
-    // those are is a fact of the machine, so the platform layer says
-    // (`hal::platform::mmio_regions`); each is mapped page by page as
-    // Device-nGnRnE.
-    for region in crate::hal::platform::mmio_regions() {
-        let mut pa = region.base;
+    // interrupt controller, the UART, the virtio-mmio devices). Which
+    // ranges those are is a fact of the machine, read from the firmware
+    // (`hal::platform::for_each_device_region`); each is mapped page by
+    // page as Device memory.
+    crate::hal::platform::for_each_device_region(|region| {
+        let mut pa = address::align_down(region.base, page_size);
         while pa < region.base + region.size {
             let phys_addr = PhysicalAddress::new(pa);
             let virt_addr = phys_addr.to_virtual(hhdm_offset);
@@ -389,7 +389,7 @@ pub unsafe fn memory_init(
                 .ok();
             pa += page_size;
         }
-    }
+    });
 
     // --- Step 3: activate ---
     page_table.activate();

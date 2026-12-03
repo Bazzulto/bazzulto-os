@@ -1,5 +1,5 @@
 // hal/disk.rs — Block device HAL: BlockDevice trait, global disk registry,
-// and a thin wrapper around platform/qemu_virt/virtio_blk.rs.
+// and a thin wrapper around drivers/virtio/block.rs.
 
 extern crate alloc;
 
@@ -56,13 +56,15 @@ pub trait BlockDevice: Send + Sync {
 // VirtioBlkDevice — wraps the virtio-blk platform functions
 // ---------------------------------------------------------------------------
 
-/// `BlockDevice` implementation backed by one QEMU virt virtio-blk instance.
+/// `BlockDevice` implementation backed by one virtio-blk device.
 ///
-/// `index` identifies which physical device (0 = diska, 1 = diskb, …).
-/// All I/O is delegated to `platform::qemu_virt::virtio_blk`, which
-/// serialises requests per disk with a sleeping lock.
+/// `index` identifies which device (0 = diska, 1 = diskb, …, in the order
+/// the firmware described them). All I/O is delegated to
+/// `drivers::virtio::block`, which serialises requests per disk with a
+/// sleeping lock.
 pub struct VirtioBlkDevice {
     index: usize,
+    name: alloc::string::String,
 }
 
 unsafe impl Send for VirtioBlkDevice {}
@@ -70,31 +72,23 @@ unsafe impl Sync for VirtioBlkDevice {}
 
 impl BlockDevice for VirtioBlkDevice {
     fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> bool {
-        unsafe { crate::platform::qemu_virt::virtio_blk::disk_read_sectors(self.index, lba, count, buf) }
+        unsafe { crate::drivers::virtio::block::disk_read_sectors(self.index, lba, count, buf) }
     }
 
     fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> bool {
-        unsafe { crate::platform::qemu_virt::virtio_blk::disk_write_sectors(self.index, lba, count, buf) }
+        unsafe { crate::drivers::virtio::block::disk_write_sectors(self.index, lba, count, buf) }
     }
 
     fn flush(&self) -> bool {
-        unsafe { crate::platform::qemu_virt::virtio_blk::disk_flush(self.index) }
+        unsafe { crate::drivers::virtio::block::disk_flush(self.index) }
     }
 
     fn sector_count(&self) -> u64 {
-        crate::platform::qemu_virt::virtio_blk::disk_capacity(self.index)
+        crate::drivers::virtio::block::disk_capacity(self.index)
     }
 
     fn name(&self) -> &str {
-        // Return a static string for the first four disks; fall back to "virtio-blk?"
-        // for higher indices (not expected in practice).
-        match self.index {
-            0 => "diska",
-            1 => "diskb",
-            2 => "diskc",
-            3 => "diskd",
-            _ => "disk?",
-        }
+        &self.name
     }
 }
 
@@ -133,26 +127,21 @@ pub fn get_disk(index: usize) -> Option<Arc<dyn BlockDevice>> {
 // Legacy free functions — kept for callers that have not been updated
 // ---------------------------------------------------------------------------
 
-/// Initialise all virtio-blk instances and register them in the disk registry.
-///
-/// Loops from index 0 upward, initialising each instance until
-/// `disk_init_instance` returns `false` (no more devices).
+/// Initialise every virtio-blk device the firmware described and register
+/// each in the disk registry, in order. There is no limit on their number.
 ///
 /// # Safety
-/// Must be called once during kernel boot with IRQs disabled.
+/// Must be called once during single-threaded kernel boot.
 pub unsafe fn init(hhdm_offset: u64) {
-    let mut instance = 0usize;
-    loop {
-        if !crate::platform::qemu_virt::virtio_blk::disk_init_instance(hhdm_offset, instance) {
-            break;
-        }
-        let device: Arc<dyn BlockDevice> = Arc::new(VirtioBlkDevice { index: instance });
+    let count = crate::drivers::virtio::block::init_all(hhdm_offset);
+    for index in 0..count {
+        let name = crate::drivers::virtio::block::disk_name(index);
+        let device: Arc<dyn BlockDevice> = Arc::new(VirtioBlkDevice { index, name });
         register_disk(device);
-        instance += 1;
     }
 }
 
 /// Total capacity in 512-byte sectors for disk 0.
 pub fn capacity() -> u64 {
-    crate::platform::qemu_virt::virtio_blk::disk_capacity(0)
+    crate::drivers::virtio::block::disk_capacity(0)
 }

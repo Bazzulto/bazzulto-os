@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Check that kernel code outside the platform layer hardcodes no board.
+"""Check that the kernel hardcodes no machine.
 
-The rule (CLAUDE.md "No code may hardcode...", release 1.1 phase P1): the
-kernel reaches hardware only through `kernel/src/hal/`, and the facts of one
-machine (addresses, interrupt numbers) live only in `kernel/src/platform/`
-until P2 replaces them with values read from the firmware. Three checks run
-over every `.rs`, `.S` and `.s` file under `kernel/src/`, comments included:
+The rule (CLAUDE.md "No code may hardcode...", release 1.1): every address
+and interrupt number comes from the firmware (since phase P2, the
+devicetree) or the device itself. Phase P1 confined the facts of QEMU
+`virt` to `kernel/src/platform/`; phase P2 removed them, so the checks now
+cover all of `kernel/src/`. Three checks run over every `.rs`, `.S` and
+`.s` file under `kernel/src/`, comments included:
 
-1. `qemu_virt` (the board module's name) outside `platform/` and `hal/`.
-2. A hex literal equal to a QEMU `virt` device address outside `platform/`.
+1. `qemu_virt` (the name of the board module P2 deleted) anywhere.
+2. A hex literal equal to a QEMU `virt` device address.
 3. A constant or variable whose name contains INTID or IRQ, set to nothing
-   but a number literal below 1020, outside `platform/`. INTIDs 1020-1023 are the GIC's
-   special values (IHI 0069 §2.2.1), the same on every machine.
+   but a number literal below 1020. INTIDs 1020-1023 are the GIC's special
+   values (IHI 0069 §2.2.1), the same on every machine.
 
 A hit is accepted only if `tools/hardware_boundary_allowlist.txt` lists its
 file and literal. The list only shrinks: an entry that no longer matches any
@@ -26,8 +27,6 @@ import re
 import sys
 
 KERNEL_SOURCE = pathlib.Path("kernel/src")
-PLATFORM_DIRECTORY = KERNEL_SOURCE / "platform"
-HAL_DIRECTORY = KERNEL_SOURCE / "hal"
 ALLOWLIST_PATH = pathlib.Path("tools/hardware_boundary_allowlist.txt")
 SOURCE_SUFFIXES = {".rs", ".S", ".s"}
 
@@ -69,13 +68,11 @@ def parse_integer(literal):
     return int(literal, 16) if literal.lower().startswith("0x") else int(literal)
 
 
-def findings_in_line(line, inside_platform, inside_hal):
+def findings_in_line(line):
     """Return (literal, reason) pairs for one source line."""
     findings = []
-    if inside_platform:
-        return findings
-    if not inside_hal and BOARD_MODULE.search(line):
-        findings.append(("qemu_virt", "names the board module; go through hal::"))
+    if BOARD_MODULE.search(line):
+        findings.append(("qemu_virt", "names a board module; read the machine from the firmware"))
     for match in HEX_LITERAL.finditer(line):
         value = int(match.group(1).replace("_", ""), 16)
         if value in QEMU_VIRT_DEVICE_ADDRESSES:
@@ -88,18 +85,16 @@ def findings_in_line(line, inside_platform, inside_hal):
 
 def self_test():
     """The rules on known lines, so a broken regex cannot pass silently."""
-    assert findings_in_line("crate::platform::qemu_virt::timer::current_tick()", False, False)
-    assert not findings_in_line("crate::platform::qemu_virt::timer::current_tick()", False, True)
-    assert not findings_in_line("DtbInfo::qemu_virt_defaults()", False, False)
-    assert findings_in_line("UART_BASE = (hhdm + 0x0900_0000) as usize;", False, False)
-    assert findings_in_line("let base: u64 = 0x0A000000;", False, False)
-    assert not findings_in_line("let base: u64 = 0x0A000000;", True, False)
-    assert not findings_in_line("const FLAG: u32 = 0x10000000;", False, False)
-    assert findings_in_line("pub const INTID_UART: u32 = 33;", False, False)
-    assert findings_in_line("const irq_virtio_mmio_base: u32 = 0x30;", False, False)
-    assert not findings_in_line("pub const INTID_SPURIOUS: u32 = 1023;", False, False)
-    assert not findings_in_line("let intid = gic::acknowledge();", False, False)
-    assert not findings_in_line("let intid = 32 + i;", False, False)
+    assert findings_in_line("crate::platform::qemu_virt::timer::current_tick()")
+    assert not findings_in_line("DtbInfo::qemu_virt_defaults()")
+    assert findings_in_line("UART_BASE = (hhdm + 0x0900_0000) as usize;")
+    assert findings_in_line("let base: u64 = 0x0A000000;")
+    assert not findings_in_line("const FLAG: u32 = 0x10000000;")
+    assert findings_in_line("pub const INTID_UART: u32 = 33;")
+    assert findings_in_line("const irq_virtio_mmio_base: u32 = 0x30;")
+    assert not findings_in_line("pub const INTID_SPURIOUS: u32 = 1023;")
+    assert not findings_in_line("let intid = gic::acknowledge();")
+    assert not findings_in_line("let intid = 32 + i;")
 
 
 def load_allowlist():
@@ -124,10 +119,8 @@ def main():
     for path in sorted(KERNEL_SOURCE.rglob("*")):
         if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
             continue
-        inside_platform = PLATFORM_DIRECTORY in path.parents
-        inside_hal = HAL_DIRECTORY in path.parents
         for number, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
-            for literal, reason in findings_in_line(line, inside_platform, inside_hal):
+            for literal, reason in findings_in_line(line):
                 key = (path.as_posix(), literal)
                 if key in allowlist:
                     used_entries.add(key)

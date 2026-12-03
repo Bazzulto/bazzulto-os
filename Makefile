@@ -421,9 +421,20 @@ release: kernel-release disk disk2 $(MKFATIMG_BIN)
 # ---------------------------------------------------------------------------
 
 # Shared QEMU flags — peripherals common to all run targets.
+#
+# The machine is QEMU `virt` with `acpi=off`: edk2 then hands the OS a
+# devicetree instead of ACPI tables, and the kernel reads the machine from
+# it (release 1.1 phase P2). ACPI discovery is phase P3; until then a boot
+# with ACPI is refused with a message. The three variables below select a
+# configuration of the test matrix (`make test-matrix`); the defaults are
+# the reference configuration the full suite runs on.
+QEMU_MACHINE_OPTIONS ?= virt,acpi=off
+QEMU_CPU             ?= cortex-a72
+QEMU_SMP             ?= 1
 QEMU_MACHINE := \
-	    -machine virt \
-	    -cpu cortex-a72 \
+	    -machine $(QEMU_MACHINE_OPTIONS) \
+	    -cpu $(QEMU_CPU) \
+	    -smp $(QEMU_SMP) \
 	    -m 2G \
 	    -bios $(UEFI_FW) \
 	    -device ramfb \
@@ -466,16 +477,50 @@ run: kernel disk disk2
 	$(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP) -display cocoa
 
 # Boot headless and run the regression suite (shell, libc, dynamic linker).
-# The hardware boundary check (no board facts outside kernel/src/platform)
-# and the Rust shell and coreutils unit tests run on the host first.
+# The hardware boundary check (no hardware facts in kernel/src) and the
+# host unit tests (shell, coreutils, BSL, the devicetree reader on every
+# fixture in tests/firmware/) run first; then the full suite on the
+# reference configuration, then the boot subset on the rest of the matrix.
 .PHONY: test
 test: check-hardware-boundary kernel disk disk2
 	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p accounts-tests -p bzinit-tests -p bzdisplayd-tests -p bsl-tests
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
+	$(MAKE) test-matrix
 
-# Fail when kernel code outside kernel/src/platform names the board module
-# or hardcodes a QEMU virt address or an interrupt number (release 1.1 P1).
+# The QEMU configuration matrix (docs/releases/1.1.md, "Testing"): the boot
+# subset (CASE_PREFIX=boot:, the "boot:" cases of tests/run_qemu.py: shell
+# prompt, keyboard, a file written and read, Ctrl-C, the firmware clock,
+# PSCI reboot and power-off) on each configuration besides the reference:
+#   el2      virtualization=on: firmware at EL2, kernel entered at EL2 with
+#            VHE (Cortex-A76 has FEAT_VHE; on an Armv8.0 CPU such as the
+#            A72 Limine enters at EL1), EL2 physical timer, PSCI over SMC
+#   smp4     four CPUs; the three secondary cores stay off
+#   gicv3    gic-version=3: GICv3 redistributor discovery, affinity routing
+#   el2-gicv3-smp4  all three at once
+# One configuration alone: `make test-matrix-el2` (and so on).
+TEST_MATRIX := el2 smp4 gicv3 el2-gicv3-smp4
+
+.PHONY: test-matrix $(addprefix test-matrix-,$(TEST_MATRIX))
+test-matrix: $(addprefix test-matrix-,$(TEST_MATRIX))
+
+test-matrix-el2:
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on QEMU_CPU=cortex-a76
+test-matrix-smp4:
+	$(MAKE) test-boot-subset QEMU_SMP=4
+test-matrix-gicv3:
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3
+test-matrix-el2-gicv3-smp4:
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4
+
+# The boot subset on the configuration the QEMU_* variables select.
+.PHONY: test-boot-subset
+test-boot-subset: kernel disk disk2
+	cp $(KERNEL_ELF) esp/bazzulto.elf
+	CASE_PREFIX=boot: python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
+
+# Fail when kernel code hardcodes a QEMU virt address or an interrupt
+# number, or names a board module (release 1.1 P1, tightened in P2).
 .PHONY: check-hardware-boundary
 check-hardware-boundary:
 	python3 tools/check_hardware_boundary.py

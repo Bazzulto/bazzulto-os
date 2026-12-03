@@ -43,16 +43,16 @@ sequenceDiagram
 Where: [`Makefile`](../../../Makefile) `QEMU_COMMON` and `QEMU_BOOT_ESP`.
 
 What happens:
-QEMU emulates the `virt` board with a Cortex-A72 CPU and 2 GiB of RAM.
+QEMU emulates the `virt` board with a Cortex-A72 CPU and 2 GiB of RAM, with `acpi=off`, so the firmware describes the machine with a devicetree (step 4b).
 `-bios` loads edk2, an open-source UEFI firmware (`edk2-aarch64-code.fd`).
 `-device ramfb` gives the firmware a simple framebuffer, which later becomes the kernel's screen.
 Three virtio block devices are attached: `disk.img` (the Btrfs root, label `BAZZULTO`), `disk2.img` (Btrfs, label `BZZUTHOME`) and the `esp/` directory, which QEMU exposes as a FAT disk (`fat:rw:esp`).
 edk2 scans the disks, finds the EFI System Partition (ESP) and runs its default loader, `esp/EFI/BOOT/BOOTAA64.EFI`, which is Limine.
 
 Why it is done this way: booting through real UEFI firmware and a real bootloader keeps the boot assumptions the same as on hardware, unlike QEMU's `-kernel` shortcut.
-The ESP disk is attached last so that `disk.img` and `disk2.img` keep the first two virtio-mmio slots and are named `diska` and `diskb`.
+The disk order does not matter: the kernel finds the root volume by its Btrfs label (step 11).
 
-Note: the default run has no `-smp` flag, so QEMU starts one CPU. Step 7 matters only with `-smp 2` or more.
+Note: the default run starts one CPU (`QEMU_SMP=1`); `make test-matrix` also boots with four CPUs, at EL2 and with a GICv3 (see [`tests/README.md`](../../../tests/README.md)).
 
 ## Step 2: Limine loads the kernel
 
@@ -98,6 +98,18 @@ The serial port is not usable yet: the HHDM does not map device registers, so th
 `display::store` saves the framebuffer geometry for `sys_framebuffer_map`, which `bzdisplayd` calls in step 17.
 The kernel prints the bootloader name, the HHDM offset, the usable memory and its own load address.
 
+## Step 4b: Phase 1b, which machine is this?
+
+Where: `kernel_main` ("Phase 1b"); [`kernel/src/platform/mod.rs`](../../../kernel/src/platform/mod.rs) `discover`; [`kernel/src/firmware/devicetree/`](../../../kernel/src/firmware/devicetree/README.md).
+
+What happens:
+`kernel_main` passes `discover` two facts from Limine: whether an ACPI RSDP exists and where the devicetree blob is.
+ACPI comes first ([baseline §1](../../specs/arm-platform-baseline.md#1-discovery-where-every-value-comes-from)); until the ACPI reader of phase P3 exists, a machine described by ACPI is refused, which is why QEMU runs with `-machine virt,acpi=off`.
+`Fdt::from_address` checks the blob; `machine::describe` reads the CPUs, the GIC, the timer interrupts, the console UART (`/chosen` `stdout-path`), PSCI, an optional PL031 and every `virtio,mmio` node.
+`discover` refuses the machine, with a `[platform] refused: ...` or `[dt] refused: ...` line on the framebuffer, if the boot CPU is not in `/cpus`, there is no GIC, the timer the kernel needs has no interrupt, or `CNTFRQ_EL0` is 0.
+
+Why it is done this way: nothing in the kernel knows a machine. And it must happen before step 5: Limine maps no device registers, so `memory_init` can map only the ones the description names.
+
 ## Step 5: Phase 2, memory
 
 Where: [`kernel/src/memory/mod.rs`](../../../kernel/src/memory/mod.rs) `memory_init`; `PageTable::activate` in [`kernel/src/memory/virtual_memory.rs`](../../../kernel/src/memory/virtual_memory.rs).
@@ -106,7 +118,8 @@ What happens:
 `memory_init` builds the kernel's own memory setup in four steps.
 
 1. `PhysicalAllocator::init` takes the usable regions of the Limine memory map.
-2. A new `PageTable` maps the kernel image: `.text` executable (`PAGE_FLAGS_KERNEL_CODE`), the rest not executable (`PAGE_FLAGS_KERNEL_DATA`), and leaves `boot_stack_guard` unmapped. It maps the whole HHDM (2 MiB blocks where aligned), plus the GIC, the PL011 and the virtio-mmio window, which are not in the Limine memory map.
+2. A new `PageTable` maps the kernel image: `.text` executable (`PAGE_FLAGS_KERNEL_CODE`), the rest not executable (`PAGE_FLAGS_KERNEL_DATA`), and leaves `boot_stack_guard` unmapped. It maps the whole HHDM (2 MiB blocks where aligned), plus every device register range the machine description names (`hal::platform::for_each_device_region`: the GIC, the console UART, the virtio-mmio windows), which are not in the Limine memory map.
+After `memory_init`, `hal::uart::init` points the UART driver at the `stdout-path` UART, and the first serial line goes out.
 3. `PageTable::activate` writes MAIR_EL1, TCR_EL1 and TTBR1_EL1, then flushes the TLB. From here on the kernel runs on its own page table. TTBR0 walks (user space) stay disabled (`EPD0 = 1`).
 4. `KernelHeap::init` creates the heap one guard page above the kernel image. After this, `alloc` types (`Box`, `Vec`) work.
 
@@ -114,36 +127,34 @@ Why it is done this way: the kernel cannot rely on Limine's tables, because it n
 
 ## Step 6: Phase 3, interrupts and timer
 
-Where: [`kernel/src/hal/platform.rs`](../../../kernel/src/hal/platform.rs) `init`, which forwards to [`kernel/src/platform/qemu_virt/mod.rs`](../../../kernel/src/platform/qemu_virt/mod.rs) `platform_init`; [`kernel/src/arch/arm64/gic/mod.rs`](../../../kernel/src/arch/arm64/gic/mod.rs) `init`; [`kernel/src/arch/arm64/timer.rs`](../../../kernel/src/arch/arm64/timer.rs) `init`; [`kernel/src/arch/arm64/exceptions/mod.rs`](../../../kernel/src/arch/arm64/exceptions/mod.rs) `exceptions_init`.
+Where: [`kernel/src/hal/platform.rs`](../../../kernel/src/hal/platform.rs) `init`, which forwards to [`kernel/src/platform/mod.rs`](../../../kernel/src/platform/mod.rs) `init`; [`kernel/src/arch/arm64/gic/mod.rs`](../../../kernel/src/arch/arm64/gic/mod.rs) `init`; [`kernel/src/arch/arm64/timer.rs`](../../../kernel/src/arch/arm64/timer.rs) `init`; [`kernel/src/arch/arm64/exceptions/mod.rs`](../../../kernel/src/arch/arm64/exceptions/mod.rs) `exceptions_init`.
 
 ```mermaid
 sequenceDiagram
     participant Main as kernel_main
-    participant P as platform_init
-    participant DTB as dtb::parse_dtb
-    participant V as virtio_mmio::enumerate
+    participant P as platform::init
     participant G as gic::init
     participant T as timer::init
-    participant R as rtc::Pl031Rtc
+    participant S as psci::version
+    participant V as virtio::register
     participant E as exceptions_init
     Main->>Main: per_cpu_init(0), the boot CPU's TPIDR_EL1
-    Main->>P: hal::platform::init(hhdm_offset, dtb_phys_addr)
-    P->>DTB: find UART, GIC, timer, memory, CPUs
-    P->>V: probe the virtio-mmio slots
-    P->>G: GICv2 or GICv3, enable INTID 30 (EL1 physical timer)
-    P->>T: arm the generic timer
-    P->>R: read boot wall-clock time
-    R-->>P: seconds, given to hal::clock::set_boot_time
+    Main->>P: hal::platform::init(hhdm_offset, Limine boot time)
+    P->>G: the GIC the devicetree described (v2, or v3 with this PE's redistributor)
+    P->>T: enable the timer INTID from the devicetree, arm CNTV (EL1) or CNTHP (EL2)
+    P->>S: first PSCI call, through the described conduit
+    P->>P: boot time to hal::clock, UART receive interrupt
+    P->>V: probe every virtio,mmio window
     P->>E: VBAR_EL1 = exception_vectors, unmask IRQs
 ```
 
 What happens:
-`platform_init` parses the device tree blob (DTB) that Limine passed, or falls back to `DtbInfo::qemu_virt_defaults`.
-It enumerates the virtio-mmio bus so the disk and keyboard can be found in step 9.
-It registers the timer's handler in the interrupt handler table (`hal::irq::set_handler`), then `gic::init` brings up the Generic Interrupt Controller (GIC), version 2 or 3 depending on the DTB, and it enables interrupt ID 30, the EL1 physical timer.
-`timer::init` arms the timer that drives preemption.
-The PL031 real-time clock gives the wall-clock time at boot; `hal::clock::set_boot_time` keeps it and copies it into the vDSO data page (`vdso_set_boot_rtc_seconds`) so `clock_gettime` can run in user space without a syscall.
-It registers the PL011's receive handler for INTID 33 and enables that interrupt.
+`platform::init` works only from the machine description that step 4b (`discover`) read from the devicetree.
+It brings up the Generic Interrupt Controller (GIC) the devicetree names: a GICv2 at its distributor and CPU interface, or a GICv3, whose redistributor for this CPU it finds by matching `GICR_TYPER` against `MPIDR_EL1`.
+It registers the timer's handler (`hal::irq::set_handler`) for the timer interrupt the devicetree gives and enables it with its trigger, then `timer::init` arms the EL1 virtual timer, or the EL2 physical timer when the kernel runs at EL2.
+It asks the firmware's PSCI its version (the first PSCI call, through the `/psci` `method`).
+The wall-clock time at boot comes from Limine's "Date at Boot" (the firmware read the RTC); `hal::clock::set_boot_time` keeps it and copies it into the vDSO data page (`vdso_set_boot_rtc_seconds`) so `clock_gettime` can run in user space without a syscall.
+It registers the console UART's receive handler for the INTID the devicetree gives and enables that interrupt, and probes every `virtio,mmio` window so the disk and keyboard can be found in step 9.
 From now on every interrupt goes through `hal::irq::dispatch`, which calls the handler registered for its INTID.
 Last, `exceptions_init` writes the vector table address to VBAR_EL1 and clears the IRQ mask (`msr daifclr, #2`).
 
