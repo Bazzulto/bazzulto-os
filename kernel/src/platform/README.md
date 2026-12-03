@@ -38,10 +38,10 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 
 1. Log the machine (`print_machine`): CPUs, GIC, timer INTIDs, console, PSCI, RTC.
 2. `gic::init` with the described controller (refused with the driver's reason if, for example, no redistributor matches the boot CPU).
-3. Register `timer::handle_interrupt` for the timer INTID, enable it at timer priority with its trigger, `timer::init(at_el2)`: CNTHP at EL2, CNTV at EL1.
+3. Register `timer_tick` (which calls `timer::handle_interrupt`) for the timer INTID, enable it at timer priority with its trigger, `timer::init(at_el2)`: CNTHP at EL2, CNTV at EL1.
 4. `psci::version`: the first PSCI call, logged.
 5. The boot time to `hal::clock::set_boot_time` (for `clock_gettime` and the vDSO).
-6. When the console UART has an interrupt: register `uart_interrupt`, enable it, `uart::enable_receive_interrupt`.
+6. When the console UART has an interrupt: register `uart_interrupt`, enable it, `uart::enable_receive_interrupt`; without one, `timer_tick` polls the UART on every tick.
 7. `drivers::virtio::register` for every `virtio,mmio` node with an interrupt.
 8. `exceptions_init`: install the vector table and unmask IRQs.
 

@@ -51,6 +51,10 @@ pub const FRAMEBUFFER_REQUEST_ID: [u64; 4] = [
     0xa3148604f6fab11b,
 ];
 
+/// `memory_model` of an RGB framebuffer (`LIMINE_FRAMEBUFFER_RGB`), the
+/// only model the protocol defines.
+pub const FRAMEBUFFER_MEMORY_MODEL_RGB: u8 = 1;
+
 #[repr(C)]
 pub struct Framebuffer {
     pub address: *mut u32,

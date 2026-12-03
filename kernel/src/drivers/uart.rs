@@ -28,7 +28,8 @@
 // `enable_receive_interrupt` unmasks the receive interrupt; the GIC
 // delivers it to `receive_interrupt`, which drains every received byte into
 // the terminal line discipline (`tty::tty_receive_char`). Without an
-// interrupt the UART is output only.
+// interrupt the platform layer calls `receive_interrupt` from every timer
+// tick instead (polled input).
 //
 // ```mermaid
 // sequenceDiagram

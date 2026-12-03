@@ -93,7 +93,7 @@ The kernel starts exactly one program, [`bzinit`](userspace/system/bzinit/README
 
 ## Layer 6: build and test tooling
 
-The root [`Makefile`](Makefile) builds the kernel, userspace, musl and the disk images; `make test` runs the hardware boundary check, the host unit tests (the devicetree reader included) and the QEMU regression suite, then the boot subset on the other QEMU configurations (`make test-matrix`: EL2, four CPUs, GICv3).
+The root [`Makefile`](Makefile) builds the kernel, userspace, musl and the disk images; `make test` runs the hardware boundary check, the host unit tests (the devicetree reader included) and the QEMU regression suite, then the boot subset on the other QEMU configurations (`make test-matrix`: EL2, four CPUs, GICv3, no framebuffer).
 [`tests/`](tests/README.md) holds C test programs (`libc/`, `dynlink/`) and `run_qemu.py`, which boots QEMU headless, types commands and reads the serial log.
 [`tools/`](tools/README.md) holds the host tools that build the disk images: `mkfs_btrfs` (root and home disks) and `mkfatimg` (FAT32 images, ISO EFI image).
 

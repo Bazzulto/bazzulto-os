@@ -314,35 +314,37 @@ pub unsafe fn memory_init(
         va += page_size;
     }
 
-    // Map the HHDM: all memmap entries through hhdm_offset.
+    // Map the HHDM the way Limine base revision 6 maps it (PROTOCOL.md
+    // "Memory Layout at Entry" and "Caching", aarch64), so every address
+    // that worked before the switch works after it, with the same memory
+    // type:
+    //   usable, bootloader reclaimable, executable and modules, ACPI
+    //   reclaimable, ACPI NVS, reserved-mapped (ACPI tables, EFI runtime)
+    //                         → Normal write-back (MAIR Attr0)
+    //   framebuffer           → the framebuffer's type (MAIR Attr1)
+    //   reserved, bad memory  → not mapped: nothing may touch them
     //
-    // Limine maps the HHDM for ALL physical regions (not just USABLE).
-    // We must replicate this so that after activating our TTBR1:
-    //   - The physical allocator's free-list nodes (in USABLE pages) remain
-    //     accessible via HHDM.
-    //   - MMIO regions that Limine listed (framebuffer, ACPI tables, etc.) are
-    //     still reachable via their HHDM virtual addresses.
-    //
-    // Additionally, device registers such as the UART and the GIC are not
-    // in the Limine memory map; the loop after this one maps them so that
-    // uart::puts() keeps working after the page table switch.
-    //
-    // Attribute selection:
-    //   MEMMAP_USABLE / MEMMAP_BOOTLOADER_RECLAIMABLE → Normal WB (data)
-    //   Everything else → Device-nGnRnE (safe for MMIO; harmless for RAM)
-    use crate::limine::{MEMMAP_BOOTLOADER_RECLAIMABLE, MEMMAP_USABLE};
+    // Device registers are not in the memory map at all; the loop after
+    // this one maps the ones the firmware description names.
+    use crate::limine::{
+        MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_BOOTLOADER_RECLAIMABLE,
+        MEMMAP_KERNEL_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_RESERVED_MAPPED, MEMMAP_USABLE,
+    };
     use virtual_memory::{
-        PAGE_FLAGS_KERNEL_DEVICE,
-        PAGE_FLAGS_KERNEL_DATA_BLOCK, PAGE_FLAGS_KERNEL_DEVICE_BLOCK,
-        BLOCK_SIZE_2MIB,
+        PAGE_FLAGS_KERNEL_DEVICE, PAGE_FLAGS_KERNEL_FRAMEBUFFER, PAGE_FLAGS_KERNEL_FRAMEBUFFER_BLOCK,
+        PAGE_FLAGS_KERNEL_DATA_BLOCK, BLOCK_SIZE_2MIB,
     };
 
     for i in 0..memmap.entry_count as usize {
         let entry = &**memmap.entries.add(i);
-        let is_normal = entry.entry_type == MEMMAP_USABLE
-            || entry.entry_type == MEMMAP_BOOTLOADER_RECLAIMABLE;
-        let flags_4k = if is_normal { PAGE_FLAGS_KERNEL_DATA } else { PAGE_FLAGS_KERNEL_DEVICE };
-        let flags_block = if is_normal { PAGE_FLAGS_KERNEL_DATA_BLOCK } else { PAGE_FLAGS_KERNEL_DEVICE_BLOCK };
+        let (flags_4k, flags_block) = match entry.entry_type {
+            MEMMAP_USABLE | MEMMAP_BOOTLOADER_RECLAIMABLE | MEMMAP_KERNEL_AND_MODULES
+            | MEMMAP_ACPI_RECLAIMABLE | MEMMAP_ACPI_NVS | MEMMAP_RESERVED_MAPPED => {
+                (PAGE_FLAGS_KERNEL_DATA, PAGE_FLAGS_KERNEL_DATA_BLOCK)
+            }
+            MEMMAP_FRAMEBUFFER => (PAGE_FLAGS_KERNEL_FRAMEBUFFER, PAGE_FLAGS_KERNEL_FRAMEBUFFER_BLOCK),
+            _ => continue,
+        };
 
         let base = address::align_down(entry.base, page_size);
         let end = address::align_up(entry.base + entry.length, page_size);

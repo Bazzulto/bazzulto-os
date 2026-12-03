@@ -22,11 +22,13 @@ Source of truth: the Limine protocol specification and `limine.h` in the Limine 
 |---|---|---|
 | `BASE_REVISION` | `base_revision_tag`, `base_revision_supported` | The tag asks for base revision 6; `kernel_main` refuses to boot unless Limine zeroed its third word. |
 | `HHDM_REQUEST` | `HhdmRequest` / `HhdmResponse` | `offset` of the Higher Half Direct Map: every physical address is reachable at `offset + phys`. Used for all MMIO. |
-| `FRAMEBUFFER_REQUEST` | `FramebufferRequest` / `Framebuffer` | `console::init` and `display::store`. |
-| `MEMMAP_REQUEST` | `MemmapRequest` / `MemmapEntry` | Physical memory allocator; only `MEMMAP_USABLE` ranges are taken. |
+| `FRAMEBUFFER_REQUEST` | `FramebufferRequest` / `Framebuffer` | `console::init` and `display::store`, when there is a framebuffer in the RGB 32-bit format (`FRAMEBUFFER_MEMORY_MODEL_RGB`); otherwise the console is the UART only. |
+| `MEMMAP_REQUEST` | `MemmapRequest` / `MemmapEntry` | Physical memory allocator (only `MEMMAP_USABLE` ranges are taken) and the memory type of every HHDM mapping (`memory_init`). Without it the boot is refused. |
 | `KERNEL_ADDRESS_REQUEST` | `KernelAddressRequest` / `KernelAddressResponse` | Physical and virtual base of the kernel image, for the kernel page tables. |
 | `BOOTLOADER_INFO_REQUEST` | `BootloaderInfoRequest` / `BootloaderInfoResponse` | Name and version, printed on the console. |
-| `DEVICE_TREE_BLOB_REQUEST` | `DeviceTreeBlobRequest` / `DeviceTreeBlobResponse` | Address of the Device Tree Blob, passed to `hal::platform::init`. |
+| `DEVICE_TREE_BLOB_REQUEST` | `DeviceTreeBlobRequest` / `DeviceTreeBlobResponse` | HHDM address of the devicetree blob, passed to `hal::platform::discover`, which reads the whole machine from it. |
+| `RSDP_REQUEST` | `RsdpRequest` / `RsdpResponse` | Only whether it is answered: an RSDP means ACPI, which wins over the devicetree and is refused until release 1.1 phase P3. |
+| `DATE_AT_BOOT_REQUEST` | `DateAtBootRequest` / `DateAtBootResponse` | The UNIX time at boot, the start of the wall clock (`platform::init`). |
 | `KERNEL_FILE_REQUEST` | `KernelFileRequest` / `LimineFile` | The `cmdline` string; `root=` selects the root partition. |
 
 `cmdline` comes from the boot entry in `esp/limine.conf`.

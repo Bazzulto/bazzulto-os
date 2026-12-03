@@ -33,8 +33,12 @@ const PAGE_UXN: u64 = 1 << 54;
 
 /// AttrIdx=0 → MAIR byte 0: Normal WB cacheable.  Bits [4:2] = 0b000.
 const PAGE_ATTR_NORMAL: u64 = 0 << 2;
-/// AttrIdx=1 → MAIR byte 1: Device nGnRnE.  Bits [4:2] = 0b001.
-const PAGE_ATTR_DEVICE: u64 = 1 << 2;
+/// AttrIdx=1 → MAIR byte 1: the framebuffer's memory type, as the
+/// bootloader chose it for this platform (Limine base revision 4 and later
+/// keep it in MAIR_EL1.Attr1; `activate` copies it).  Bits [4:2] = 0b001.
+const PAGE_ATTR_FRAMEBUFFER: u64 = 1 << 2;
+/// AttrIdx=2 → MAIR byte 2: Device-nGnRE, for device registers.  Bits [4:2] = 0b010.
+const PAGE_ATTR_DEVICE: u64 = 2 << 2;
 
 /// AP[2:1]=00 (bits [7:6]): EL1 R/W, EL0 no access.
 const PAGE_KERNEL_READWRITE: u64 = 0 << 6;
@@ -85,12 +89,12 @@ pub const PAGE_FLAGS_KERNEL_DATA_BLOCK: u64 = PAGE_BLOCK_VALID
     | PAGE_PXN
     | PAGE_UXN;
 
-/// Device MMIO mapped as 2 MiB block.
-pub const PAGE_FLAGS_KERNEL_DEVICE_BLOCK: u64 = PAGE_BLOCK_VALID
+/// The framebuffer in the kernel's HHDM, as a 2 MiB block.
+pub const PAGE_FLAGS_KERNEL_FRAMEBUFFER_BLOCK: u64 = PAGE_BLOCK_VALID
     | PAGE_ACCESS_FLAG
     | PAGE_KERNEL_READWRITE
-    | PAGE_ATTR_DEVICE
-    | PAGE_SH_OUTER
+    | PAGE_ATTR_FRAMEBUFFER
+    | PAGE_SH_INNER
     | PAGE_PXN
     | PAGE_UXN;
 
@@ -118,7 +122,30 @@ pub const PAGE_FLAGS_KERNEL_DATA: u64 = PAGE_VALID
     | PAGE_PXN
     | PAGE_UXN;
 
-/// Device MMIO (GIC, UART, framebuffer): Device-nGnRnE, Outer Shareable.
+/// The framebuffer in the kernel's HHDM, one page.
+pub const PAGE_FLAGS_KERNEL_FRAMEBUFFER: u64 = PAGE_VALID
+    | PAGE_TABLE
+    | PAGE_ACCESS_FLAG
+    | PAGE_KERNEL_READWRITE
+    | PAGE_ATTR_FRAMEBUFFER
+    | PAGE_SH_INNER
+    | PAGE_PXN
+    | PAGE_UXN;
+
+/// The framebuffer mapped into bzdisplayd (`sys_framebuffer_map`): user
+/// read-write, never executable, same memory type as the kernel's view so
+/// the two mappings agree (ARM ARM DDI 0487 §B2.8, "mismatched memory
+/// attributes").
+pub const PAGE_FLAGS_USER_FRAMEBUFFER: u64 = PAGE_VALID
+    | PAGE_TABLE
+    | PAGE_ACCESS_FLAG
+    | PAGE_USER_READWRITE
+    | PAGE_ATTR_FRAMEBUFFER
+    | PAGE_SH_INNER
+    | PAGE_PXN
+    | PAGE_UXN;
+
+/// Device registers (GIC, UART, virtio): Device-nGnRE, Outer Shareable.
 pub const PAGE_FLAGS_KERNEL_DEVICE: u64 = PAGE_VALID
     | PAGE_TABLE
     | PAGE_ACCESS_FLAG
@@ -667,12 +694,24 @@ impl PageTable {
         // Reference: ARM ARM DDI 0487 D17.2.97.
         //
         // Attr0 = 0xFF: Normal WB Non-Transient RA+WA (inner and outer).
-        //   Used by PAGE_ATTR_NORMAL pages (kernel code, data, heap).
-        // Attr1 = 0x00: Device-nGnRnE.
-        //   Used by PAGE_ATTR_DEVICE pages (GIC, UART, framebuffer).
+        //   Used by PAGE_ATTR_NORMAL pages (kernel code, data, heap, the
+        //   RAM-like regions of the memory map).
+        // Attr1 = Limine's own Attr1, the framebuffer's memory type "correct
+        //   for use with the framebuffer on the platform" (Limine PROTOCOL.md,
+        //   "Caching", aarch64, base revision 4 and later): typically Normal
+        //   Non-cacheable (0x44), the Arm equivalent of write-combining.
+        //   Read from MAIR_EL1 before it is overwritten here, so it is
+        //   Limine's value the first time and the same value afterwards.
+        // Attr2 = 0x04: Device-nGnRE, for device registers (baseline §4:
+        //   "Device registers are mapped Device-nGnRE").
+        // Encodings: ARM ARM DDI 0487 §D19.2.97 MAIR_EL1, Attr<n> fields.
         // -----------------------------------------------------------------------
-        let mair: u64 = (0xFF_u64 << 0) // Attr0: Normal WB
-                      | (0x00_u64 << 8); // Attr1: Device nGnRnE
+        let entry_mair: u64;
+        unsafe { core::arch::asm!("mrs {}, mair_el1", out(reg) entry_mair) };
+        let framebuffer_attribute = (entry_mair >> 8) & 0xFF;
+        let mair: u64 = 0xFF_u64              // Attr0: Normal WB
+                      | (framebuffer_attribute << 8) // Attr1: the framebuffer's type
+                      | (0x04_u64 << 16);     // Attr2: Device-nGnRE
 
         // -----------------------------------------------------------------------
         // TCR_EL1 — Translation Control Register

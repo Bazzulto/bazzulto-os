@@ -340,38 +340,36 @@ pub extern "C" fn kernel_main() -> ! {
     // mapped them (Phase 2). Until then the framebuffer, which Limine maps,
     // is the only console.
 
-    // --- Step 2: initialise framebuffer console ---
-    let fb = unsafe {
-        if FRAMEBUFFER_REQUEST.response.is_null() {
-            uart::puts("FATAL: no framebuffer response\r\n");
-            halt();
+    // --- Step 2: the framebuffer, if the machine has one ---
+    // A machine without a screen boots with the UART as its only console;
+    // a framebuffer in a format the console cannot draw is left alone
+    // (baseline §12). Either way the reason is printed once the UART is up.
+    // Only the first framebuffer is used: the UEFI GOP mode Limine chose.
+    let framebuffer_problem: Option<(u16, u8)> = unsafe {
+        let response = FRAMEBUFFER_REQUEST.response;
+        if response.is_null() || (*response).framebuffer_count < 1 {
+            Some((0, 0))
+        } else {
+            let fb = &**(*response).framebuffers;
+            if fb.memory_model != limine::FRAMEBUFFER_MEMORY_MODEL_RGB || fb.bpp != 32 {
+                Some((fb.bpp, fb.memory_model))
+            } else {
+                // The console early, so a refusal or a panic shows on screen.
+                console::init(fb.address, fb.width, fb.height, fb.pitch);
+                // For sys_framebuffer_map (bzdisplayd).
+                display::store(
+                    fb.address,
+                    fb.width, fb.height, fb.pitch,
+                    fb.bpp,
+                    fb.red_mask_size,   fb.red_mask_shift,
+                    fb.green_mask_size, fb.green_mask_shift,
+                    fb.blue_mask_size,  fb.blue_mask_shift,
+                    hhdm_offset,
+                );
+                None
+            }
         }
-        let resp = &*FRAMEBUFFER_REQUEST.response;
-        if resp.framebuffer_count < 1 {
-            uart::puts("FATAL: no framebuffers\r\n");
-            halt();
-        }
-        &**resp.framebuffers
     };
-
-    // Initialise the framebuffer console early so that fatal errors are
-    // visible on screen, not only on the serial port.
-    unsafe {
-        console::init(fb.address, fb.width, fb.height, fb.pitch);
-    }
-
-    // Store framebuffer info for sys_framebuffer_map (userspace display server).
-    unsafe {
-        display::store(
-            fb.address,
-            fb.width, fb.height, fb.pitch,
-            fb.bpp,
-            fb.red_mask_size,   fb.red_mask_shift,
-            fb.green_mask_size, fb.green_mask_shift,
-            fb.blue_mask_size,  fb.blue_mask_shift,
-            hhdm_offset,
-        );
-    }
 
     console::println(concat!("Bazzulto OS ", bazzulto_release!(), " booting..."));
 
@@ -402,8 +400,7 @@ pub extern "C" fn kernel_main() -> ! {
     // --- Step 5: count usable physical memory ---
     let usable_pages = unsafe {
         if MEMMAP_REQUEST.response.is_null() {
-            uart::puts("FATAL: no memory map\r\n");
-            halt();
+            platform::refuse("no memory map from the bootloader (Limine Memory Map Feature, BBR DEN0044 §6.4.1)");
         }
         let resp = &*MEMMAP_REQUEST.response;
         let mut pages: u64 = 0;
@@ -469,8 +466,7 @@ pub extern "C" fn kernel_main() -> ! {
     // Kernel address: needed to map the kernel image into our own page table.
     let (kernel_phys_base, kernel_virt_base) = unsafe {
         if KERNEL_ADDRESS_REQUEST.response.is_null() {
-            uart::puts("FATAL: no kernel address response\r\n");
-            halt();
+            platform::refuse("no executable address from the bootloader (Limine Executable Address Feature)");
         }
         let resp = &*KERNEL_ADDRESS_REQUEST.response;
         (resp.physical_base, resp.virtual_base)
@@ -478,8 +474,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     let memmap_resp = unsafe {
         if MEMMAP_REQUEST.response.is_null() {
-            uart::puts("FATAL: no memmap response\r\n");
-            halt();
+            platform::refuse("no memory map from the bootloader (Limine Memory Map Feature, BBR DEN0044 §6.4.1)");
         }
         &*MEMMAP_REQUEST.response
     };
@@ -517,6 +512,16 @@ pub extern "C" fn kernel_main() -> ! {
     unsafe { hal::uart::init(hhdm_offset) };
     uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
     uart::puts("Phase 2 complete.\r\n");
+    match framebuffer_problem {
+        None => {}
+        Some((0, 0)) => uart::puts("[display] no framebuffer: the console is the UART only\r\n"),
+        Some((bits_per_pixel, memory_model)) => {
+            use core::fmt::Write;
+            let _ = write!(uart::UartWriter,
+                "[display] framebuffer format {} bpp model {} not supported: no screen console\r\n",
+                bits_per_pixel, memory_model);
+        }
+    }
     {
         use core::fmt::Write;
         let level = arch::arm64::cpu::current_exception_level();

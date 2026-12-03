@@ -176,7 +176,7 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
     // Timer: CNTHP at EL2, CNTV at EL1; `discover` checked the interrupt.
     let timer_interrupt = if at_el2 { machine.timer.physical_el2 } else { machine.timer.virtual_el1 };
     let timer_interrupt = timer_interrupt.expect("checked by discover");
-    crate::hal::irq::set_handler(timer_interrupt.intid, timer::handle_interrupt, 0);
+    crate::hal::irq::set_handler(timer_interrupt.intid, timer_tick, 0);
     gic::enable_interrupt(timer_interrupt.intid, gic::InterruptPriority::Timer, timer_interrupt.trigger);
     timer::init(at_el2);
 
@@ -209,11 +209,19 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
     };
     crate::hal::clock::set_boot_time(boot_seconds);
 
-    // Serial input by interrupt, when the UART has one; otherwise output only.
-    if let Some(ConsoleUart { interrupt: Some(interrupt), .. }) = console_uart() {
-        crate::hal::irq::set_handler(interrupt.intid, uart_interrupt, 0);
-        crate::hal::irq::enable(interrupt);
-        uart::enable_receive_interrupt();
+    // Serial input by interrupt when the UART has one; otherwise the timer
+    // tick polls it (baseline §7: polled operation is allowed).
+    match console_uart() {
+        Some(ConsoleUart { interrupt: Some(interrupt), .. }) => {
+            crate::hal::irq::set_handler(interrupt.intid, uart_interrupt, 0);
+            crate::hal::irq::enable(interrupt);
+            uart::enable_receive_interrupt();
+        }
+        Some(ConsoleUart { interrupt: None, .. }) => {
+            UART_INPUT_POLLED.store(true, core::sync::atomic::Ordering::Relaxed);
+            uart::puts("UART: no interrupt described: input polled every tick\r\n");
+        }
+        None => {}
     }
 
     // The virtio-mmio devices; their drivers start later (`hal::disk`,
@@ -275,6 +283,18 @@ fn print_machine(machine: &MachineDescription, at_el2: bool) {
     });
     if let Some(rtc) = machine.real_time_clock {
         let _ = write!(out, "  PL031 RTC at {:#x}\r\n", rtc.base);
+    }
+}
+
+/// Set when the console UART has no interrupt: `timer_tick` reads it.
+static UART_INPUT_POLLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The timer interrupt handler: the tick, and serial input when it is polled.
+fn timer_tick(argument: usize) {
+    timer::handle_interrupt(argument);
+    if UART_INPUT_POLLED.load(core::sync::atomic::Ordering::Relaxed) {
+        // SAFETY: IRQ context, after `uart::init`; reading an empty UART is harmless.
+        unsafe { uart::receive_interrupt() };
     }
 }
 

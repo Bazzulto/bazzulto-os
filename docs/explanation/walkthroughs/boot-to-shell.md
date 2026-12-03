@@ -52,11 +52,11 @@ edk2 scans the disks, finds the EFI System Partition (ESP) and runs its default 
 Why it is done this way: booting through real UEFI firmware and a real bootloader keeps the boot assumptions the same as on hardware, unlike QEMU's `-kernel` shortcut.
 The disk order does not matter: the kernel finds the root volume by its Btrfs label (step 11).
 
-Note: the default run starts one CPU (`QEMU_SMP=1`); `make test-matrix` also boots with four CPUs, at EL2 and with a GICv3 (see [`tests/README.md`](../../../tests/README.md)).
+Note: the default run starts one CPU (`QEMU_SMP=1`); `make test-matrix` also boots with four CPUs, at EL2, with a GICv3 and without a framebuffer (see [`tests/README.md`](../../../tests/README.md)).
 
 ## Step 2: Limine loads the kernel
 
-Where: [`esp/limine.conf`](../../../esp/limine.conf); request structures in [`kernel/src/main.rs`](../../../kernel/src/main.rs) (`BASE_REVISION`, `FRAMEBUFFER_REQUEST`, `HHDM_REQUEST`, `MEMMAP_REQUEST`, `KERNEL_ADDRESS_REQUEST`, `BOOTLOADER_INFO_REQUEST`, `DEVICE_TREE_BLOB_REQUEST`, `KERNEL_FILE_REQUEST`) and their types in [`kernel/src/limine/mod.rs`](../../../kernel/src/limine/mod.rs).
+Where: [`esp/limine.conf`](../../../esp/limine.conf); request structures in [`kernel/src/main.rs`](../../../kernel/src/main.rs) (`BASE_REVISION`, `FRAMEBUFFER_REQUEST`, `HHDM_REQUEST`, `MEMMAP_REQUEST`, `KERNEL_ADDRESS_REQUEST`, `BOOTLOADER_INFO_REQUEST`, `DEVICE_TREE_BLOB_REQUEST`, `RSDP_REQUEST`, `DATE_AT_BOOT_REQUEST`, `KERNEL_FILE_REQUEST`) and their types in [`kernel/src/limine/mod.rs`](../../../kernel/src/limine/mod.rs).
 
 What happens:
 Limine reads `limine.conf`.
@@ -94,7 +94,7 @@ What happens:
 `kernel_main` reads the HHDM offset first, because every access to physical memory goes through it.
 It checks that Limine honoured base revision 6 (the third word of `BASE_REVISION` is 0) and otherwise stops with `[platform] refused: bootloader does not support Limine base revision 6`.
 The serial port is not usable yet: the HHDM does not map device registers, so the UART starts only after step 5 has mapped them.
-`console::init` records the framebuffer for the panic screen, so later fatal errors show on screen too; nothing else in the kernel draws there.
+If Limine found a framebuffer in the RGB, 32 bits per pixel format, `console::init` records it for the panic and refusal screens, so fatal errors show on screen too; nothing else in the kernel draws there. Without one (or in another format) the machine boots with the UART as its only console, and the reason is printed once the UART is up (`[display] ...`).
 `display::store` saves the framebuffer geometry for `sys_framebuffer_map`, which `bzdisplayd` calls in step 17.
 The kernel prints the bootloader name, the HHDM offset, the usable memory and its own load address.
 
@@ -118,9 +118,9 @@ What happens:
 `memory_init` builds the kernel's own memory setup in four steps.
 
 1. `PhysicalAllocator::init` takes the usable regions of the Limine memory map.
-2. A new `PageTable` maps the kernel image: `.text` executable (`PAGE_FLAGS_KERNEL_CODE`), the rest not executable (`PAGE_FLAGS_KERNEL_DATA`), and leaves `boot_stack_guard` unmapped. It maps the whole HHDM (2 MiB blocks where aligned), plus every device register range the machine description names (`hal::platform::for_each_device_region`: the GIC, the console UART, the virtio-mmio windows), which are not in the Limine memory map.
+2. A new `PageTable` maps the kernel image: `.text` executable (`PAGE_FLAGS_KERNEL_CODE`), the rest not executable (`PAGE_FLAGS_KERNEL_DATA`), and leaves `boot_stack_guard` unmapped. It maps the HHDM as Limine base revision 6 does (RAM-like regions write-back, the framebuffer with its own type, reserved memory not at all; 2 MiB blocks where aligned), plus every device register range the machine description names (`hal::platform::for_each_device_region`: the GIC, the console UART, the virtio-mmio windows), which are not in the Limine memory map.
 After `memory_init`, `hal::uart::init` points the UART driver at the `stdout-path` UART, and the first serial line goes out.
-3. `PageTable::activate` writes MAIR_EL1, TCR_EL1 and TTBR1_EL1, then flushes the TLB. From here on the kernel runs on its own page table. TTBR0 walks (user space) stay disabled (`EPD0 = 1`).
+3. `PageTable::activate` writes MAIR_EL1 (Attr0 write-back, Attr1 the framebuffer's type that Limine left there, Attr2 Device-nGnRE), TCR_EL1 and TTBR1_EL1, then flushes the TLB. From here on the kernel runs on its own page table. TTBR0 walks (user space) stay disabled (`EPD0 = 1`).
 4. `KernelHeap::init` creates the heap one guard page above the kernel image. After this, `alloc` types (`Box`, `Vec`) work.
 
 Why it is done this way: the kernel cannot rely on Limine's tables, because it needs its own permissions (code not writable, data not executable) and its own allocator to own the table pages.

@@ -43,8 +43,9 @@ The full suite runs on the reference configuration: QEMU `virt` with `acpi=off` 
 | `make test-matrix-smp4` | default / default / `4` | four CPUs listed, three left powered off |
 | `make test-matrix-gicv3` | `virt,acpi=off,gic-version=3` | GICv3: redistributor found by affinity, affinity routing |
 | `make test-matrix-el2-gicv3-smp4` | all three | the combination |
+| `make test-matrix-uart-only` | default, without `-device ramfb` (`QEMU_SCREEN=`) | no framebuffer: the kernel and the shell use the PL011 only |
 
-Any configuration can also be run by hand: `make test-boot-subset QEMU_MACHINE_OPTIONS=... QEMU_CPU=... QEMU_SMP=...`, or the full suite with `make test` and the same variables. The EL2 configuration needs a CPU with FEAT_VHE: on an Armv8.0 CPU (the A72) Limine enters the kernel at EL1 even with `virtualization=on`. The ACPI configurations of the release 1.1 plan start in phase P3.
+Any configuration can also be run by hand: `make test-boot-subset QEMU_MACHINE_OPTIONS=... QEMU_CPU=... QEMU_SMP=... QEMU_SCREEN=...`, or the full suite with `make test` and the same variables. The EL2 configuration needs a CPU with FEAT_VHE: on an Armv8.0 CPU (the A72) Limine enters the kernel at EL1 even with `virtualization=on`. The ACPI configurations of the release 1.1 plan start in phase P3.
 `Guest.__init__` removes the `-monitor`, `-serial` and `-display` options from that command line.
 It adds its own: no display, serial output to a temporary `serial.log`, and the monitor on a local TCP port.
 

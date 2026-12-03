@@ -431,13 +431,14 @@ release: kernel-release disk disk2 $(MKFATIMG_BIN)
 QEMU_MACHINE_OPTIONS ?= virt,acpi=off
 QEMU_CPU             ?= cortex-a72
 QEMU_SMP             ?= 1
+QEMU_SCREEN          ?= -device ramfb
 QEMU_MACHINE := \
 	    -machine $(QEMU_MACHINE_OPTIONS) \
 	    -cpu $(QEMU_CPU) \
 	    -smp $(QEMU_SMP) \
 	    -m 2G \
 	    -bios $(UEFI_FW) \
-	    -device ramfb \
+	    $(QEMU_SCREEN) \
 	    -device virtio-keyboard-device,bus=virtio-mmio-bus.0 \
 	    -monitor none \
 	    -serial stdio \
@@ -498,8 +499,9 @@ test: check-hardware-boundary kernel disk disk2
 #   smp4     four CPUs; the three secondary cores stay off
 #   gicv3    gic-version=3: GICv3 redistributor discovery, affinity routing
 #   el2-gicv3-smp4  all three at once
+#   uart-only  no framebuffer device: the console is the PL011 only
 # One configuration alone: `make test-matrix-el2` (and so on).
-TEST_MATRIX := el2 smp4 gicv3 el2-gicv3-smp4
+TEST_MATRIX := el2 smp4 gicv3 el2-gicv3-smp4 uart-only
 
 .PHONY: test-matrix $(addprefix test-matrix-,$(TEST_MATRIX))
 test-matrix: $(addprefix test-matrix-,$(TEST_MATRIX))
@@ -512,6 +514,8 @@ test-matrix-gicv3:
 	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3
 test-matrix-el2-gicv3-smp4:
 	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4
+test-matrix-uart-only:
+	$(MAKE) test-boot-subset QEMU_SCREEN=
 
 # The boot subset on the configuration the QEMU_* variables select.
 .PHONY: test-boot-subset
