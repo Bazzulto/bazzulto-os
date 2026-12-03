@@ -96,3 +96,13 @@ fn a_run_longer_than_the_window_resets_the_count() {
     // Exactly the window still counts as quick.
     assert_eq!(decide_after_exit(&defaults, 0, 10_000), (1, ExitDecision::RestartAfterSeconds(1)));
 }
+
+#[test]
+fn only_a_normal_exit_with_status_69_is_unavailable() {
+    // POSIX wait status: exit code in bits 15:8, a signal in bits 6:0.
+    assert!(exited_unavailable(69 << 8));
+    assert!(!exited_unavailable(1 << 8));
+    assert!(!exited_unavailable(0));
+    // Killed by signal 69 & 0x7F is not an exit with code 69.
+    assert!(!exited_unavailable((69 << 8) | 9));
+}

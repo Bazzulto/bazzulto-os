@@ -50,13 +50,23 @@ const ERROR_OUTPUT_FD: i32 = 3;
 /// Where the scrollback size is configured (bzdisplayd README).
 const CONFIG_PATH: &[u8] = b"/system/config/bzdisplayd.conf\0";
 
+/// Exit status for "this machine has no screen I can draw on": bzinit's
+/// `EXIT_UNAVAILABLE` (`EX_UNAVAILABLE`, BSD `<sysexits.h>`), which bzinit
+/// takes as a final failure and does not restart (bzinit README, "Restart").
+const EXIT_UNAVAILABLE: i32 = 69;
+
 fn main() {
     // --- Step 1: map the framebuffer ---
+    // No framebuffer, or one in a format the renderer cannot draw, is a
+    // fact of the machine (baseline §12: a machine without a screen boots
+    // with the UART console only): exit EXIT_UNAVAILABLE so bzinit does not
+    // restart a display server that can never start. A failed mapping may
+    // be transient and exits 1, which bzinit retries.
     let mut surface = match FramebufferSurface::open() {
         Ok(surface) => surface,
         Err(FramebufferError::NotAvailable) => {
-            write_stderr("bzdisplayd: no framebuffer available (headless?)\n");
-            raw::raw_exit(1);
+            write_stderr("bzdisplayd: no framebuffer: no screen console on this machine; not restarting (exit 69)\n");
+            raw::raw_exit(EXIT_UNAVAILABLE);
         }
         Err(FramebufferError::MappingFailed) => {
             write_stderr("bzdisplayd: sys_framebuffer_map failed\n");
@@ -65,8 +75,8 @@ fn main() {
         Err(FramebufferError::UnsupportedFormat(reason)) => {
             write_stderr("bzdisplayd: unsupported framebuffer pixel format: ");
             write_stderr(reason);
-            write_stderr("\n");
-            raw::raw_exit(1);
+            write_stderr("; not restarting (exit 69)\n");
+            raw::raw_exit(EXIT_UNAVAILABLE);
         }
     };
 

@@ -14,6 +14,10 @@
 //!   was healthy: the count starts again from zero.
 //! - After `restart_limit` quick exits in a row (default 5) the service is
 //!   `failed` and stays down until `bzctl start` or `bzctl restart`.
+//! - A service that exits with status `EXIT_UNAVAILABLE` (69) says it cannot
+//!   run on this machine at all (bzdisplayd without a framebuffer): it is
+//!   `failed` at once, whatever `restart` says, because starting it again
+//!   cannot change the hardware.
 
 use crate::toml_parser::ParsedToml;
 
@@ -61,6 +65,17 @@ impl ServicePolicy {
             autostart: toml.get_string("Service", "autostart") != Some("false"),
         }
     }
+}
+
+/// The exit status a service uses to say "this machine cannot run me; do
+/// not restart me": `EX_UNAVAILABLE` from BSD `<sysexits.h>` ("a service is
+/// unavailable ... a support program or file does not exist").
+pub const EXIT_UNAVAILABLE: i32 = 69;
+
+/// True when the POSIX-encoded wait status `exit_status` is a normal exit
+/// (bits 6:0 zero) with exit code `EXIT_UNAVAILABLE` (bits 15:8).
+pub fn exited_unavailable(exit_status: i32) -> bool {
+    exit_status & 0x7F == 0 && (exit_status >> 8) & 0xFF == EXIT_UNAVAILABLE
 }
 
 /// What bzinit does after a `restart = "always"` service exits.
