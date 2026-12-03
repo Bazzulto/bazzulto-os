@@ -15,6 +15,8 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
+use crate::firmware::devicetree::machine::Trigger;
+
 // ---------------------------------------------------------------------------
 // Interrupt IDs (INTID)
 //
@@ -55,6 +57,11 @@ const GICD_IPRIORITYR_BASE: usize = 0x400;
 /// Note: PPIs (INTID 0–31) have read-only ITARGETSR; only write for SPIs (32+).
 /// IHI 0048B §4.3.12.
 const GICD_ITARGETSR_BASE: usize = 0x800;
+
+/// GICD_ICFGR — Interrupt Configuration Registers, two bits per INTID; the
+/// upper bit of a field set means edge-triggered, clear means level.
+/// IHI 0048B §4.3.13.
+const GICD_ICFGR_BASE: usize = 0xC00;
 
 // ---------------------------------------------------------------------------
 // GICC (CPU Interface) register offsets
@@ -106,6 +113,8 @@ pub struct GicV2 {
     gicd_base: usize,
     /// Virtual base address of the GIC CPU interface (physical base + HHDM offset).
     gicc_base: usize,
+    /// The CPU target mask of the PE running the kernel, for SPI routing.
+    this_cpu_target: u32,
 }
 
 impl GicV2 {
@@ -118,6 +127,7 @@ impl GicV2 {
         Self {
             gicd_base: (gicd_phys + hhdm_offset) as usize,
             gicc_base: (gicc_phys + hhdm_offset) as usize,
+            this_cpu_target: 0,
         }
     }
 
@@ -126,7 +136,7 @@ impl GicV2 {
     /// Initialization order per IHI 0048B §4.4.2:
     ///   1. Disable the distributor (GICD_CTLR = 0).
     ///   2. Set default priorities for all SPIs.
-    ///   3. Route all SPIs to CPU 0.
+    ///   3. Route all SPIs to this PE (its own GICD_ITARGETSR0 byte).
     ///   4. Enable the distributor (GICD_CTLR = 1).
     ///   5. Set the priority mask to allow all interrupts.
     ///   6. Enable the CPU interface (GICC_CTLR = 1).
@@ -135,7 +145,13 @@ impl GicV2 {
     ///
     /// # Safety
     /// Must be called from EL1, exactly once, before any interrupts are unmasked.
-    pub unsafe fn init(&self) {
+    pub unsafe fn init(&mut self) {
+        // Which CPU interface bit is this PE's: GICD_ITARGETSR0-7 (INTIDs
+        // 0-31) are banked, and each field "returns a value that corresponds
+        // only to the processor reading the register" (IHI 0048B §4.3.12).
+        // A uniprocessor GIC reads 0 here and ignores target writes.
+        self.this_cpu_target = self.gicd_read(GICD_ITARGETSR_BASE) & 0xFF;
+
         // Step 1: disable the distributor during configuration.
         // IHI 0048B §4.3.1.
         self.gicd_write(GICD_CTLR, 0);
@@ -151,12 +167,12 @@ impl GicV2 {
             self.set_priority(intid, PRIORITY_DEFAULT);
         }
 
-        // Step 3: route all SPIs to CPU 0.
+        // Step 3: route all SPIs to this PE.
         // PPIs (INTID 16–31) have read-only ITARGETSR; skip them.
         // IHI 0048B §4.3.12.
         for i in 0..spi_count {
             let intid = 32 + i;
-            self.set_target(intid, 0x01); // CPU 0 target mask
+            self.set_target(intid, self.this_cpu_target);
         }
 
         // Step 4: enable the distributor.
@@ -177,19 +193,29 @@ impl GicV2 {
     /// `priority`: 0 = highest, 0xFF = lowest.
     ///
     /// For PPIs (INTID 16–31), ITARGETSR is read-only; target routing is
-    /// not written.  For SPIs (INTID 32+) the interrupt is routed to CPU 0.
+    /// not written.  For SPIs (INTID 32+) the interrupt is routed to this PE.
     ///
     /// # Panics
     /// Panics (in debug builds) if `intid >= 1023`.
-    pub unsafe fn enable_interrupt(&self, intid: u32, priority: u32) {
+    pub unsafe fn enable_interrupt(&self, intid: u32, priority: u32, trigger: Trigger) {
         debug_assert!(intid < INTID_SPURIOUS, "invalid INTID");
 
         // Set priority.
         self.set_priority(intid, priority);
 
-        // Route SPI to CPU 0 (skip PPIs — their ITARGETSR is read-only).
+        // Edge or level, as the firmware described it. SGI fields are
+        // read-only; a PPI's may be too (IHI 0048B §4.3.13), then the write
+        // is ignored and the hardware's fixed configuration stands.
+        if intid >= 16 {
+            let offset = GICD_ICFGR_BASE + (intid / 16) as usize * 4;
+            let edge_bit = 2u32 << ((intid % 16) * 2);
+            let value = self.gicd_read(offset);
+            self.gicd_write(offset, if trigger == Trigger::Edge { value | edge_bit } else { value & !edge_bit });
+        }
+
+        // Route SPIs to this PE (skip PPIs — their ITARGETSR is read-only).
         if intid >= 32 {
-            self.set_target(intid, 0x01);
+            self.set_target(intid, self.this_cpu_target);
         }
 
         // Set-enable: write 1 to the bit corresponding to `intid`.
@@ -198,32 +224,6 @@ impl GicV2 {
         let reg_index = (intid / 32) as usize;
         let bit_mask  = 1u32 << (intid % 32);
         self.gicd_write(GICD_ISENABLER_BASE + reg_index * 4, bit_mask);
-    }
-
-    /// Initialise the GIC CPU interface for the calling core.
-    ///
-    /// Called by each AP during SMP bringup.  The distributor (GICD) is
-    /// already configured by the BSP's `init()` call; this function only
-    /// re-runs the per-CPU steps (steps 5 and 6 of the full init sequence):
-    ///
-    ///   - Set the priority mask to allow all priorities (GICC_PMR = 0xFF).
-    ///   - Enable the CPU interface (GICC_CTLR = 1).
-    ///
-    /// The timer PPI is banked per CPU; it is enabled
-    /// in the per-CPU GICD_ISENABLER[0] and GICD_IPRIORITYR registers here
-    /// so that the timer interrupt is delivered to this core.
-    ///
-    /// # Safety
-    /// Must be called from EL1 on the AP being initialised, after the BSP
-    /// has completed `init()`.
-    pub unsafe fn cpu_interface_init(&self) {
-        // Set the priority mask to allow all interrupts.
-        // IHI 0048B §4.4.2.
-        self.gicc_write(GICC_PMR, PRIORITY_MASK_ALL);
-
-        // Enable the CPU interface on this core.
-        // IHI 0048B §4.4.1.
-        self.gicc_write(GICC_CTLR, 1);
     }
 
     /// Acknowledge the highest-priority pending interrupt.

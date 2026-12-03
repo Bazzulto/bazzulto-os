@@ -1,35 +1,35 @@
-// hal/platform.rs - Bring-up of the machine and of each secondary core.
+// hal/platform.rs - Discovery and bring-up of the machine.
 //
-// `init` runs the board's bring-up order once, on the boot CPU;
-// `secondary_cpu_init` runs the per-core part on each other core. Until P2
-// both forward to `platform::qemu_virt`, the only board module.
+// `discover` reads the firmware's description of the machine (the
+// devicetree in release 1.1 phase P2) and refuses a machine the Arm
+// platform baseline does not accept; `for_each_device_region` gives
+// `memory_init` the device registers to map; `init` brings the devices up
+// on the boot CPU (the only CPU that runs in release 1.1). All three
+// forward to `platform`.
 
-use super::MmioRegion;
+use crate::firmware::devicetree::machine::Region;
+
+/// See `platform::discover`.
+///
+/// # Safety
+/// As `platform::discover`.
+pub unsafe fn discover(acpi_present: bool, devicetree: Option<*const u8>) {
+    crate::platform::discover(acpi_present, devicetree);
+}
 
 /// Device register ranges the kernel page table must map, because the
 /// firmware memory map does not list them.
-pub fn mmio_regions() -> &'static [MmioRegion] {
-    crate::platform::qemu_virt::platform_mmio_regions()
+pub fn for_each_device_region(visit: impl FnMut(Region)) {
+    crate::platform::for_each_device_region(visit);
 }
 
-/// Initialise the interrupt controller, the timer, the wall clock and the
-/// console's receive interrupt, then unmask IRQs.
-///
-/// `devicetree_phys` is the physical address of the devicetree blob Limine
-/// passed, or 0 when there is none.
+/// Initialise the interrupt controller, the timer, the wall clock, the
+/// console's receive interrupt and the virtio-mmio devices, then unmask
+/// IRQs. `boot_time` is the bootloader's UNIX time at boot, if it gave one.
 ///
 /// # Safety
-/// Must be called once, from a single-threaded EL1 context after memory
-/// init and after the boot CPU's per-CPU block is set.
-pub unsafe fn init(hhdm_offset: u64, devicetree_phys: u64) {
-    crate::platform::qemu_virt::platform_init(hhdm_offset, devicetree_phys);
-}
-
-/// Bring up the calling secondary core's interrupt controller interface
-/// and arm its timer.
-///
-/// # Safety
-/// Must be called on the secondary core, after `init` ran on the boot CPU.
-pub unsafe fn secondary_cpu_init() {
-    crate::platform::qemu_virt::secondary_cpu_init();
+/// Must be called once, from a single-threaded context after memory init
+/// and after the boot CPU's per-CPU block is set.
+pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
+    crate::platform::init(hhdm_offset, boot_time);
 }

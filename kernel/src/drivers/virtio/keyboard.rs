@@ -1,4 +1,4 @@
-// platform/qemu_virt/keyboard_virtio.rs — VirtIO input keyboard driver.
+// drivers/virtio/keyboard.rs - VirtIO input keyboard driver.
 //
 // Protocol: virtio spec 1.1, §5.8 (Input Device) and §2.7 (Virtqueues).
 // The keyboard presents one virtqueue (eventq, index 0). We pre-populate it
@@ -7,12 +7,12 @@
 // used ring. The IRQ handler drains the used ring, translates the event to
 // a character, and feeds it to the TTY layer via tty_receive_char().
 //
-// IRQ routing: QEMU virt wires virtio-mmio slot N to GIC SPI (16+N) = INTID (48+N).
+// The device's registers and interrupt come from the firmware
+// (`drivers::virtio`, filled from the devicetree `virtio,mmio` nodes).
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
-use super::virtio_mmio;
 
 // ---------------------------------------------------------------------------
 // VirtIO MMIO register offsets (legacy v1)
@@ -423,16 +423,16 @@ pub unsafe fn keyboard_init(hhdm_offset: u64) {
     let state = &mut *KEYBOARD_STATE.0.get();
     *state = KeyboardState::uninit();
 
-    // Find virtio-input device (DeviceID 18).
-    let (physical_base, slot) = match virtio_mmio::find_device(18) {
-        Some(pair) => pair,
+    // The first virtio-input device (DeviceID 18).
+    let device = match super::find_device_by_index(super::DEVICE_ID_INPUT, 0) {
+        Some(device) => device,
         None => {
             crate::drivers::uart::puts("[keyboard] no virtio-input device found\r\n");
             return;
         }
     };
 
-    state.mmio_virt_base = hhdm_offset + physical_base;
+    state.mmio_virt_base = hhdm_offset + device.physical_base;
     let base = state.mmio_virt_base;
 
     // Step 1: Reset
@@ -505,18 +505,18 @@ pub unsafe fn keyboard_init(hhdm_offset: u64) {
     let avail_ring = &mut (*vq).available_ring as *mut VirtqAvailableRing;
     write_volatile(&mut (*avail_ring).idx, KEYBOARD_VIRTQUEUE_SIZE as u16);
 
-    // Step 7: register the handler for the slot's INTID, then enable it in
-    // the interrupt controller.
-    state.irq_intid = super::virtio_mmio::VIRTIO_MMIO_INTID_BASE + slot;
+    // Step 7: register the handler for the device's interrupt, then
+    // enable it in the interrupt controller.
+    state.irq_intid = device.interrupt.intid;
     crate::hal::irq::set_handler(state.irq_intid, keyboard_interrupt, 0);
-    crate::hal::irq::enable(state.irq_intid);
+    crate::hal::irq::enable(device.interrupt);
 
     // Step 8: DRIVER_OK
     mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
 
     state.initialized = true;
 
-    crate::drivers::uart::puts("[keyboard] virtio-input initialized, INTID=");
-    crate::drivers::uart::put_hex(state.irq_intid as u64);
+    crate::drivers::uart::puts("[keyboard] virtio-input initialized, INTID ");
+    crate::drivers::uart::put_dec(state.irq_intid as u64);
     crate::drivers::uart::puts("\r\n");
 }

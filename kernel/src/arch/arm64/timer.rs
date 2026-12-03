@@ -1,9 +1,21 @@
-// arch/arm64/timer.rs - ARM Generic Timer driver (EL1 physical timer).
+// arch/arm64/timer.rs - Arm Generic Timer driver: the kernel tick.
 //
-// The ARM Generic Timer provides a 64-bit physical counter (CNTPCT_EL0) that
-// ticks at a fixed frequency advertised by the firmware in CNTFRQ_EL0.
-// The EL1 physical timer fires when CNTPCT_EL0 reaches the value written to
-// CNTP_CVAL_EL0, provided CNTP_CTL_EL0.ENABLE=1 and IMASK=0.
+// The Generic Timer has one system counter (CNTPCT_EL0, and its offset
+// view CNTVCT_EL0) ticking at the frequency firmware wrote in CNTFRQ_EL0,
+// and several per-PE timers that compare against it. Which timer the
+// kernel uses depends on the exception level Limine entered it at
+// (docs/specs/arm-platform-baseline.md §6, owner decision D9):
+//
+// | Kernel at | Timer | Compares | Registers |
+// |---|---|---|---|
+// | EL1 | EL1 virtual timer (CNTV) | CNTVCT_EL0 | CNTV_CTL_EL0, CNTV_CVAL_EL0 |
+// | EL2 (VHE) | EL2 physical timer (CNTHP) | CNTPCT_EL0 | CNTP_CTL_EL0, CNTP_CVAL_EL0, which reach CNTHP_CTL_EL2 / CNTHP_CVAL_EL2 under HCR_EL2.E2H |
+//
+// The virtual timer at EL1 because a hypervisor passes it through without
+// trapping (Arm VBSA DEN0150 requires the virtual counter); at EL2 the
+// EL2 physical timer because it is what EL2 owns. A timer fires when its
+// counter reaches CVAL, with CTL.ENABLE = 1 and CTL.IMASK = 0. Its
+// interrupt (a PPI) comes from the firmware, never from a constant.
 //
 // Key corrections vs the C implementation:
 //   - Timer frequency is ALWAYS read from CNTFRQ_EL0 at runtime (never
@@ -15,7 +27,7 @@
 //
 // Reference: ARM ARM DDI 0487 D11 "The Generic Timer".
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::drivers::uart;
 
@@ -47,8 +59,7 @@ pub fn current_tick() -> u64 {
 /// Read the counter frequency from CNTFRQ_EL0 (set by firmware / UEFI).
 ///
 /// This register contains the frequency of the system counter in Hz.
-/// On QEMU virt with the default UEFI firmware, this is 62_500_000 Hz (62.5 MHz).
-/// The C driver assumed 24 MHz — this is WRONG for QEMU's actual configuration.
+/// It differs between machines and QEMU versions, so it is always read.
 ///
 /// Reference: ARM ARM DDI 0487 D11.2.18 CNTFRQ_EL0.
 #[inline]
@@ -71,37 +82,40 @@ pub fn read_counter() -> u64 {
     count
 }
 
-/// Write the compare value for the EL1 physical timer.
-///
-/// The timer fires when `read_counter() >= value`.
-///
-/// Reference: ARM ARM DDI 0487 D11.2.22 CNTP_CVAL_EL0.
-#[inline]
-unsafe fn write_compare_value(value: u64) {
-    core::arch::asm!("msr cntp_cval_el0, {}", in(reg) value);
-}
+/// Which timer `init` chose: true for the EL2 physical timer (CNTHP),
+/// false for the EL1 virtual timer (CNTV). Written once by `init`.
+static USES_EL2_PHYSICAL_TIMER: AtomicBool = AtomicBool::new(false);
 
-/// Write the EL1 physical timer control register.
+/// Arm the chosen timer to fire when its counter reaches `deadline`
+/// counter ticks from now, and enable its interrupt.
 ///
-/// Bits:
-///   [0] ENABLE — 1 = timer enabled, 0 = disabled.
-///   [1] IMASK  — 1 = interrupt masked (fires but no IRQ), 0 = interrupt enabled.
-///   [2] ISTATUS — read-only; 1 = condition met (CNTPCT >= CVAL).
-///
-/// Reference: ARM ARM DDI 0487 D11.2.23 CNTP_CTL_EL0.
+/// CVAL holds the compare value; CTL bit 0 ENABLE turns the timer on and
+/// bit 1 IMASK, left 0, lets it raise its interrupt (ARM ARM DDI 0487
+/// §D24.10 "Generic Timer registers": CNTV_CVAL_EL0, CNTV_CTL_EL0,
+/// CNTP_CVAL_EL0, CNTP_CTL_EL0, CNTHP_CVAL_EL2, CNTHP_CTL_EL2).
 #[inline]
-unsafe fn write_control(value: u64) {
-    core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) value);
+unsafe fn arm_timer(ticks_from_now: u64) {
+    if USES_EL2_PHYSICAL_TIMER.load(Ordering::Relaxed) {
+        // At EL2 with HCR_EL2.E2H = 1 the CNTP_*_EL0 names reach CNTHP_*_EL2.
+        let deadline = read_counter().saturating_add(ticks_from_now);
+        core::arch::asm!("msr cntp_cval_el0, {}", in(reg) deadline);
+        core::arch::asm!("msr cntp_ctl_el0, {}", in(reg) CTL_ENABLE);
+    } else {
+        // CNTV compares against the virtual count, CNTVCT_EL0.
+        let now: u64;
+        core::arch::asm!("mrs {}, cntvct_el0", out(reg) now);
+        core::arch::asm!("msr cntv_cval_el0, {}", in(reg) now.saturating_add(ticks_from_now));
+        core::arch::asm!("msr cntv_ctl_el0, {}", in(reg) CTL_ENABLE);
+    }
 }
 
 // ---------------------------------------------------------------------------
 // CNTP_CTL_EL0 bit masks
 // ---------------------------------------------------------------------------
 
-/// CNTP_CTL_EL0 bit [0]: timer enable.
+/// CNTx_CTL bit [0]: timer enable. Bit [1], IMASK, stays 0 so the
+/// interrupt is delivered.
 const CTL_ENABLE: u64 = 1 << 0;
-/// CNTP_CTL_EL0 bit [1]: interrupt mask.  0 = IRQ delivered, 1 = masked.
-const CTL_IMASK: u64 = 1 << 1;
 
 // ---------------------------------------------------------------------------
 // Timer driver
@@ -129,18 +143,16 @@ pub const TICK_INTERVAL_MS: u64 = 10;
 static COUNTER_TICKS_PER_MILLISECOND: AtomicU64 = AtomicU64::new(0);
 
 /// Validate the counter frequency, let EL0 read the counter, and arm the
-/// first tick on the boot CPU.
+/// first tick on the boot CPU with the EL2 physical timer
+/// (`use_el2_physical_timer`) or the EL1 virtual timer.
 ///
 /// # Safety
-/// Must be called from EL1 after the interrupt controller is initialised
-/// and the timer interrupt is enabled in it.
-pub unsafe fn init() {
+/// Must be called after the interrupt controller is initialised and the
+/// timer interrupt is enabled in it. A zero CNTFRQ_EL0 must have been
+/// refused before (`platform::init`).
+pub unsafe fn init(use_el2_physical_timer: bool) {
+    USES_EL2_PHYSICAL_TIMER.store(use_el2_physical_timer, Ordering::Relaxed);
     let frequency = read_counter_frequency();
-
-    // Validate the firmware-reported frequency.
-    if frequency == 0 {
-        panic!("CNTFRQ_EL0 = 0: firmware did not set the counter frequency");
-    }
     if frequency < MINIMUM_COUNTER_FREQUENCY_HZ {
         panic!("CNTFRQ_EL0 too low — firmware reported less than 1 kHz");
     }
@@ -161,8 +173,10 @@ pub unsafe fn init() {
     // counter) directly without trapping to EL1.
     // CNTKCTL_EL1 bit 0 = EL0PCTEN, bit 1 = EL0VCTEN.
     // Required for the vDSO fast clock_gettime implementation which executes
-    // `mrs x2, CNTPCT_EL0` from EL0.
-    // Reference: ARM ARM DDI 0487 D11.2.14 CNTKCTL_EL1.
+    // `mrs x2, CNTPCT_EL0` from EL0. At EL2 with HCR_EL2.E2H = 1 the name
+    // reaches CNTHCTL_EL2, whose bits 0 and 1 have the same meaning in that
+    // format; the other bits written 0 trap no EL0 access the kernel allows.
+    // Reference: ARM ARM DDI 0487 D11.2.14 CNTKCTL_EL1, CNTHCTL_EL2.
     core::arch::asm!(
         "msr cntkctl_el1, {v}",
         v = in(reg) 0b11u64,
@@ -170,19 +184,6 @@ pub unsafe fn init() {
     );
 
     COUNTER_TICKS_PER_MILLISECOND.store(ticks_per_ms, Ordering::Relaxed);
-    arm_next_tick();
-}
-
-/// Arm the EL1 physical timer on the calling core.
-///
-/// Called by each AP during SMP bringup.  The Generic Timer registers
-/// CNTP_CTL_EL0 and CNTP_CVAL_EL0 are banked per PE, so each core must
-/// arm its own timer independently.
-/// Reference: ARM ARM DDI 0487 §D11.2.23 (CNTP_CTL_EL0 is banked per PE).
-///
-/// # Safety
-/// Must be called from EL1 on the AP being initialised, after `init`.
-pub unsafe fn arm_this_core() {
     arm_next_tick();
 }
 
@@ -198,20 +199,12 @@ pub fn handle_interrupt(_argument: usize) {
     unsafe { arm_next_tick() };
 }
 
-/// Arm the EL1 physical timer to fire `TICK_INTERVAL_MS` from now.
-///
-/// Sets CNTP_CVAL_EL0 to `CNTPCT_EL0 + ticks_per_ms * TICK_INTERVAL_MS`,
-/// then enables the timer with IMASK=0 (interrupt enabled).
+/// Arm the chosen timer to fire `TICK_INTERVAL_MS` from now.
 ///
 /// Overflow is handled with `saturating_add` — if the counter is within
 /// `ticks_interval` of wrapping (happens after ~585 years at 1 GHz),
 /// we clamp to u64::MAX, which is still in the future.
 unsafe fn arm_next_tick() {
     let ticks_per_ms = COUNTER_TICKS_PER_MILLISECOND.load(Ordering::Relaxed);
-    let ticks_interval = ticks_per_ms.saturating_mul(TICK_INTERVAL_MS);
-    let now = read_counter();
-    let deadline = now.saturating_add(ticks_interval);
-    write_compare_value(deadline);
-    // ENABLE=1, IMASK=0 → timer enabled, interrupt unmasked.
-    write_control(CTL_ENABLE);
+    arm_timer(ticks_per_ms.saturating_mul(TICK_INTERVAL_MS));
 }

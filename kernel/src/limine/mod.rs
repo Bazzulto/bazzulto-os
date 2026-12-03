@@ -1,8 +1,37 @@
-// Limine bootloader protocol bindings — revision 0
-// Source: limine/limine.h (BSD Zero Clause License)
+// Limine boot protocol bindings, base revision 6.
+// Source: the Limine protocol specification, PROTOCOL.md, and
+// include/limine.h (codeberg.org/Limine/limine-protocol, 0BSD licence).
 //
 // All structs are #[repr(C)] to match the layout that Limine writes into memory.
 // Requests are placed in .limine_requests via #[link_section] so Limine can find them.
+
+// ---------------------------------------------------------------------------
+// Base revision tag (PROTOCOL.md "Base Revisions")
+//
+// Three 64-bit words: two magic values and the requested base revision.
+// A bootloader that supports the requested revision sets the third word to
+// 0 (`LIMINE_BASE_REVISION_SUPPORTED`); one that does not leaves it as it
+// is. Bootloaders that implement base revision 3 or later also write the
+// revision they actually used into the second word.
+// ---------------------------------------------------------------------------
+
+/// The base revision this kernel is written for. Revision 6 fixes the
+/// whole AArch64 register state at entry, EL2 with VHE included, leaves
+/// FP/SIMD disabled (`CPACR_EL1` = 0), maps only RAM-like regions in the
+/// HHDM, and puts the framebuffer's memory type in `MAIR_EL1.Attr1`
+/// (PROTOCOL.md "Base Revision 4" and "Base Revision 6").
+pub const REQUESTED_BASE_REVISION: u64 = 6;
+
+/// `LIMINE_BASE_REVISION(N)`.
+pub const fn base_revision_tag(revision: u64) -> [u64; 3] {
+    [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, revision]
+}
+
+/// `LIMINE_BASE_REVISION_SUPPORTED`: true when the bootloader honoured the
+/// requested revision (it zeroed the third word).
+pub fn base_revision_supported(tag: &[u64; 3]) -> bool {
+    tag[2] == 0
+}
 
 // ---------------------------------------------------------------------------
 // Magic numbers
@@ -21,6 +50,10 @@ pub const FRAMEBUFFER_REQUEST_ID: [u64; 4] = [
     0x9d5827dcd881dd75,
     0xa3148604f6fab11b,
 ];
+
+/// `memory_model` of an RGB framebuffer (`LIMINE_FRAMEBUFFER_RGB`), the
+/// only model the protocol defines.
+pub const FRAMEBUFFER_MEMORY_MODEL_RGB: u8 = 1;
 
 #[repr(C)]
 pub struct Framebuffer {
@@ -106,6 +139,9 @@ pub const MEMMAP_BAD_MEMORY: u64 = 4;
 pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
 pub const MEMMAP_KERNEL_AND_MODULES: u64 = 6;
 pub const MEMMAP_FRAMEBUFFER: u64 = 7;
+/// Base revision 4 and later: ACPI tables (and, from revision 5, SMBIOS and
+/// the EFI runtime regions) outside an ACPI region, mapped in the HHDM.
+pub const MEMMAP_RESERVED_MAPPED: u64 = 8;
 
 #[repr(C)]
 pub struct MemmapEntry {
@@ -215,88 +251,61 @@ unsafe impl Sync for DeviceTreeBlobRequest {}
 unsafe impl Sync for DeviceTreeBlobResponse {}
 
 // ---------------------------------------------------------------------------
-// SMP (Symmetric Multi-Processing) request
+// RSDP request (PROTOCOL.md "RSDP Feature")
+//
+// A response means the firmware described the machine with ACPI. Without
+// ACPI there is no response.
 // ---------------------------------------------------------------------------
 
-/// Limine SMP request magic numbers (AArch64 variant).
-///
-/// Source: limine/limine.h, limine_smp_request (AArch64).
-pub const SMP_REQUEST_ID: [u64; 4] = [
+pub const RSDP_REQUEST_ID: [u64; 4] = [
     COMMON_MAGIC_0,
     COMMON_MAGIC_1,
-    0x95a67b819a1b857e,
-    0xa0b61b723b6a73e0,
+    0xc5e77b6b397e7b43,
+    0x27637845accdcf3c,
 ];
 
-/// Per-CPU information structure filled in by Limine during SMP bringup.
-///
-/// Limine allocates one of these for each logical CPU and places them in an
-/// array pointed to by `SmpResponse::cpus`.
-///
-/// To wake an Application Processor (AP), the kernel writes the entry-point
-/// function pointer into `goto_address` using a volatile store.  Limine polls
-/// this field with a load-acquire and jumps to it once it becomes non-null.
-///
-/// Source: limine/limine.h `struct limine_smp_info`.
 #[repr(C)]
-pub struct SmpCpuInfo {
-    /// ACPI processor UID (not used on AArch64; always 0 on QEMU virt).
-    pub processor_id: u32,
-    /// GIC CPU interface number for this core.
-    pub gic_iface_no: u32,
-    /// MPIDR_EL1 value for this CPU (affinity fields).
-    pub mpidr: u64,
-    /// Reserved; must not be written.
-    pub reserved: u64,
-    /// Written by the kernel to wake this AP.
-    ///
-    /// Limine polls this field atomically and jumps to the written address
-    /// once it becomes non-null.  Write with `write_volatile`.
-    pub goto_address: *const (),
-    /// Arbitrary value passed to the AP entry function.
-    ///
-    /// We store the `cpu_id` (0-based index) here so `ap_entry` can
-    /// retrieve it without additional global state.
-    pub extra_argument: u64,
-}
-
-// SAFETY: SmpCpuInfo is only written once (goto_address) by the BSP during
-// SMP bringup, and each AP reads its own entry exactly once.
-unsafe impl Sync for SmpCpuInfo {}
-unsafe impl Send for SmpCpuInfo {}
-
-/// Limine SMP response, written by the bootloader.
-#[repr(C)]
-pub struct SmpResponse {
+pub struct RsdpResponse {
     pub revision: u64,
-    /// Bit 0: X2APIC enabled (x86 only; always 0 on AArch64).
-    pub flags: u32,
-    /// MPIDR_EL1 of the bootstrap processor (BSP).
-    pub bsp_mpidr: u64,
-    /// Number of entries in `cpus`.
-    pub cpu_count: u64,
-    /// Pointer to an array of `cpu_count` pointers, each pointing to an
-    /// `SmpCpuInfo` for one logical CPU.
-    pub cpus: *mut *mut SmpCpuInfo,
+    /// HHDM address of the RSDP (base revision 4 and later).
+    pub address: *mut u8,
 }
 
-// SAFETY: written by Limine before kernel entry; read-only after that
-// (except for goto_address which is write_volatile from BSP only).
-unsafe impl Sync for SmpResponse {}
-
-/// Limine SMP request placed in `.limine_requests`.
 #[repr(C)]
-pub struct SmpRequest {
+pub struct RsdpRequest {
     pub id: [u64; 4],
     pub revision: u64,
-    /// Flags: bit 0 = enable X2APIC (x86 only; set to 0 on AArch64).
-    pub flags: u64,
-    /// Written by Limine with a pointer to the SMP response.
-    pub response: *mut SmpResponse,
+    pub response: *mut RsdpResponse,
 }
 
-// SAFETY: the response field is written once by Limine before kernel_main runs.
-unsafe impl Sync for SmpRequest {}
+unsafe impl Sync for RsdpRequest {}
+
+// ---------------------------------------------------------------------------
+// Date at boot request (PROTOCOL.md "Date at Boot Feature")
+// ---------------------------------------------------------------------------
+
+pub const DATE_AT_BOOT_REQUEST_ID: [u64; 4] = [
+    COMMON_MAGIC_0,
+    COMMON_MAGIC_1,
+    0x502746e184c088aa,
+    0xfbc5ec83e6327893,
+];
+
+#[repr(C)]
+pub struct DateAtBootResponse {
+    pub revision: u64,
+    /// UNIX time in seconds, "taken from the system RTC", at boot.
+    pub timestamp: i64,
+}
+
+#[repr(C)]
+pub struct DateAtBootRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *mut DateAtBootResponse,
+}
+
+unsafe impl Sync for DateAtBootRequest {}
 
 // ---------------------------------------------------------------------------
 // Kernel file request — gives access to the kernel's own limine_file entry,

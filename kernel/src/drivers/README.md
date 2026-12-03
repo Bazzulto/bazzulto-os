@@ -1,8 +1,8 @@
 # Character drivers: terminal, console, UART
 
-This folder holds the kernel's text devices: the terminal line discipline (`tty.rs`), pseudo-terminals (`pty.rs`), the framebuffer text console (`console.rs`) and the PL011 serial port (`uart.rs`).
+This folder holds the kernel's text devices: the terminal line discipline (`tty.rs`), pseudo-terminals (`pty.rs`), the framebuffer text console (`console.rs`) and the serial console (`uart.rs`: PL011, Arm Generic UART or 16550), plus two device drivers the platform layer starts: the PL031 real-time clock (`pl031.rs`) and the virtio-mmio disks and keyboard ([`virtio/`](virtio/README.md)).
 Together they turn key presses into the bytes a shell reads, and bytes a program writes into characters on the serial line and the screen.
-They do not own the interrupt controller or virtio devices: the GIC lives in [`../arch/arm64/gic/`](../arch/README.md) and the keyboard driver in [`../platform/`](../platform/README.md). The keyboard driver's interrupt and the PL011's receive interrupt (`uart::receive_interrupt`, registered for its INTID and called by `hal::irq::dispatch`) both push bytes into `tty.rs`.
+They do not own the interrupt controller or decide which devices exist: the GIC lives in [`../arch/arm64/gic/`](../arch/README.md), and [`../platform/`](../platform/README.md) reads from the firmware which UART, clock and virtio devices the machine has and where. The keyboard driver's interrupt and the UART's receive interrupt (`uart::receive_interrupt`, registered for the INTID the devicetree gives and called by `hal::irq::dispatch`) both push bytes into `tty.rs`.
 They do not draw the graphical terminal either: that is the userspace server `bzdisplayd`, which maps the framebuffer through [`../display/`](../display/README.md).
 
 Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](../../../docs/glossary.md) (cooked mode, foreground process group, PTY), and [`boot-to-shell.md`](../../../docs/explanation/walkthroughs/boot-to-shell.md) for when each piece comes up.
@@ -32,7 +32,7 @@ sequenceDiagram
 
 Input has two sources, both interrupts.
 The virtio keyboard interrupt calls `tty_receive_char`.
-The PL011 raises its receive (RX) or receive-timeout (RT) interrupt, GIC INTID 33, when a byte arrives on the serial line; `uart::receive_interrupt` reads the receive FIFO until it is empty and hands each byte to `tty_receive_char` (PL011 TRM DDI 0183G §3.3.10 UARTIMSC, §3.4.3). Nothing polls the UART, so serial input works the same whether or not a program is reading, and Ctrl-C typed on the serial line reaches the foreground group at once. `uart::enable_receive_interrupt` runs in `platform_init` after the GIC is up and the handler is registered (`hal::irq::set_handler`); output stays polled (`putc` spins on UARTFR.TXFF), so early boot messages need nothing.
+The UART raises its receive interrupt when a byte arrives on the serial line (a PL011's receive or receive-timeout interrupt, PL011 TRM DDI 0183G §3.3.10 UARTIMSC, §3.4.3; a 16550's "received data available"); `uart::receive_interrupt` reads until nothing is left and hands each byte to `tty_receive_char`. Nothing polls the UART, so serial input works the same whether or not a program is reading, and Ctrl-C typed on the serial line reaches the foreground group at once. `uart::enable_receive_interrupt` runs in `platform::init` after the GIC is up and the handler is registered (`hal::irq::set_handler`), and only when the devicetree gave the UART an interrupt; output stays polled, so boot messages need nothing.
 
 `tty_receive_char` announces every byte on the terminal's `Readiness` (`TTY_READINESS`, see `fs/poll.rs`).
 A reader with nothing to read sleeps in `fs::poll::wait_for_change` on that key, and so do `poll`, `select` and `epoll_wait` when they watch the terminal. They wake when a byte arrives or a signal does, never on a timer.
@@ -93,7 +93,7 @@ flowchart LR
 
 `sys_write` also mirrors every write to fd 1 and fd 2 onto the serial log as `[stdout]` / `[stderr]` lines; the QEMU regression suite reads those lines.
 
-`console.rs` keeps the framebuffer address and geometry Limine gave and draws 8x8 glyphs for the panic screen (`console_panic_screen`), the only time the kernel draws on the screen.
+`console.rs` keeps the framebuffer address and geometry Limine gave and draws 8x8 glyphs for the panic screen (`console_panic_screen`) and the boot refusal screen (`console_refusal_screen`), the only times the kernel draws on the screen.
 It reports its grid to the terminal with `tty_set_winsize`; once `bzdisplayd` starts, `TIOCSWINSZ` overwrites that size with the grid that is really on screen.
 
 ## Pseudo-terminals
@@ -104,14 +104,15 @@ Each pair is two ring buffers: master writes go to `master_to_slave`, slave writ
 
 ## Who calls it, and what it calls
 
-- Callers: `sys_read` / `sys_write` / `sys_ioctl` through `FileDescriptor::Tty` and `DevTty`; `keyboard_irq_handler` (`kernel/src/platform/qemu_virt/keyboard_virtio.rs`) through `tty_receive_char`; `kernel_main` for `hal::uart::init` (which calls `uart::early_init`) and `console::init`; panic and log code for `uart::puts`.
+- Callers: `sys_read` / `sys_write` / `sys_ioctl` through `FileDescriptor::Tty` and `DevTty`; `keyboard_irq_handler` (`virtio/keyboard.rs`) through `tty_receive_char`; `hal::uart::init` (`uart::init`), `platform::init` (`pl031`, `virtio::register`, the UART receive interrupt), `kernel_main` (`console::init`); panic, refusal and log code for `uart::puts` and `console::console_refusal_screen`.
 - Callees: the scheduler (`schedule_next`, `send_signal_to_group`), `terminal_read_check` and `terminal_foreground_pgid` in the syscall layer, and the PL011 registers through the Higher Half Direct Map (HHDM).
 
 ## Contracts
 
 - **IRQs masked.** `TTY` and `PTY_TABLE` are single global `UnsafeCell`s; every caller must hold IRQs masked on the single core. `tty_receive_char` runs in IRQ context and touches the same line buffer as the reader.
 - **The display pipe** is set only by `tty_set_display_output` (ioctl `BZ_TIOCSDISPLAYPIPE`, `CAP_DISPLAY`). `tty_write` clones the description before it may wait, so it never holds a borrow of `TTY` while asleep.
-- **PL011 address.** `uart::early_init` takes the physical base from its caller and computes `hhdm_offset + physical_base`; `hal::uart::init` passes `platform::qemu_virt::UART_PHYS_BASE`, the PL011 base from the QEMU `virt` device tree (see CLAUDE.md "Verified machine facts"; PL011 TRM DDI 0183). `uart::receive_interrupt` reads `UARTFR` (offset `0x018`, bit 4 `RXFE`) and `UARTDR` (offset `0x000`); `enable_receive_interrupt` writes `UARTIMSC` (offset `0x038`, bits 4 `RXIM` and 6 `RTIM`) and `UARTICR` (offset `0x044`). The interrupt is GIC INTID 33 (`platform::qemu_virt::INTID_UART`): the DTB node `pl011@9000000` has `interrupts = <0 1 4>`, SPI 1, level high.
+- **The UART is the firmware's.** `uart::init` takes the type and physical base the devicetree `/chosen` `stdout-path` node gives (`hal::uart::init`) and programs nothing: firmware set the line, and the kernel never writes the PL011 `UARTIBRD`, `UARTFBRD`, `UARTLCR_H` or `UARTCR`, nor the 16550 `LCR` or divisor (baseline §7, decision D11). On a PL011 or Arm Generic UART it uses only the BSA Appendix B subset: `UARTDR` (`0x000`), `UARTFR` (`0x018`, bits 4 `RXFE` and 5 `TXFF`), `UARTIMSC` (`0x038`, bits 4 `RXIM` and 6 `RTIM`) and `UARTICR` (`0x044`). On a 16550 register n is at `n << reg-shift`, `reg-io-width` 1 or 4 bytes wide; it uses `RBR`/`THR`, `IER`, `MCR.OUT2` and `LSR`.
+- **No UART, no serial output.** Before `uart::init`, and on a machine whose `stdout-path` names no UART the kernel can drive, `putc` does nothing; boot refusals then show only on the framebuffer (`console_refusal_screen`).
 - **A new blocking read must check `has_actionable_signal()`**, as `tty_read_bytes` does, or the process cannot be stopped there.
 
 ## Files
@@ -120,8 +121,10 @@ Each pair is two ring buffers: master writes go to `master_to_slave`, slave writ
 |---|---|
 | `tty.rs` | Line discipline, cooked/raw mode, termios, window size, terminal output (`tty_write`, the display pipe), display keys, foreground signals. |
 | `pty.rs` | PTY pair table, `PtyMasterInode`, `PtySlaveInode`. |
-| `console.rs` | Framebuffer geometry and 8x8 glyphs for the panic screen; `print_str` (kernel log to the UART). |
-| `uart.rs` | PL011 transmit (`putc`, `puts`, `put_hex`), base address, and the receive interrupt (`enable_receive_interrupt`, `receive_interrupt`). |
+| `console.rs` | Framebuffer geometry and 8x8 glyphs for the panic and refusal screens; `print_str` (kernel log to the UART). |
+| `uart.rs` | Serial console, PL011 / Generic UART and 16550: `init`, transmit (`putc`, `puts`, `put_hex`, `put_dec`), receive interrupt (`enable_receive_interrupt`, `receive_interrupt`). |
+| `pl031.rs` | PL031 real-time clock (`Pl031Rtc`), used for the boot time only when the bootloader gave none. |
+| `virtio/` | virtio-mmio block and keyboard drivers ([README](virtio/README.md)). |
 | `input.rs` | Empty file, not declared in `mod.rs`: not compiled. |
 | `mod.rs` | Module list. |
 

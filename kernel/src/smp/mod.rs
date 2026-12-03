@@ -6,14 +6,12 @@
 //
 // Reference: ARM ARM DDI 0487 §D13.2.113 (TPIDR_EL1).
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use crate::process::Pid;
 
-/// Maximum number of CPU cores supported.
-///
-/// QEMU `virt` supports up to 8 cores; 4 is a conservative starting point
-/// matching common dual/quad-core embedded SoCs.
+/// Number of per-CPU slots the kernel's tables have (per-CPU blocks, run
+/// queues, emergency stacks). A kernel capacity, not a machine fact: only
+/// the boot CPU runs in release 1.1, and the SMP milestone (roadmap v1.3)
+/// sizes these from the firmware CPU list.
 pub const MAX_CPUS: usize = 4;
 
 /// Cache-line size on ARM Cortex-A series (64 bytes).
@@ -155,124 +153,4 @@ pub unsafe fn current_cpu() -> &'static mut PerCpuData {
     );
     debug_assert!(ptr != 0, "current_cpu: TPIDR_EL1 is zero — per_cpu_init not called?");
     &mut *(ptr as *mut PerCpuData)
-}
-
-// ---------------------------------------------------------------------------
-// AP (Application Processor) bringup
-// ---------------------------------------------------------------------------
-
-/// Number of pages (4 KiB each) for each AP kernel stack: 64 KiB total.
-const AP_STACK_SIZE_PAGES: usize = 16;
-
-/// Size in bytes of one AP kernel stack.
-const AP_STACK_SIZE_BYTES: usize = AP_STACK_SIZE_PAGES * 4096;
-
-/// Wrapper type for AP stack storage.
-///
-/// `repr(align(16))` ensures the stack is 16-byte aligned, satisfying the
-/// AArch64 AAPCS64 stack alignment requirement at function call boundaries.
-/// Reference: ARM IHI 0055 §6.2.3 (stack must be 16-byte aligned).
-#[repr(align(16))]
-struct ApplicationProcessorStack([u8; AP_STACK_SIZE_BYTES]);
-
-/// Statically allocated kernel stacks for AP cores (one per non-BSP core).
-///
-/// Indexed by `cpu_id - 1` (BSP uses the stack set up in start.S).
-///
-/// # Safety
-/// Each AP writes its SP once during bringup and owns its stack exclusively
-/// thereafter.  No synchronisation is required between cores for stack access.
-static mut AP_STACKS: [ApplicationProcessorStack; MAX_CPUS - 1] = [
-    ApplicationProcessorStack([0; AP_STACK_SIZE_BYTES]),
-    ApplicationProcessorStack([0; AP_STACK_SIZE_BYTES]),
-    ApplicationProcessorStack([0; AP_STACK_SIZE_BYTES]),
-];
-
-/// Return the top-of-stack virtual address for AP core `cpu_id`.
-///
-/// The stack grows downward; `ap_stack_top` returns the address one byte
-/// past the end of the allocated region.
-///
-/// # Panics
-/// Panics in debug builds if `cpu_id == 0` (BSP) or `>= MAX_CPUS`.
-pub fn ap_stack_top(cpu_id: usize) -> u64 {
-    debug_assert!(cpu_id >= 1 && cpu_id < MAX_CPUS,
-        "ap_stack_top: cpu_id {} out of range [1, {})", cpu_id, MAX_CPUS);
-    // SAFETY: cpu_id is validated above; indexing into AP_STACKS is in-bounds.
-    let stack_base = unsafe { AP_STACKS[cpu_id - 1].0.as_ptr() as u64 };
-    stack_base + AP_STACK_SIZE_BYTES as u64
-}
-
-/// Count of AP cores that have completed their initialisation sequence.
-///
-/// Incremented with `Release` ordering by each AP at the end of `ap_entry`.
-/// The BSP waits on this counter (with `Acquire` loads) before proceeding.
-pub static AP_ONLINE_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// Entry point for all Application Processor (AP) cores.
-///
-/// Called by Limine's SMP trampoline.  On entry the CPU is at EL1 with the
-/// MMU enabled and HHDM mapped (identical initial state to the BSP).
-/// IRQs are masked (DAIF.I = 1) on entry.
-///
-/// The cpu_id for this core was stored in `SmpCpuInfo::extra_argument` by the
-/// BSP before writing `goto_address`.
-///
-/// # Safety
-/// Called exactly once per AP, from Limine's trampoline.
-#[no_mangle]
-pub unsafe extern "C" fn ap_entry(info: *const crate::limine::SmpCpuInfo) -> ! {
-    // Retrieve the cpu_id stored by the BSP in extra_argument.
-    // SAFETY: `info` is a valid pointer to this core's SmpCpuInfo; Limine
-    // guarantees it is live and mapped for the duration of boot.
-    let cpu_id = unsafe { (*info).extra_argument as u32 };
-
-    // Install this AP's kernel stack.
-    //
-    // Limine's trampoline uses a temporary stack; we switch to our own
-    // statically allocated stack immediately so the rest of init is on a
-    // known-good region.
-    let stack_top = ap_stack_top(cpu_id as usize);
-    unsafe {
-        core::arch::asm!(
-            "mov sp, {sp}",
-            sp = in(reg) stack_top,
-            options(nostack, nomem),
-        );
-    }
-
-    // Install per-CPU data and write TPIDR_EL1 for this core.
-    // SAFETY: called exactly once for this cpu_id; cpu_id < MAX_CPUS.
-    unsafe { per_cpu_init(cpu_id) };
-
-    // Install the exception vector table on this core.
-    // SAFETY: called from EL1 with a valid stack.
-    unsafe { crate::arch::arm64::exceptions::exceptions_init() };
-
-    // Initialise this core's GIC CPU interface and arm its timer. Both are
-    // per-CPU: the distributor was configured once by the BSP, but the CPU
-    // interface and the Generic Timer registers are banked per PE
-    // (IHI 0048B §4.4; ARM ARM DDI 0487 §D11.2).
-    // SAFETY: the BSP has already run hal::platform::init.
-    unsafe { crate::hal::platform::secondary_cpu_init() };
-
-    // Signal that this AP has completed initialisation.
-    AP_ONLINE_COUNT.fetch_add(1, Ordering::Release);
-
-    crate::drivers::uart::puts("SMP: AP core online\r\n");
-
-    // Unmask IRQs so the timer can preempt this core.
-    // Reference: ARM ARM DDI 0487 §C5.2.4 DAIF.I bit.
-    unsafe {
-        core::arch::asm!("msr daifclr, #2", options(nostack, nomem));
-    }
-
-    // Enter the scheduler loop: same as the BSP's idle loop.
-    loop {
-        unsafe {
-            crate::scheduler::schedule_next();
-            crate::fs::btrfs::commit_due_volumes();
-            crate::scheduler::idle_wait_for_interrupt();
-        }
-    }
 }

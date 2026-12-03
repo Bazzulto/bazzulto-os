@@ -1,4 +1,5 @@
 pub mod boot;
+pub mod cpu;
 pub mod exceptions;
 pub mod gic;
 pub mod psci;

@@ -1,7 +1,8 @@
 //! Bazzulto OS — Rust kernel entry point
 //!
 //! This is the Rust rewrite of the Bazzulto AArch64 kernel.
-//! Boot path: QEMU virt → UEFI → Limine → _start (start.S) → kernel_main (here)
+//! Boot path: UEFI firmware → Limine (base revision 6) → _start (start.S) → kernel_main (here).
+//! The machine is learnt from the firmware's devicetree (`platform::discover`).
 
 #![no_std]
 #![no_main]
@@ -18,6 +19,7 @@ mod arch;
 mod crypto;
 mod display;
 mod drivers;
+mod firmware;
 mod fs;
 mod hal;
 mod ipc;
@@ -65,6 +67,13 @@ static LIMINE_REQUESTS_END: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 // Using `static mut` ensures the compiler emits a writable section (W flag in ELF).
 // All accesses are wrapped in `unsafe`; this is safe because Limine writes once
 // before handing control to the kernel, and the kernel is single-core at this point.
+
+/// The Limine base revision tag. Limine zeroes its third word when it
+/// honours the revision, so it is a `static mut` in a writable section and
+/// read back with a volatile load (PROTOCOL.md "Base Revisions").
+#[used]
+#[link_section = ".limine_requests"]
+static mut BASE_REVISION: [u64; 3] = limine::base_revision_tag(limine::REQUESTED_BASE_REVISION);
 
 #[used]
 #[link_section = ".limine_requests"]
@@ -118,10 +127,17 @@ static mut DEVICE_TREE_BLOB_REQUEST: limine::DeviceTreeBlobRequest =
 
 #[used]
 #[link_section = ".limine_requests"]
-static mut SMP_REQUEST: limine::SmpRequest = limine::SmpRequest {
-    id: limine::SMP_REQUEST_ID,
+static mut RSDP_REQUEST: limine::RsdpRequest = limine::RsdpRequest {
+    id: limine::RSDP_REQUEST_ID,
     revision: 0,
-    flags: 0,
+    response: core::ptr::null_mut(),
+};
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut DATE_AT_BOOT_REQUEST: limine::DateAtBootRequest = limine::DateAtBootRequest {
+    id: limine::DATE_AT_BOOT_REQUEST_ID,
+    revision: 0,
     response: core::ptr::null_mut(),
 };
 
@@ -310,7 +326,8 @@ fn parse_uuid_root(value: &[u8]) -> Option<u32> {
 /// matches what the assembler `bl kernel_main` instruction expects (AAPCS64).
 #[no_mangle]
 pub extern "C" fn kernel_main() -> ! {
-    // --- Step 0: get HHDM offset (needed by UART and console) ---
+    // --- Step 0: get HHDM offset (needed by the console) ---
+    // Without it nothing is reachable and nothing can be printed.
     let hhdm_offset = unsafe {
         if HHDM_REQUEST.response.is_null() {
             halt();
@@ -318,44 +335,50 @@ pub extern "C" fn kernel_main() -> ! {
         (*HHDM_REQUEST.response).offset
     };
 
-    // --- Step 1: initialise early UART output ---
-    hal::uart::init(hhdm_offset);
-    uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
+    // No UART output yet: with base revision 6 the HHDM maps only RAM-like
+    // regions, so device registers are reachable only once memory_init has
+    // mapped them (Phase 2). Until then the framebuffer, which Limine maps,
+    // is the only console.
 
-    // --- Step 2: initialise framebuffer console ---
-    let fb = unsafe {
-        if FRAMEBUFFER_REQUEST.response.is_null() {
-            uart::puts("FATAL: no framebuffer response\r\n");
-            halt();
+    // --- Step 2: the framebuffer, if the machine has one ---
+    // A machine without a screen boots with the UART as its only console;
+    // a framebuffer in a format the console cannot draw is left alone
+    // (baseline §12). Either way the reason is printed once the UART is up.
+    // Only the first framebuffer is used: the UEFI GOP mode Limine chose.
+    let framebuffer_problem: Option<(u16, u8)> = unsafe {
+        let response = FRAMEBUFFER_REQUEST.response;
+        if response.is_null() || (*response).framebuffer_count < 1 {
+            Some((0, 0))
+        } else {
+            let fb = &**(*response).framebuffers;
+            if fb.memory_model != limine::FRAMEBUFFER_MEMORY_MODEL_RGB || fb.bpp != 32 {
+                Some((fb.bpp, fb.memory_model))
+            } else {
+                // The console early, so a refusal or a panic shows on screen.
+                console::init(fb.address, fb.width, fb.height, fb.pitch);
+                // For sys_framebuffer_map (bzdisplayd).
+                display::store(
+                    fb.address,
+                    fb.width, fb.height, fb.pitch,
+                    fb.bpp,
+                    fb.red_mask_size,   fb.red_mask_shift,
+                    fb.green_mask_size, fb.green_mask_shift,
+                    fb.blue_mask_size,  fb.blue_mask_shift,
+                    hhdm_offset,
+                );
+                None
+            }
         }
-        let resp = &*FRAMEBUFFER_REQUEST.response;
-        if resp.framebuffer_count < 1 {
-            uart::puts("FATAL: no framebuffers\r\n");
-            halt();
-        }
-        &**resp.framebuffers
     };
 
-    // Initialise the framebuffer console early so that fatal errors are
-    // visible on screen, not only on the serial port.
-    unsafe {
-        console::init(fb.address, fb.width, fb.height, fb.pitch);
-    }
-
-    // Store framebuffer info for sys_framebuffer_map (userspace display server).
-    unsafe {
-        display::store(
-            fb.address,
-            fb.width, fb.height, fb.pitch,
-            fb.bpp,
-            fb.red_mask_size,   fb.red_mask_shift,
-            fb.green_mask_size, fb.green_mask_shift,
-            fb.blue_mask_size,  fb.blue_mask_shift,
-            hhdm_offset,
-        );
-    }
-
     console::println(concat!("Bazzulto OS ", bazzulto_release!(), " booting..."));
+
+    // --- Step 2b: the bootloader honoured base revision 6 ---
+    // SAFETY: Limine wrote the tag before entry; nothing else writes it.
+    let base_revision_tag = unsafe { core::ptr::read_volatile(&raw const BASE_REVISION) };
+    if !limine::base_revision_supported(&base_revision_tag) {
+        platform::refuse("bootloader does not support Limine base revision 6 (Limine \"Base Revisions\")");
+    }
 
     // --- Step 3: print bootloader info ---
     unsafe {
@@ -377,8 +400,7 @@ pub extern "C" fn kernel_main() -> ! {
     // --- Step 5: count usable physical memory ---
     let usable_pages = unsafe {
         if MEMMAP_REQUEST.response.is_null() {
-            uart::puts("FATAL: no memory map\r\n");
-            halt();
+            platform::refuse("no memory map from the bootloader (Limine Memory Map Feature, BBR DEN0044 §6.4.1)");
         }
         let resp = &*MEMMAP_REQUEST.response;
         let mut pages: u64 = 0;
@@ -413,8 +435,29 @@ pub extern "C" fn kernel_main() -> ! {
         }
     }
 
-    console::println("Phase 1 complete — framebuffer + UART operational.");
-    uart::puts("Phase 1 complete.\r\n");
+    console::println("Phase 1 complete — framebuffer operational.");
+
+    // -----------------------------------------------------------------------
+    // Phase 1b: what machine is this?
+    //
+    // The firmware's description of the machine (ACPI or a devicetree,
+    // docs/specs/arm-platform-baseline.md §1) says where every device is.
+    // It must be read now: memory_init maps the device registers it names,
+    // and nothing else can be reached before that. A machine the baseline
+    // does not accept is refused here, on the framebuffer.
+    // -----------------------------------------------------------------------
+    unsafe {
+        let acpi_present = !RSDP_REQUEST.response.is_null();
+        // The DTB pointer is an HHDM address in bootloader-reclaimable
+        // memory (Limine "Device Tree Blob Feature"); no response, no DTB.
+        let devicetree = if DEVICE_TREE_BLOB_REQUEST.response.is_null() {
+            None
+        } else {
+            let address = (*DEVICE_TREE_BLOB_REQUEST.response).address;
+            if address.is_null() { None } else { Some(address as *const u8) }
+        };
+        hal::platform::discover(acpi_present, devicetree);
+    }
 
     // -----------------------------------------------------------------------
     // Phase 2: memory subsystem
@@ -423,8 +466,7 @@ pub extern "C" fn kernel_main() -> ! {
     // Kernel address: needed to map the kernel image into our own page table.
     let (kernel_phys_base, kernel_virt_base) = unsafe {
         if KERNEL_ADDRESS_REQUEST.response.is_null() {
-            uart::puts("FATAL: no kernel address response\r\n");
-            halt();
+            platform::refuse("no executable address from the bootloader (Limine Executable Address Feature)");
         }
         let resp = &*KERNEL_ADDRESS_REQUEST.response;
         (resp.physical_base, resp.virtual_base)
@@ -432,8 +474,7 @@ pub extern "C" fn kernel_main() -> ! {
 
     let memmap_resp = unsafe {
         if MEMMAP_REQUEST.response.is_null() {
-            uart::puts("FATAL: no memmap response\r\n");
-            halt();
+            platform::refuse("no memory map from the bootloader (Limine Memory Map Feature, BBR DEN0044 §6.4.1)");
         }
         &*MEMMAP_REQUEST.response
     };
@@ -464,37 +505,38 @@ pub extern "C" fn kernel_main() -> ! {
         let _ = writeln!(console::ConsoleWriter, "Heap: operational.");
         let _ = writeln!(console::ConsoleWriter, "Phase 2 complete.");
     }
+
+    // The kernel page table maps the device registers now, so the serial
+    // console can start.
+    // SAFETY: once, after discovery and after memory_init mapped the UART.
+    unsafe { hal::uart::init(hhdm_offset) };
+    uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
     uart::puts("Phase 2 complete.\r\n");
+    match framebuffer_problem {
+        None => {}
+        Some((0, 0)) => uart::puts("[display] no framebuffer: the console is the UART only\r\n"),
+        Some((bits_per_pixel, memory_model)) => {
+            use core::fmt::Write;
+            let _ = write!(uart::UartWriter,
+                "[display] framebuffer format {} bpp model {} not supported: no screen console\r\n",
+                bits_per_pixel, memory_model);
+        }
+    }
+    {
+        use core::fmt::Write;
+        let level = arch::arm64::cpu::current_exception_level();
+        let _ = writeln!(
+            console::ConsoleWriter,
+            "Limine base revision {}, kernel at EL{}{}",
+            limine::REQUESTED_BASE_REVISION,
+            level,
+            if level == 2 { " (VHE)" } else { "" }
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Phase 3: exceptions + GIC + timer
     // -----------------------------------------------------------------------
-
-    // Retrieve the DTB physical address from the Limine response (if provided).
-    // Limine maps the DTB into its own address space; we pass the virtual address
-    // directly since Limine runs in the same HHDM-mapped address space as the kernel.
-    // The address is treated as a physical address for the HHDM-offset calculation
-    // inside platform_init.  If Limine did not provide a DTB, pass 0.
-    let dtb_phys_addr: u64 = unsafe {
-        if !DEVICE_TREE_BLOB_REQUEST.response.is_null() {
-            let resp = &*DEVICE_TREE_BLOB_REQUEST.response;
-            if !resp.address.is_null() {
-                // The DTB address provided by Limine is a virtual address within the
-                // HHDM.  Convert back to physical by subtracting hhdm_offset.
-                let virt_addr = resp.address as u64;
-                if virt_addr >= hhdm_offset {
-                    virt_addr - hhdm_offset
-                } else {
-                    // Address is not in HHDM — use as-is (may be identity-mapped).
-                    virt_addr
-                }
-            } else {
-                0
-            }
-        } else {
-            0
-        }
-    };
 
     unsafe {
         // The boot CPU's per-CPU block first: `platform_init` unmasks IRQs,
@@ -503,7 +545,13 @@ pub extern "C" fn kernel_main() -> ! {
         // panics; it did, on a host slow enough to let 10 ms pass. The boot
         // CPU is always cpu_id 0 (Phase 3.5).
         smp::per_cpu_init(0);
-        hal::platform::init(hhdm_offset, dtb_phys_addr);
+        // The bootloader's boot time (Limine "Date at Boot Feature"), if any.
+        let boot_time = if DATE_AT_BOOT_REQUEST.response.is_null() {
+            None
+        } else {
+            Some((*DATE_AT_BOOT_REQUEST.response).timestamp)
+        };
+        hal::platform::init(hhdm_offset, boot_time);
     }
 
     {
@@ -512,72 +560,11 @@ pub extern "C" fn kernel_main() -> ! {
     }
     uart::puts("Phase 3 complete.\r\n");
 
-    // -----------------------------------------------------------------------
-    // Phase 3.5: SMP — bring up secondary (AP) cores
-    // -----------------------------------------------------------------------
-
-    unsafe {
-        if !SMP_REQUEST.response.is_null() {
-            let smp_response = &*SMP_REQUEST.response;
-            let cpu_count = smp_response.cpu_count as usize;
-
-            uart::puts("SMP: BSP MPIDR = ");
-            uart::put_hex(smp_response.bsp_mpidr);
-            uart::puts("\r\n");
-
-            for cpu_index in 0..cpu_count {
-                // SAFETY: Limine guarantees cpu_count pointers in the cpus array,
-                // each pointing to a valid SmpCpuInfo.
-                let cpu_info = &mut **smp_response.cpus.add(cpu_index);
-
-                if cpu_info.mpidr == smp_response.bsp_mpidr {
-                    // This is the BSP, cpu_id 0: its per-CPU data was set
-                    // before IRQs were unmasked (Phase 3).
-                    continue;
-                }
-
-                // Assign a cpu_id: use processor_id (0-based, sequential on QEMU virt).
-                // Store it in extra_argument so ap_entry can read it without a lookup.
-                let cpu_id = cpu_info.processor_id as u64;
-                cpu_info.extra_argument = cpu_id;
-
-                uart::puts("SMP: waking AP cpu_id=");
-                uart::put_hex(cpu_id);
-                uart::puts("\r\n");
-
-                // Write goto_address with a volatile store.
-                // Limine polls this field with a load-acquire; writing it last
-                // (after extra_argument) ensures the AP sees the correct cpu_id.
-                // Reference: Limine protocol specification, limine_smp_info::goto_address.
-                core::ptr::write_volatile(
-                    &mut cpu_info.goto_address,
-                    smp::ap_entry as *const (),
-                );
-            }
-
-            // Wait for all AP cores to complete their initialisation.
-            // Use a spin loop with a finite timeout to avoid hanging forever if
-            // a core fails to start (e.g. firmware does not support SMP).
-            let expected_ap_count = cpu_count.saturating_sub(1); // exclude BSP
-            let mut timeout_iterations: u64 = 10_000_000;
-            while smp::AP_ONLINE_COUNT.load(core::sync::atomic::Ordering::Acquire)
-                < expected_ap_count
-                && timeout_iterations > 0
-            {
-                core::arch::asm!("nop");
-                timeout_iterations -= 1;
-            }
-
-            let online_count = smp::AP_ONLINE_COUNT.load(core::sync::atomic::Ordering::Acquire);
-            uart::puts("SMP: ");
-            uart::put_hex(online_count as u64);
-            uart::puts(" AP(s) online\r\n");
-        } else {
-            // Limine did not provide an SMP response; boot in single-core mode
-            // (the BSP's per-CPU data is already set, Phase 3).
-            uart::puts("SMP: no Limine SMP response — single-core mode\r\n");
-        }
-    }
+    // Secondary cores are not started: they stay powered off as the
+    // firmware handed them over (Arm BBR DEN0044 §5), and the kernel makes
+    // no Limine MP request, which would start them all and park them in
+    // bootloader memory. Bringing them up with PSCI CPU_ON is the SMP
+    // milestone (roadmap v1.3); docs/specs/arm-platform-baseline.md §9.
 
     // -----------------------------------------------------------------------
     // Phase 4: scheduler + file system + user processes

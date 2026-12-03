@@ -10,7 +10,7 @@ The reference is the ARM Architecture Reference Manual (ARM ARM, DDI 0487).
 
 **AP / BSP (application processor / bootstrap processor).**
 The BSP is the CPU core that runs `kernel_main`; the APs are the other cores.
-The BSP wakes each AP through Limine, and each AP enters [`kernel/src/smp/mod.rs`](../kernel/src/smp/mod.rs) `ap_entry`.
+In release 1.1 the APs stay powered off; starting them with PSCI `CPU_ON` is the SMP milestone (roadmap v1.3). See [`kernel/src/smp/README.md`](../kernel/src/smp/README.md).
 
 **ASLR (address space layout randomization).**
 Placing the stack, the mmap area and the dynamic linker at random offsets, so attackers cannot predict addresses.
@@ -130,10 +130,10 @@ The kernel task `Pid::IDLE` (index 0) that runs `wfe` when no process is ready.
 Created by `Scheduler::init` in [`kernel/src/scheduler/mod.rs`](../kernel/src/scheduler/mod.rs).
 
 **INTID (interrupt ID).**
-The number the GIC gives an interrupt source; the EL1 physical timer is INTID 30 (`INTID_TIMER` in [`kernel/src/platform/qemu_virt/mod.rs`](../kernel/src/platform/qemu_virt/mod.rs)).
+The number the GIC gives an interrupt source: SGIs 0-15, PPIs 16-31, SPIs 32-1019. Every INTID the kernel uses comes from the firmware (the devicetree `interrupts` property, decoded in [`kernel/src/firmware/devicetree/machine.rs`](../kernel/src/firmware/devicetree/machine.rs)); on QEMU `virt` the EL1 virtual timer happens to be INTID 27.
 
 **Limine.**
-The bootloader that loads the kernel. The kernel declares requests (framebuffer, memory map, HHDM, SMP, ...) in `.limine_requests`, and Limine fills in the responses before jumping to `_start`.
+The bootloader that loads the kernel. The kernel declares requests (framebuffer, memory map, HHDM, devicetree, ...) in `.limine_requests`, and Limine fills in the responses before jumping to `_start`.
 Configured in [`esp/limine.conf`](../esp/limine.conf); structures in [`kernel/src/limine/`](../kernel/src/limine/README.md).
 
 **MMIO (memory-mapped I/O).**
@@ -160,8 +160,8 @@ The ARM UART (serial port) on QEMU `virt` at `0x09000000`; the kernel's first ou
 Driver: [`kernel/src/drivers/uart.rs`](../kernel/src/drivers/uart.rs); spec DDI 0183.
 
 **PL031.**
-The ARM real-time clock on QEMU `virt` at `0x09010000`, read once at boot for the wall-clock time.
-Driver: [`kernel/src/platform/qemu_virt/rtc.rs`](../kernel/src/platform/qemu_virt/rtc.rs).
+An Arm PrimeCell real-time clock. The kernel reads it once at boot for the wall-clock time, and only when the devicetree has an `arm,pl031` node and the bootloader gave no boot time.
+Driver: [`kernel/src/drivers/pl031.rs`](../kernel/src/drivers/pl031.rs).
 
 **Poll / readiness.**
 Whether a read or write on an open file would return at once (POLLIN, POLLOUT) or the other end is gone (POLLHUP, POLLERR); `poll`, `select` and `epoll_wait` sleep until a file is ready. Every file whose readiness can change has a `Readiness` whose address is its key; a sleeping poller is woken only by a change announced on a key it watches. See [`kernel/src/fs/poll.rs`](../kernel/src/fs/poll.rs).
@@ -237,8 +237,8 @@ The layer that gives every filesystem the same interface (inodes, paths, mounts)
 See [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs) `vfs_init`, `vfs_mount`, and [`kernel/src/fs/vfs.rs`](../kernel/src/fs/vfs.rs).
 
 **virtio / virtio-mmio.**
-A standard interface for virtual devices; on QEMU `virt` the devices sit in 32 MMIO slots starting at `0x0A000000`.
-Bazzulto uses virtio-blk (disks) and virtio-keyboard; see [`kernel/src/platform/qemu_virt/virtio_mmio.rs`](../kernel/src/platform/qemu_virt/virtio_mmio.rs).
+A standard interface for virtual devices; a virtio-mmio device is a register window and an interrupt, each described by a devicetree `virtio,mmio` node.
+Bazzulto uses virtio-blk (disks) and virtio-keyboard; see [`kernel/src/drivers/virtio/`](../kernel/src/drivers/virtio/README.md).
 
 **Wait status.**
 The integer `wait` returns: exit code in bits 15:8, or the killing signal in bits 6:0, as POSIX encodes it.

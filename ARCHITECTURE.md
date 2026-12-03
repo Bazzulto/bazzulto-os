@@ -1,6 +1,6 @@
 # Bazzulto OS architecture
 
-Bazzulto is a hobby operating system for 64-bit ARM (AArch64) that runs on the QEMU `virt` machine.
+Bazzulto is a hobby operating system for 64-bit ARM (AArch64). It boots on UEFI machines that follow the Arm generic platform standards and learns the machine from the firmware at boot; it is tested on the QEMU `virt` machine ([Arm platform baseline](docs/specs/arm-platform-baseline.md)).
 The kernel and the native userspace are written in Rust; C programs run on a patched musl libc.
 This file is the map: one short section per layer, with links to the README of every part.
 
@@ -37,13 +37,14 @@ Userspace reaches the kernel only through the `svc` instruction, usually through
 ## Layer 1: boot
 
 QEMU starts the edk2 UEFI firmware, which runs the Limine bootloader from the EFI System Partition in [`esp/`](esp/).
-Limine reads [`esp/limine.conf`](esp/limine.conf), loads `bazzulto.elf` and jumps to `_start` in [`kernel/src/arch/arm64/boot/start.S`](kernel/src/arch/arm64/boot/start.S) at EL1 with the MMU on.
-`_start` only sets up a stack and calls `kernel_main`.
+Limine reads [`esp/limine.conf`](esp/limine.conf), loads `bazzulto.elf` and jumps to `_start` in [`kernel/src/arch/arm64/boot/start.S`](kernel/src/arch/arm64/boot/start.S) with the MMU on, at EL1 or, when the firmware ran at EL2 and the CPU has VHE, at EL2 (Limine base revision 6).
+`_start` only enables FP/SIMD, sets up a stack and calls `kernel_main`.
+`kernel_main` then reads the machine from the devicetree the firmware passed ([`kernel/src/firmware/devicetree/`](kernel/src/firmware/devicetree/README.md), [`kernel/src/platform/`](kernel/src/platform/README.md)) before it maps any device.
 The Limine request and response structures live in [`kernel/src/limine/`](kernel/src/limine/README.md).
 
 ## Layer 2: kernel subsystems
 
-`kernel_main` brings the subsystems up in this order: memory, platform (GIC, timer, exceptions), SMP, scheduler, virtio devices, VFS and filesystems, then PID 1.
+`kernel_main` brings the subsystems up in this order: machine discovery (devicetree), memory, serial console, platform (GIC, timer, clock, exceptions), scheduler, virtio devices, VFS and filesystems, then PID 1.
 Each folder below has its own README with a "Start reading here" list.
 
 | Folder | What it owns |
@@ -56,11 +57,12 @@ Each folder below has its own README with a "Start reading here" list.
 | [`vdso`](kernel/src/vdso/README.md) | The user-visible syscall trampoline page and its frozen ABI (`abi_verify.rs`). |
 | [`loader`](kernel/src/loader/README.md) | ELF loading, `PT_INTERP` (dynamic linker), initial stack, `spawn_from_vfs`. |
 | [`sync`](kernel/src/sync/README.md) | Ticket spinlock; sleeping mutex for state held across disk I/O. |
-| [`smp`](kernel/src/smp/README.md) | Per-CPU data and secondary-core entry (`ap_entry`). |
+| [`smp`](kernel/src/smp/README.md) | Per-CPU data (`PerCpuData` through `TPIDR_EL1`); only the boot CPU runs in 1.1. |
 | [`fs`](kernel/src/fs/README.md) | VFS and mount table, open file descriptions, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, poll readiness, epoll. |
-| [`drivers`](kernel/src/drivers/README.md) | PL011 UART, framebuffer console, TTY, PTY, input. |
-| [`hal`](kernel/src/hal/README.md) | The only way the rest of the kernel reaches hardware: tick, wall clock, interrupt handler table, bring-up, power, disks, keyboard, early UART. Enforced by `tools/check_hardware_boundary.py` in `make test`. |
-| [`platform`](kernel/src/platform/README.md) | QEMU `virt` specifics: DTB parsing, board addresses and INTIDs, bring-up order, PL031 RTC, virtio-mmio. The Arm-architected GIC, Generic Timer and PSCI drivers are in [`arch`](kernel/src/arch/README.md). |
+| [`drivers`](kernel/src/drivers/README.md) | Serial console (PL011 / Generic UART, 16550), framebuffer console, TTY, PTY, PL031 clock, virtio-mmio disks and keyboard. |
+| [`hal`](kernel/src/hal/README.md) | The only way the rest of the kernel reaches hardware: tick, wall clock, interrupt handler table, discovery and bring-up, power, disks, keyboard, serial console. |
+| [`firmware`](kernel/src/firmware/devicetree/README.md) | The firmware's description of the machine: the devicetree reader (ACPI in phase P3), host-tested on `tests/firmware/`. |
+| [`platform`](kernel/src/platform/README.md) | Discovery (which machine, refused or accepted) and bring-up order, from the firmware description; no board constants (`tools/check_hardware_boundary.py`). The Arm-architected GIC, Generic Timer and PSCI drivers are in [`arch`](kernel/src/arch/README.md). |
 | [`ipc`](kernel/src/ipc/README.md) | POSIX message queues, semaphores, sockets. |
 | [`permission`](kernel/src/permission/README.md) | Binary Permission Model: path and action permissions, the permissiond channel. |
 | [`crypto`](kernel/src/crypto/README.md) | SHA-256 and the binary hash shared with `bzpermctl`. |
@@ -91,7 +93,7 @@ The kernel starts exactly one program, [`bzinit`](userspace/system/bzinit/README
 
 ## Layer 6: build and test tooling
 
-The root [`Makefile`](Makefile) builds the kernel, userspace, musl and the disk images; `make test` runs the host unit tests and then the QEMU regression suite.
+The root [`Makefile`](Makefile) builds the kernel, userspace, musl and the disk images; `make test` runs the hardware boundary check, the host unit tests (the devicetree reader included) and the QEMU regression suite, then the boot subset on the other QEMU configurations (`make test-matrix`: EL2, four CPUs, GICv3, no framebuffer).
 [`tests/`](tests/README.md) holds C test programs (`libc/`, `dynlink/`) and `run_qemu.py`, which boots QEMU headless, types commands and reads the serial log.
 [`tools/`](tools/README.md) holds the host tools that build the disk images: `mkfs_btrfs` (root and home disks) and `mkfatimg` (FAT32 images, ISO EFI image).
 

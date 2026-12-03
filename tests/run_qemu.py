@@ -625,6 +625,21 @@ def check_echo_kept_while_display_stalled(guest):
     return None if len(rows) >= 2 else f"rows showing stalled-echo: {rows} (the echo and echo's output expected)"
 
 
+def power_off_case(guest):
+    """`shutdown -P` as root ends the machine through PSCI SYSTEM_OFF: QEMU
+    exits on its own. Must be the last case."""
+    guest.mark()
+    guest.type("printf 'shutdown -P\\n' | su")
+    press_keys(guest, key_sequence("system<ret>"))
+    deadline = time.time() + COMMAND_TIMEOUT
+    while time.time() < deadline:
+        if guest.process.poll() is not None:
+            return None
+        time.sleep(0.5)
+    _, text = guest.new_output()
+    return "kernel panic" if "KERNEL PANIC" in text else "the machine did not power off"
+
+
 CASES = [
     ("sh: sequence",          "echo alpha; echo beta", 0, ["alpha", "beta"], ()),
     ("sh: command subst",     "echo al$(echo pha)", 0, ["alpha"], ()),
@@ -1106,6 +1121,16 @@ CASES = [
     ("services: control socket works after a reboot",
      "printf 'reboot\\n' | su\nprintf 'bzctl status shell\\nbzctl start test-sleeper\\necho started$?\\n' | su; sleep 1; bzctl status test-sleeper",
      0, ["shell               running", "started0", "test-sleeper        running"], ("reboot", "keys:system<ret>", "keys:system<ret>")),
+    # The boot subset (release 1.1, "Testing"): run alone with CASE_PREFIX=boot:
+    # on every QEMU configuration of `make test-matrix`. A shell prompt (the
+    # boot itself), keys typed on the virtio keyboard (every case), a file
+    # written and read back, Ctrl-C, the firmware's clock, a reboot and a
+    # power-off through PSCI. Power-off ends the machine, so it is last.
+    ("boot: a file written is read back", "echo boot-subset > /home/user/boot-check; cat /home/user/boot-check; rm /home/user/boot-check", 0, ["boot-subset"], ()),
+    ("boot: Ctrl-C stops a foreground command", "sleep 30", 130, [], ("interrupt",)),
+    ("boot: the clock starts from the firmware's boot time", "date +%Y | grep -v '^1970$' > /dev/null && echo clock-set", 0, ["clock-set"], ()),
+    ("boot: a reboot comes back to the shell", "printf 'reboot\\n' | su\necho back-after-reboot", 0, ["back-after-reboot"], ("reboot", "keys:system<ret>")),
+    ("boot: power off", power_off_case, 0, [], ()),
 ]
 
 KEYS = {" ": "spc", "\n": "ret", "\t": "tab", "-": "minus", "=": "equal", "/": "slash", ".": "dot",

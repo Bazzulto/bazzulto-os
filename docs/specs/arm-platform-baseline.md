@@ -12,11 +12,13 @@ Start reading at `kernel/src/main.rs` `kernel_main` and the Limine requests abov
 firmware handoff (`DEVICE_TREE_BLOB_REQUEST`, `MEMMAP_REQUEST`,
 `FRAMEBUFFER_REQUEST`), and at `kernel/src/hal/README.md`, the layer every
 discovered value must go through. The rules marked "owner decision" were taken on
-2026-12-01 and are recorded in [release 1.1](../releases/1.1.md). Not
-implemented: the discovery described
-here is the plan of milestone P1 (epic bz-i35, P0 is bz-i35.1). Today the
-kernel still hardcodes QEMU `virt` values; [Current debt](#current-debt-against-this-baseline)
-lists them.
+2026-12-01 and are recorded in [release 1.1](../releases/1.1.md). Implemented
+so far (release 1.1 phase P2, bz-i35.2): the devicetree path of section 1,
+Limine base revision 6 with EL1 and EL2 entry (section 2), the GIC, timer,
+console UART, PSCI and wall clock from the devicetree (sections 5, 6, 7, 9,
+10), virtio-mmio storage (section 11). Not implemented yet: ACPI (phase P3),
+PCIe and everything behind it (P4 to P9); [Current debt](#current-debt-against-this-baseline)
+lists what still breaks a rule.
 
 ## Sources
 
@@ -119,7 +121,7 @@ flowchart TD
     dt --> hal
 ```
 
-The boxes are concepts except `kernel_main` (`kernel/src/main.rs`); the parsers do not exist yet (bz-i35).
+`kernel_main` (`kernel/src/main.rs`) asks Limine for both responses; `platform::discover` (`kernel/src/platform/mod.rs`) takes this decision. The devicetree path is `kernel/src/firmware/devicetree/` (`Fdt::new` checks the header, `machine::describe` the nodes); until the ACPI parser exists (phase P3) the ACPI branch refuses with `[platform] refused: ACPI is read only from release 1.1 phase P3; boot with a devicetree, QEMU -machine virt,acpi=off (BBR DEN0044 §6.4.3)`.
 
 Rules:
 
@@ -616,20 +618,17 @@ PCIe-only devices, and on at least one machine from another vendor.
 
 ## Current debt against this baseline
 
-The kernel breaks these rules; each is removed in milestone P1 (epic
-bz-i35), most of them in release 1.1 phase P2 (bz-i35.2). Phase P1 (bz-cu2)
-confined them to the platform layer:
+Phase P1 (bz-cu2) confined the QEMU `virt` constants to the platform layer
+and phase P2 (bz-i35.2) removed them: no address, INTID or frequency of a
+particular machine remains in `kernel/src/`, and `tools/check_hardware_boundary.py`
+now checks the whole kernel. What still breaks a rule:
 
-- `kernel/src/arch/arm64/timer.rs` uses the EL1 physical timer
-  (`CNTP_*`), and `kernel/src/platform/qemu_virt/mod.rs` assumes its INTID
-  is 30 (breaks section 6).
-- `kernel/src/drivers/uart.rs` programs `UARTIBRD`/`UARTFBRD`/`UARTLCR_H` for
-  a fixed clock (breaks section 7).
-- `kernel/src/platform/qemu_virt/rtc.rs` reads a PL031 at a fixed address
-  (breaks section 10).
-- `kernel/src/platform/qemu_virt/` hardcodes the GIC, UART and virtio-mmio
-  addresses and the timer, UART and virtio INTIDs from the QEMU DTB; since
-  P1 only that folder may hold them (`tools/check_hardware_boundary.py`)
-  (breaks sections 1, 5, 7, 11).
-- `kernel/src/main.rs` issues the Limine MP request (`SMP_REQUEST`) and uses
-  Limine base revision 0 (breaks sections 2 and 9).
+- ACPI is not read: a machine described by ACPI is refused (breaks section 1
+  rule 1; phase P3, bz-i35.3).
+- DMA from virtio-mmio devices is assumed coherent; a node without
+  `dma-coherent` is not given cache maintenance (breaks section 4; phase P6).
+- Logical block sizes other than 512 bytes are not read from virtio-blk
+  `blk_size` (breaks section 11; phase P7 brings D12 to every controller).
+- No QEMU configuration has a 16550, a UART without an interrupt (input
+  then polled every tick) or a framebuffer without a UART, so those paths
+  are checked against the standards but not run.

@@ -14,3 +14,9 @@ path = "tests/pure.rs"
 [[test]]
 name = "kernel_pure"
 path = "tests/kernel_pure.rs"
+
+# The devicetree reader (kernel/src/firmware/devicetree), run on every DTB
+# in tests/firmware/.
+[[test]]
+name = "devicetree"
+path = "tests/devicetree.rs"

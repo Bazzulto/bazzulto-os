@@ -1,10 +1,11 @@
 // hal/clock.rs - Wall-clock time (CLOCK_REALTIME and file timestamps).
 //
 // The wall clock is the time read once at boot plus the time the Generic
-// Timer's counter has run since. `set_boot_time` records the boot time;
-// today the platform reads it from the PL031 that QEMU `virt` has. The
-// baseline (docs/specs/arm-platform-baseline.md §10) assumes no RTC device
-// at all: P2 takes the boot time from the firmware instead.
+// Timer's counter has run since. `set_boot_time` records the boot time,
+// which `platform::init` takes from the bootloader (Limine "Date at Boot",
+// read by the firmware from the RTC), else from a PL031 the devicetree
+// describes, else the UNIX epoch with a message: the baseline
+// (docs/specs/arm-platform-baseline.md §10) assumes no RTC device at all.
 
 use crate::arch::arm64::timer::{read_counter, read_counter_frequency};
 

@@ -31,7 +31,21 @@ sequenceDiagram
     Script->>Script: compare status and [stdout] text
 ```
 
-`make test` first runs the hardware boundary check (`tools/check_hardware_boundary.py`, see [`tools/README.md`](../tools/README.md)), then the host unit tests with `cargo test` (`-p sh-tests -p coreutils-tests -p bsl-tests`), then starts `run_qemu.py` with the QEMU command line from the `Makefile`.
+`make test` first runs the hardware boundary check (`tools/check_hardware_boundary.py`, see [`tools/README.md`](../tools/README.md)), then the host unit tests with `cargo test` (`-p sh-tests -p coreutils-tests -p bsl-tests`; `bsl-tests` includes `tests/devicetree.rs`, the kernel's devicetree reader run on every DTB in [`firmware/`](firmware/README.md)), then starts `run_qemu.py` with the QEMU command line from the `Makefile`, and last runs the boot subset on the rest of the QEMU matrix (below).
+
+## The QEMU configuration matrix
+
+The full suite runs on the reference configuration: QEMU `virt` with `acpi=off` (so edk2 hands the kernel a devicetree), a Cortex-A72, one CPU, GICv2, virtio-mmio devices. `make test-matrix` (run by `make test`) then boots the other configurations and runs only the cases whose name starts with `boot:` (`CASE_PREFIX=boot:`): the shell prompt, typing on the virtio keyboard, a file written and read back, Ctrl-C, a clock set from the firmware, a PSCI reboot and a PSCI power-off. `boot: power off` ends the machine, so it is always the last case.
+
+| Target | `-machine` / `-cpu` / `-smp` | What it exercises |
+|---|---|---|
+| `make test-matrix-el2` | `virt,acpi=off,virtualization=on` / `cortex-a76` | kernel entered at EL2 with VHE, EL2 physical timer, PSCI over SMC |
+| `make test-matrix-smp4` | default / default / `4` | four CPUs listed, three left powered off |
+| `make test-matrix-gicv3` | `virt,acpi=off,gic-version=3` | GICv3: redistributor found by affinity, affinity routing |
+| `make test-matrix-el2-gicv3-smp4` | all three | the combination |
+| `make test-matrix-uart-only` | default, without `-device ramfb` (`QEMU_SCREEN=`) | no framebuffer: the kernel and the shell use the PL011 only |
+
+Any configuration can also be run by hand: `make test-boot-subset QEMU_MACHINE_OPTIONS=... QEMU_CPU=... QEMU_SMP=... QEMU_SCREEN=...`, or the full suite with `make test` and the same variables. The EL2 configuration needs a CPU with FEAT_VHE: on an Armv8.0 CPU (the A72) Limine enters the kernel at EL1 even with `virtualization=on`. The ACPI configurations of the release 1.1 plan start in phase P3.
 `Guest.__init__` removes the `-monitor`, `-serial` and `-display` options from that command line.
 It adds its own: no display, serial output to a temporary `serial.log`, and the monitor on a local TCP port.
 

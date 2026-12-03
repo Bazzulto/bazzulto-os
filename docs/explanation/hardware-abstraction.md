@@ -1,11 +1,9 @@
 # Hardware abstraction: how Bazzulto finds and drives hardware
 
-This document explains what a hardware abstraction layer (HAL) is, how Bazzulto finds its devices today, which of them are standard ARM parts and which belong to the QEMU `virt` board, and what changes when the kernel moves to a real board such as a Raspberry Pi.
-The routing is decided in [ADR 0009](../decisions/0009-hardware-abstraction-layer.md) and was done in release 1.1 phase P1 (bz-cu2); [ADR 0011](../decisions/0011-generic-arm-platform-baseline.md) replaces its per-board modules with run-time discovery, which P2 and later phases build.
+This document explains what a hardware abstraction layer (HAL) is, how Bazzulto learns at boot which hardware the machine has, which drivers are Arm-standard and which are for virtual devices, and what a new machine needs.
+The routing through `hal` is decided in [ADR 0009](../decisions/0009-hardware-abstraction-layer.md) and was done in release 1.1 phase P1 (bz-cu2); [ADR 0011](../decisions/0011-generic-arm-platform-baseline.md) replaced per-board modules with run-time discovery, which phase P2 (bz-i35.2) built for devicetree machines.
 
-Start reading at [`kernel/src/hal/platform.rs`](../../kernel/src/hal/platform.rs) `init`, which forwards to [`kernel/src/platform/qemu_virt/mod.rs`](../../kernel/src/platform/qemu_virt/mod.rs) `platform_init`.
-`kernel_main` in [`kernel/src/main.rs`](../../kernel/src/main.rs) calls it once, with the Higher Half Direct Map (HHDM) offset and the address of the Device Tree Blob (DTB) that Limine passed.
-Every device the kernel uses is either set up there or found through what it records.
+Start reading at [`kernel/src/platform/mod.rs`](../../kernel/src/platform/mod.rs) `discover`, which `kernel_main` in [`kernel/src/main.rs`](../../kernel/src/main.rs) calls through `hal::platform::discover` before memory is set up, and then `init`, which brings the devices up.
 Terms such as GIC, INTID, MMIO and DTB are defined in the [glossary](../glossary.md).
 
 ## What a HAL is, and why an OS needs one
@@ -16,8 +14,8 @@ What differs is the hardware: where each device sits in the address space, which
 
 A hardware abstraction layer is the line between those two worlds.
 Above it, code asks for a service by a neutral name: "how many ticks have passed?", "read sector 2048 of disk 0", "what time is it?".
-Below it, one module per board answers with the real registers.
-To support a new board, you write a new module below the line; nothing above it changes.
+Below it, drivers answer with the real registers, at the addresses the firmware described.
+To support a new machine, you add the drivers it needs below the line; nothing above it changes.
 
 Two parts make that work:
 
@@ -26,150 +24,127 @@ Two parts make that work:
 
 Linux, for example, discovers devices from the device tree at boot and dispatches through tables of function pointers, so one image boots many boards.
 Small kernels such as xv6 compile one board's constants in and call drivers directly.
-Bazzulto today sits closer to xv6, with a device tree parser on the side.
+Bazzulto discovers like Linux (the devicetree at boot, one image for every machine) and dispatches like xv6 (direct calls; the one choice made at boot, GICv2 or GICv3, is an `enum`).
 
-## How Bazzulto finds hardware today
+## How Bazzulto finds hardware
 
 ```mermaid
 sequenceDiagram
     participant L as Limine
     participant M as kernel_main
-    participant P as hal::platform::init
-    participant D as dtb::parse_dtb
-    participant V as virtio_mmio::enumerate
-    participant H as hal::disk::init
-    L->>M: DEVICE_TREE_BLOB_REQUEST.response
-    M->>P: hhdm_offset, DTB physical address
-    P->>D: walk the DTB
-    D-->>P: DtbInfo (UART, GIC, RAM, CPUs) or qemu_virt_defaults
-    P->>V: read magic and device id of 32 slots
-    P->>P: gic::init, timer::init, PL031, exceptions_init
-    M->>H: later: find virtio-blk devices, register disks
+    participant P as platform::discover
+    participant D as firmware::devicetree
+    participant MI as memory_init
+    participant I as platform::init
+    L->>M: DEVICE_TREE_BLOB_REQUEST and RSDP_REQUEST responses
+    M->>P: ACPI present?, DTB address
+    P->>D: Fdt::from_address, describe(boot CPU affinity)
+    D-->>P: MachineDescription (CPUs, GIC, timer, UART, PSCI, RTC, virtio) or a refusal
+    M->>MI: map every region for_each_device_region names
+    M->>I: GIC, timer, PSCI version, clock, UART interrupt, virtio devices, vectors
 ```
 
-### Step 1: Limine hands over a device tree
+### Step 1: Limine hands over a devicetree
 
-Where: `kernel/src/main.rs` `DEVICE_TREE_BLOB_REQUEST`; types in `kernel/src/limine/mod.rs` (`DeviceTreeBlobRequest`).
+Where: `kernel/src/main.rs` `DEVICE_TREE_BLOB_REQUEST`, `RSDP_REQUEST`; types in `kernel/src/limine/mod.rs`.
 
-A device tree is a data structure that firmware gives the OS to describe the machine: one node per device, each with a `compatible` string (what it is, for example `arm,pl011`) and a `reg` property (where its registers are).
-The binary form is the Flattened Device Tree, or DTB (Devicetree Specification v0.3 §5).
-QEMU generates one for `virt`; edk2 passes it on; Limine answers the kernel's request with its address.
-`kernel_main` converts that address from the HHDM back to a physical address and passes it to `hal::platform::init`.
+A devicetree is a data structure that firmware gives the OS to describe the machine: one node per device, each with a `compatible` string (what it is, for example `arm,pl011`), a `reg` property (where its registers are) and `interrupts`.
+The binary form is the flattened devicetree, or DTB (Devicetree Specification v0.4 §5).
+Arm EBBR §2.4 makes the firmware pass either ACPI tables or a devicetree, never both; QEMU `virt` with `acpi=off` gives a devicetree, edk2 passes it on, and Limine answers the kernel's request with its address.
+An RSDP response means ACPI: the kernel refuses that machine until phase P3 adds the ACPI reader ([baseline §1](../specs/arm-platform-baseline.md#1-discovery-where-every-value-comes-from)).
 
-### Step 2: `parse_dtb` reads what it knows
+### Step 2: the devicetree reader describes the machine
 
-Where: `kernel/src/platform/dtb.rs` `parse_dtb`, `apply_node_properties`, struct `DtbInfo`.
+Where: `kernel/src/firmware/devicetree/fdt.rs` (`Fdt`, `Node`) and `machine.rs` (`describe`, `MachineDescription`).
 
-The parser walks the tree once and fills `DtbInfo`.
-It recognises four kinds of node: `arm,pl011` (the UART), `arm,gic-v3`, `arm,cortex-a15-gic` or `arm,gic-400` (the interrupt controller, version 3 or 2), and `/memory` nodes (RAM size).
-It ignores everything else.
-If no DTB is passed or parsing fails, `DtbInfo::qemu_virt_defaults` supplies the QEMU `virt` addresses.
-`platform_init` copies the result into a `DetectedPlatform` and stores it with `platform_set` (`kernel/src/platform/platform_trait.rs`).
+`Fdt::new` checks the whole blob once; `describe` then reads the nodes the kernel needs, each from the property a standard names: `/cpus`, the GIC node, `arm,armv8-timer`, `/chosen` `stdout-path`, `/psci`, `arm,pl031` and every `virtio,mmio` node.
+Two generic steps make this work on any machine, not only QEMU's flat tree: `reg` addresses are translated through every parent bus's `ranges`, and `interrupts` are followed through `interrupt-parent` and `interrupt-map` to the GIC.
+The reader allocates nothing (the heap does not exist yet) and uses only `core`, so the same files are tested on the host against every DTB in `tests/firmware/`.
+`platform::discover` refuses a machine whose boot CPU is not listed, that has no GIC, no interrupt for the timer the kernel will use, or a zero `CNTFRQ_EL0`.
 
-Limitation: of these values, only the GIC fields are used.
-`hal::uart::init` gives `drivers/uart.rs` `early_init` the board constant `UART_PHYS_BASE` (it runs before the DTB is parsed), and `platform_get` has no caller.
+### Step 3: the device registers are mapped
 
-### Step 3: the virtio-mmio bus is scanned
+Where: `kernel/src/memory/mod.rs` `memory_init`, through `hal::platform::for_each_device_region`.
 
-Where: `kernel/src/platform/qemu_virt/virtio_mmio.rs` `enumerate`, `find_device`, `find_device_by_index`.
+Limine base revision 6 maps only RAM-like regions in the HHDM, so the kernel maps every register range the description names (GIC, UART, RTC, virtio windows) as Device memory in its own page table. Only then can the serial console start (`hal::uart::init`).
 
-Virtio is a standard interface for virtual devices.
-On QEMU `virt`, 32 virtio-mmio slots of `0x200` bytes start at `0x0A000000` (QEMU `hw/arm/virt.c` `virt_memmap[]`).
-`enumerate` reads each slot's magic value (`0x74726976`, "virt") and device id, and remembers which slots hold a device.
-Later, `virtio_blk::disk_init_instance` asks `find_device_by_index(2, n)` for the n-th block device (device id 2), and `keyboard_virtio::keyboard_init` asks `find_device(18)` for the input device (device id 18).
-A device in slot N raises INTID 48 + N.
+### Step 4: the devices are started
 
-Limitation: the bus base is the constant `VIRTIO_MMIO_BASE`; the DTB's `virtio,mmio` nodes are not read.
+Where: `kernel/src/platform/mod.rs` `init`.
 
-### Step 4: the standard ARM parts are started
-
-Where: `platform_init`, steps 3 to 5.
-
-`arch::arm64::gic::init` starts the GIC as version 3 when the DTB says so and gives a redistributor, otherwise as version 2 (the `ActiveGic` enum).
-`arch::arm64::timer::init` reads the counter frequency from `CNTFRQ_EL0` and arms the first 10 ms tick.
-`Pl031Rtc::new` and `enable` start the real-time clock at the constant `PL031_PHYS_BASE`, and `hal::clock::set_boot_time` records the boot time for `clock_gettime` and the vDSO.
+`gic::init` starts the described GIC: a GICv2 at its distributor and CPU interface, or a GICv3 whose redistributor for the boot CPU is found by affinity.
+The timer interrupt the devicetree gives is registered and enabled; `timer::init` uses the EL1 virtual timer at EL1 and the EL2 physical timer at EL2.
+`psci::version` is the first PSCI call, through the described conduit.
+The boot time comes from Limine's "Date at Boot", else a described PL031, else the epoch.
+The console UART's receive interrupt is registered when it has one, and every `virtio,mmio` window is probed (`drivers::virtio::register`); the disk and keyboard drivers start later, when `kernel_main` calls `hal::disk::init` and `hal::keyboard::init`.
 `exceptions_init` installs the vector table and unmasks interrupts.
 
-From then on, `hal::irq::dispatch` routes each interrupt through a table indexed by INTID: `platform_init` registered the timer (INTID 30) and the PL011 (33), and each virtio driver registers its own slot's INTID when it starts.
+From then on, `hal::irq::dispatch` routes each interrupt through a table indexed by INTID; every INTID in it came from the devicetree.
 
-## Which hardware is ARM-standard and which is board-specific
+## Which hardware is Arm-standard and which is not
 
-"ARM-standard" means the device's programming model is published by ARM and is the same on every chip that includes it; only its address, and sometimes its interrupt number, change.
+"Arm-standard" means the device's programming model is published by Arm and is the same on every chip that includes it; only its address and interrupt number change, and those come from the firmware.
 
-| Device | Kind | Defined by | Same driver on another board? | Where the code is |
-|---|---|---|---|---|
-| Generic Timer (`CNTP_*_EL0`, `CNTFRQ_EL0`) | Part of the CPU architecture | ARM ARM DDI 0487 chapter D11 | Yes; system registers, no address | `arch/arm64/timer.rs` |
-| GICv2 / GICv3 | Architected interrupt controller | IHI 0048 (v2), IHI 0069 (v3) | Yes, with the board's addresses | `arch/arm64/gic/` |
-| PSCI | Firmware interface | Arm DEN0022 | Yes, with the board's conduit | `arch/arm64/psci.rs` |
-| PL011 UART | ARM PrimeCell peripheral | PL011 TRM DDI 0183 | Yes, with the board's address | `drivers/uart.rs` |
-| PL031 RTC | ARM PrimeCell peripheral | PL031 TRM DDI 0224 | Yes, if the board has one | `platform/qemu_virt/rtc.rs` |
-| Memory map (RAM base, device addresses) | Board fact | QEMU `hw/arm/virt.c`; the DTB | No | `DtbInfo::qemu_virt_defaults`, constants in `qemu_virt/mod.rs`, `rtc.rs`, `virtio_mmio.rs` |
-| Interrupt numbers (timer 30, UART 33, virtio 48+N) | Board fact | QEMU `virt_irqmap[]`; the DTB | No | `qemu_virt/mod.rs` constants, `virtio_mmio.rs` `VIRTIO_MMIO_INTID_BASE` |
-| virtio-mmio bus, virtio-blk, virtio-input | Virtual-machine devices | virtio 1.1 §4.2, §5 | Only on other virtual machines | `platform/qemu_virt/virtio_*.rs`, `keyboard_virtio.rs` |
+| Device | Kind | Defined by | Where the code is |
+|---|---|---|---|
+| Generic Timer (CNTV at EL1, CNTHP at EL2, `CNTFRQ_EL0`) | Part of the CPU architecture | ARM ARM DDI 0487 chapter D11; BSA §3.7 | `arch/arm64/timer.rs` |
+| GICv2 / GICv3 | Architected interrupt controller | IHI 0048 (v2), IHI 0069 (v3) | `arch/arm64/gic/` |
+| PSCI | Firmware interface | Arm DEN0022 | `arch/arm64/psci.rs` |
+| PL011 / Arm Generic UART, 16550 | The two console UART families of BSA RB_PER_05 | PL011 TRM DDI 0183, BSA Appendix B; PC16550D | `drivers/uart.rs` |
+| PL031 RTC | Arm PrimeCell peripheral, optional (baseline §10) | PL031 TRM DDI 0224 | `drivers/pl031.rs` |
+| virtio-mmio, virtio-blk, virtio-input | Virtual-machine devices | virtio 1.1 §4.2, §5 | `drivers/virtio/` |
+| Addresses, interrupt numbers, CPU list, conduit | Facts of one machine | the devicetree | read by `firmware/devicetree/`, nowhere in the code |
 
-Before P1, three of these ARM-standard drivers lived under `platform/qemu_virt/` although nothing in them was QEMU-specific apart from a default address. The PL031 stays there: the Arm baseline does not require an RTC (spec §10), so P2 uses it only when the devicetree has one.
-
-## The boundary since P1
-
-Before P1, 12 files outside `platform/` and `hal/` named `qemu_virt` on 38 lines (counted on 2026-11-28 in [ADR 0009](../decisions/0009-hardware-abstraction-layer.md) "The coupling, counted"): most read the tick counter or the wall clock, which are kernel services, not board facts.
-Now every one of them calls `hal`.
+## The boundary
 
 ```mermaid
 flowchart TB
-    K["scheduler, systemcalls, fs, exceptions, kernel_main, smp, memory"]
+    K["scheduler, systemcalls, fs, exceptions, kernel_main, memory"]
     HAL["hal: timer, clock, irq, platform, power, uart, disk, keyboard"]
-    ARCH["arch::arm64: gic, timer, psci"]
-    DRV["drivers::uart (PL011)"]
-    QV["platform::qemu_virt: platform_init, constants, PL031, virtio"]
+    ARCH["arch::arm64: gic, timer, psci, cpu"]
+    DRV["drivers: uart, pl031, virtio"]
+    P["platform: discover, init"]
+    FW["firmware::devicetree"]
     K --> HAL
     HAL --> ARCH
     HAL --> DRV
-    HAL --> QV
-    QV --> ARCH
-    QV -->|"set_handler, set_boot_time"| HAL
+    HAL --> P
+    P --> FW
+    P --> ARCH
+    P -->|"set_handler, set_boot_time"| HAL
 ```
 
 Read it from the top:
 
 1. Kernel code calls only `hal` functions: `hal::timer::current_tick`, `hal::clock::wall_clock_now`, `hal::irq::dispatch`, `hal::platform::init`, `hal::power::power_off`.
-2. `hal` forwards each call with a direct call the compiler can inline: to the Arm-architected drivers in `arch::arm64`, to the PL011 driver, or to the board module.
-3. The board module, `platform::qemu_virt`, holds only what is true of this machine: the bring-up order, the addresses and interrupt numbers, the PSCI conduit, the PL031 and the virtio drivers. It registers its interrupt handlers with `hal::irq`.
+2. `hal` forwards each call with a direct call the compiler can inline: to the Arm-architected drivers in `arch::arm64`, to the drivers, or to `platform`.
+3. `platform` asks `firmware::devicetree` what the machine is and hands each driver its addresses and interrupts. There is no board module.
 
-`tools/check_hardware_boundary.py`, the first step of `make test`, keeps the line where it is drawn: it fails on `qemu_virt` outside `platform/` and `hal/`, and on a QEMU `virt` device address or an INTID literal outside `platform/`. Its allow-list, `tools/hardware_boundary_allowlist.txt`, only shrinks.
+`tools/check_hardware_boundary.py`, the first step of `make test`, keeps it that way: it fails on a QEMU `virt` device address, an INTID literal or the name of a board module anywhere in `kernel/src/`. Its allow-list, `tools/hardware_boundary_allowlist.txt`, only shrinks.
 
-What ADR 0011 changes in this picture: there is no compile-time board alias. From P2 on, the constants in `platform::qemu_virt` are replaced by values read from the devicetree or ACPI tables at boot, and one kernel image runs on every machine that meets the [Arm platform baseline](../specs/arm-platform-baseline.md).
+## What a new machine involves
 
-## What porting to a real board involves
+Take a Raspberry Pi 4 as the example; its devicetree is one of the fixtures (`tests/firmware/raspberry-pi-4/`), and the host tests check what the reader makes of it.
 
-Take a Raspberry Pi 4 or 5 as the example.
-The facts about the Pi below are **not verified** against the board's documentation in this repository; check them against the board's device tree before relying on them.
-
-**What carries over.**
-The Generic Timer is part of the CPU, so its driver works unchanged.
-The Pi's interrupt controller is described as a GIC-400, which is a GICv2; `dtb.rs` already recognises `arm,gic-400`.
-The Pi's main UART is a PL011, so `drivers/uart.rs` works once it takes its address from the device tree.
+**What already works.**
+The Generic Timer is part of the CPU. The Pi's GIC-400 is a GICv2, found under `/soc` at the address `ranges` translates to (the host test checks `0xff841000`). Its PL011 would work as the console once the firmware names it in `stdout-path`.
 
 **What the firmware must supply.**
-Under ADR 0011 there is no Pi board module: the Pi's UEFI firmware describes it with ACPI or a devicetree, and the kernel reads addresses and interrupt numbers from that description (P2, P3).
+A UEFI firmware (the community edk2 port) that passes the devicetree or ACPI tables, and PSCI: the Pi's own firmware starts CPUs with a spin table and has no `/psci` node, so without the UEFI port the kernel can neither power off nor reboot.
 
-**What must be written from scratch.**
+**What must be written.**
 
-- Storage: the Pi has no virtio; disks are SD cards behind an SDHCI-style controller, which needs a new driver behind `hal::disk::BlockDevice`.
-- Keyboard: Pi keyboards are USB, which needs a USB host controller driver and a HID driver. Until then, the serial console is the only input.
-- Wall clock: there is no PL031. A Pi 4 has no real-time clock at all; a Pi 5 has one outside the SoC.
-
-**What the device tree parser must learn.**
-On the Pi, peripherals sit under a `/soc` node whose `ranges` property translates bus addresses into CPU physical addresses.
-`dtb::parse_dtb` assumes two-cell addresses and does not apply `ranges` (Devicetree Specification v0.3 §2.3.8), so it would read wrong addresses.
+- Storage: the Pi has no virtio; disks are SD cards behind an SDHCI-style controller, or USB, which need new drivers behind `hal::disk::BlockDevice`.
+- Keyboard: USB, which needs the xHCI and HID drivers of phase P9.
+- Wall clock: a Pi 4 has no real-time clock; the kernel takes the boot time from the firmware, or starts at the epoch with a message.
 
 **What the boot path needs.**
-Bazzulto boots through UEFI and Limine ([ADR 0002](../decisions/0002-limine-and-uefi-boot.md)).
-The Pi boots through its own firmware; UEFI is available only through a community edk2 port.
-Without UEFI, Limine and every Limine response the kernel reads (memory map, HHDM, framebuffer, DTB, SMP) would have to be replaced.
+Bazzulto boots through UEFI and Limine ([ADR 0002](../decisions/0002-limine-and-uefi-boot.md)); the Pi needs the edk2 port for that.
 
 ## Where to go next
 
 - [ADR 0009: Route the kernel through the HAL](../decisions/0009-hardware-abstraction-layer.md): the options, the choice and the counted coupling.
-- [`kernel/src/platform/README.md`](../../kernel/src/platform/README.md): the QEMU `virt` memory map, interrupt routing and bring-up order.
+- [`kernel/src/platform/README.md`](../../kernel/src/platform/README.md): where each value comes from and the bring-up order.
+- [`kernel/src/firmware/devicetree/README.md`](../../kernel/src/firmware/devicetree/README.md): the devicetree reader.
 - [`kernel/src/hal/README.md`](../../kernel/src/hal/README.md): every HAL service, who calls it and where it forwards.
 - [What happens from power-on to the shell prompt](walkthroughs/boot-to-shell.md): where `hal::platform::init` fits in the boot.

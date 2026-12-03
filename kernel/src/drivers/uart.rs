@@ -1,153 +1,198 @@
-// PL011 UART driver — ARM DDI 0183G
+// drivers/uart.rs - The serial console: PL011 / Arm Generic UART and 16550.
 //
-// The driver knows no address: `early_init` takes the physical base from
-// `hal::uart::init`, and the registers are reached through the HHDM
-// (hhdm_offset + base). kernel_main calls it before any other UART use.
+// Which UART the machine has, where its registers are and which interrupt
+// it raises come from the firmware (the devicetree `/chosen` `stdout-path`
+// node, read by `platform::discover`); `hal::uart::init` passes them to
+// `init`. Arm BSA DEN0094 RB_PER_05 allows two console UART families, and
+// both are supported (baseline §7, owner decision D11):
 //
-// Output is polled: `putc` spins on UARTFR.TXFF, so it works from the first
-// line of `kernel_main`, before the GIC or the scheduler exist, and from
-// exception handlers.
+// - PL011 (PL011 TRM DDI 0183G) and the Arm Generic UART, a register
+//   subset of the PL011 r1p5 (BSA Appendix B). Only that subset is used:
+//   UARTDR, UARTFR, UARTIMSC, UARTICR.
+// - 16550-compatible (the National Semiconductor 16550 register set, as
+//   the Linux binding `serial/8250.yaml` describes it): register n sits at
+//   `n << reg-shift` and is accessed `reg-io-width` bytes wide.
 //
-// Input is interrupt driven. Once the GIC is up, `enable_receive_interrupt`
-// unmasks the receive (RX) and receive-timeout (RT) interrupts; the PL011
-// then raises UARTINTR when a byte arrives; the board says which GIC INTID
-// it is wired to (SPI 1, INTID 33 on QEMU virt) and registers
-// `receive_interrupt` for it with `hal::irq::set_handler`.
-// `receive_interrupt` drains the receive FIFO into the
-// terminal line discipline (`tty::tty_receive_char`), which wakes the
-// readers and pollers of the terminal. Nothing polls the UART for input.
+// **The kernel never configures the line.** Firmware has set the baud rate,
+// the word length and the FIFOs; the kernel only moves bytes. It never
+// writes the PL011 UARTIBRD, UARTFBRD, UARTLCR_H or UARTCR (the Generic
+// UART does not even have them, BSA Appendix B), nor the 16550 LCR or
+// divisor latch. A wrong guess of the reference clock would garble every
+// byte, and on the Generic UART the writes would hit nothing.
+//
+// Output is polled: `putc` spins until the transmitter has room, so it works
+// from exception handlers and before the GIC exists. Before `init` (and on
+// a machine without a console UART) `putc` does nothing.
+//
+// Input is interrupt driven when the firmware gave the UART an interrupt.
+// `enable_receive_interrupt` unmasks the receive interrupt; the GIC
+// delivers it to `receive_interrupt`, which drains every received byte into
+// the terminal line discipline (`tty::tty_receive_char`). Without an
+// interrupt the platform layer calls `receive_interrupt` from every timer
+// tick instead (polled input).
 //
 // ```mermaid
 // sequenceDiagram
-//     participant U as PL011 (UARTINTR)
-//     participant G as GIC (INTID 33)
+//     participant U as UART (PL011 RXINTR/RTINTR or 16550 RDA)
+//     participant G as GIC
 //     participant K as hal::irq::dispatch
 //     participant T as tty_receive_char
-//     U->>G: RXINTR / RTINTR (level)
-//     G->>K: acknowledge 33
-//     K->>T: receive_interrupt: one call per byte in the FIFO
+//     U->>G: receive interrupt (level)
+//     G->>K: acknowledge the UART's INTID
+//     K->>T: receive_interrupt: one call per received byte
 //     T->>T: line discipline, then TTY readiness changed(POLLIN)
-//     K->>G: end of interrupt (UARTINTR already low: FIFO empty)
+//     K->>G: end of interrupt (line already low: nothing left to read)
 // ```
 
 use core::ptr::{read_volatile, write_volatile};
 
-// PL011 register offsets — DDI 0183G Section 3.3
-const UARTDR_OFFSET:    usize = 0x000;
-const UARTFR_OFFSET:    usize = 0x018;
-const UARTIBRD_OFFSET:  usize = 0x024;
-const UARTFBRD_OFFSET:  usize = 0x028;
-const UARTLCR_H_OFFSET: usize = 0x02C;
-const UARTCR_OFFSET:    usize = 0x030;
-const UARTIMSC_OFFSET:  usize = 0x038;
-const UARTICR_OFFSET:   usize = 0x044;
+// PL011 register offsets and bits, DDI 0183G §3.3 (all in the BSA
+// Appendix B subset).
+const PL011_UARTDR: usize = 0x000;
+const PL011_UARTFR: usize = 0x018;
+const PL011_UARTIMSC: usize = 0x038;
+const PL011_UARTICR: usize = 0x044;
+/// UARTFR bit 5, TXFF: transmit FIFO full (§3.3.3).
+const PL011_FR_TXFF: u32 = 1 << 5;
+/// UARTFR bit 4, RXFE: receive FIFO empty (§3.3.3).
+const PL011_FR_RXFE: u32 = 1 << 4;
+/// UARTIMSC / UARTICR bit 4 is the receive interrupt (RXIM / RXIC), raised
+/// at the receive FIFO trigger level; bit 6 the receive timeout (RTIM /
+/// RTIC), raised when bytes wait and no more arrived for 32 bit periods.
+/// Together they report every byte, the lone keystroke included
+/// (§3.3.10, §3.3.13).
+const PL011_INTERRUPT_RECEIVE: u32 = 1 << 4;
+const PL011_INTERRUPT_RECEIVE_TIMEOUT: u32 = 1 << 6;
 
-// UARTFR bits — DDI 0183G Section 3.3.3
-const FR_TXFF: u32 = 1 << 5; // TX FIFO full
-const FR_RXFE: u32 = 1 << 4; // RX FIFO empty
-const FR_BUSY: u32 = 1 << 3; // UART busy
+// 16550 register numbers (before `reg-shift`) and bits, from the
+// National Semiconductor PC16550D data sheet, "Register Summary".
+/// RBR on read, THR on write (with DLAB = 0, which firmware leaves).
+const NS16550_DATA: usize = 0;
+/// IER, Interrupt Enable Register; bit 0 ERBFI, "received data available".
+const NS16550_IER: usize = 1;
+const NS16550_IER_RECEIVED_DATA: u32 = 1 << 0;
+/// MCR, Modem Control Register; bit 3 OUT2 gates the interrupt line to the
+/// interrupt controller on PC-style wiring (the Linux 8250 driver sets it).
+const NS16550_MCR: usize = 4;
+const NS16550_MCR_OUT2: u32 = 1 << 3;
+/// LSR, Line Status Register; bit 0 DR (data ready), bit 5 THRE (transmit
+/// holding register empty).
+const NS16550_LSR: usize = 5;
+const NS16550_LSR_DATA_READY: u32 = 1 << 0;
+const NS16550_LSR_TRANSMIT_EMPTY: u32 = 1 << 5;
 
-// UARTIMSC (mask set/clear) and UARTICR (clear) bits — DDI 0183G Sections
-// 3.3.10 and 3.3.13: bit 4 is the receive interrupt (RXIM / RXIC), raised
-// when the receive FIFO reaches its trigger level (UARTIFLS, reset value
-// half full); bit 6 is the receive timeout (RTIM / RTIC), raised when the
-// FIFO holds data and no more arrived for 32 bit periods. Together they
-// report every byte, the lone keystroke included.
-const INTERRUPT_RECEIVE: u32 = 1 << 4;
-const INTERRUPT_RECEIVE_TIMEOUT: u32 = 1 << 6;
+/// The register interface of the console UART.
+#[derive(Clone, Copy)]
+pub enum UartKind {
+    Pl011,
+    Ns16550 { reg_shift: u32, reg_io_width: u32 },
+}
 
-// UARTLCR_H bits — DDI 0183G Section 3.3.7
-const LCR_WLEN_8BIT: u32 = 0b11 << 5;
-const LCR_FEN: u32 = 1 << 4; // FIFO enable
+#[derive(Clone, Copy)]
+struct Uart {
+    kind: UartKind,
+    /// HHDM virtual address of the first register; 0 while there is no UART.
+    base: usize,
+}
 
-// UARTCR bits — DDI 0183G Section 3.3.8
-const CR_UARTEN: u32 = 1 << 0;
-const CR_TXE: u32 = 1 << 8;
-const CR_RXE: u32 = 1 << 9;
+static mut UART: Uart = Uart { kind: UartKind::Pl011, base: 0 };
 
-// ---------------------------------------------------------------------------
-// Global UART base address (set once by kernel_main after HHDM is known)
-// ---------------------------------------------------------------------------
-
-static mut UART_BASE: usize = 0;
-
-/// Point the driver at the PL011 whose registers start at physical
-/// `physical_base` and program it. The caller (`hal::uart::init`) supplies
-/// the address; the driver assumes none.
-pub fn early_init(hhdm_offset: u64, physical_base: u64) {
-    // Safety: called once from kernel_main before any UART use, single-core.
-    unsafe {
-        UART_BASE = (hhdm_offset + physical_base) as usize;
-        uart_hw_init();
+/// Use the UART of `kind` whose registers start at physical
+/// `physical_base`. Programs nothing: firmware configured the line
+/// (see the header).
+///
+/// # Safety
+/// Once, from single-threaded boot, after the registers are mapped.
+pub unsafe fn init(hhdm_offset: u64, physical_base: u64, kind: UartKind) {
+    UART = Uart { kind, base: (hhdm_offset + physical_base) as usize };
+    if let UartKind::Ns16550 { reg_io_width, .. } = kind {
+        if reg_io_width != 1 && reg_io_width != 4 {
+            // Only byte and word access are implemented; anything else
+            // would be a guess. Stay silent rather than corrupt the line.
+            UART.base = 0;
+        }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Internal register helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-unsafe fn reg_read(offset: usize) -> u32 {
-    read_volatile((UART_BASE + offset) as *const u32)
+unsafe fn ns16550_read(uart: Uart, register: usize, reg_shift: u32, reg_io_width: u32) -> u32 {
+    let address = uart.base + (register << reg_shift);
+    if reg_io_width == 4 { read_volatile(address as *const u32) } else { read_volatile(address as *const u8) as u32 }
 }
 
-#[inline]
-unsafe fn reg_write(offset: usize, value: u32) {
-    write_volatile((UART_BASE + offset) as *mut u32, value);
+unsafe fn ns16550_write(uart: Uart, register: usize, reg_shift: u32, reg_io_width: u32, value: u32) {
+    let address = uart.base + (register << reg_shift);
+    if reg_io_width == 4 {
+        write_volatile(address as *mut u32, value)
+    } else {
+        write_volatile(address as *mut u8, value as u8)
+    }
 }
 
-unsafe fn uart_hw_init() {
-    // Disable UART before reconfiguration — DDI 0183G Section 3.3.8.
-    reg_write(UARTCR_OFFSET, 0);
+unsafe fn pl011_read(uart: Uart, offset: usize) -> u32 {
+    read_volatile((uart.base + offset) as *const u32)
+}
 
-    // Wait until any in-flight transmission completes.
-    while reg_read(UARTFR_OFFSET) & FR_BUSY != 0 {}
-
-    // Baud 115200 with 24 MHz reference clock.
-    // Divisor = 24_000_000 / (16 * 115_200) = 13.020...
-    // Integer part = 13, fractional part = 0.020... * 64 ≈ 1.
-    reg_write(UARTIBRD_OFFSET, 13);
-    reg_write(UARTFBRD_OFFSET, 1);
-
-    // 8N1, FIFOs enabled.
-    reg_write(UARTLCR_H_OFFSET, LCR_WLEN_8BIT | LCR_FEN);
-
-    // Clear all pending interrupts.
-    reg_write(UARTICR_OFFSET, 0x7FF);
-
-    // Enable UART, TX, RX.
-    reg_write(UARTCR_OFFSET, CR_UARTEN | CR_TXE | CR_RXE);
+unsafe fn pl011_write(uart: Uart, offset: usize, value: u32) {
+    write_volatile((uart.base + offset) as *mut u32, value)
 }
 
 // ---------------------------------------------------------------------------
 // Input: the receive interrupt
 // ---------------------------------------------------------------------------
 
-/// Unmask the receive and receive-timeout interrupts (UARTIMSC). Called by
-/// `platform_init` once the GIC distributor routes `INTID_UART`; a byte
-/// that arrived earlier is still in the FIFO and raises the interrupt now.
+/// Unmask the receive interrupt. Called by `platform::init` once the
+/// UART's INTID has a handler and is enabled in the GIC; a byte that
+/// arrived earlier is still waiting and raises the interrupt now.
 ///
 /// # Safety
-/// After `early_init`, with the GIC interrupt enabled.
+/// After `init`, with the GIC interrupt enabled.
 pub unsafe fn enable_receive_interrupt() {
-    reg_write(UARTICR_OFFSET, INTERRUPT_RECEIVE | INTERRUPT_RECEIVE_TIMEOUT);
-    reg_write(UARTIMSC_OFFSET, INTERRUPT_RECEIVE | INTERRUPT_RECEIVE_TIMEOUT);
+    let uart = UART;
+    if uart.base == 0 {
+        return;
+    }
+    match uart.kind {
+        UartKind::Pl011 => {
+            let bits = PL011_INTERRUPT_RECEIVE | PL011_INTERRUPT_RECEIVE_TIMEOUT;
+            pl011_write(uart, PL011_UARTICR, bits);
+            pl011_write(uart, PL011_UARTIMSC, bits);
+        }
+        UartKind::Ns16550 { reg_shift, reg_io_width } => {
+            let mcr = ns16550_read(uart, NS16550_MCR, reg_shift, reg_io_width);
+            ns16550_write(uart, NS16550_MCR, reg_shift, reg_io_width, mcr | NS16550_MCR_OUT2);
+            ns16550_write(uart, NS16550_IER, reg_shift, reg_io_width, NS16550_IER_RECEIVED_DATA);
+        }
+    }
 }
 
-/// The PL011 raised UARTINTR: hand every byte in the receive FIFO to the
-/// terminal. Reading UARTDR until UARTFR.RXFE is set empties the FIFO,
-/// which drops RXINTR; RTINTR is cleared explicitly through UARTICR
-/// (DDI 0183G §3.4.3, "Receive interrupt", "Receive timeout interrupt").
+/// The UART raised its receive interrupt: hand every received byte to the
+/// terminal. Reading until nothing is left drops the level interrupt (PL011
+/// RXINTR, DDI 0183G §3.4.3; 16550 "received data available", cleared by
+/// reading RBR); the PL011 receive timeout is cleared through UARTICR.
 ///
 /// # Safety
-/// IRQ context (`irq_dispatch`), IRQs masked.
+/// IRQ context (`hal::irq::dispatch`), IRQs masked.
 pub unsafe fn receive_interrupt() {
-    while reg_read(UARTFR_OFFSET) & FR_RXFE == 0 {
-        // UARTDR bits 7:0 are the byte; 11:8 its error flags, ignored.
-        let byte = (reg_read(UARTDR_OFFSET) & 0xFF) as u8;
-        crate::drivers::tty::tty_receive_char(byte);
+    let uart = UART;
+    if uart.base == 0 {
+        return;
     }
-    reg_write(UARTICR_OFFSET, INTERRUPT_RECEIVE | INTERRUPT_RECEIVE_TIMEOUT);
+    match uart.kind {
+        UartKind::Pl011 => {
+            while pl011_read(uart, PL011_UARTFR) & PL011_FR_RXFE == 0 {
+                // UARTDR bits 7:0 are the byte; 11:8 its error flags, ignored.
+                let byte = (pl011_read(uart, PL011_UARTDR) & 0xFF) as u8;
+                crate::drivers::tty::tty_receive_char(byte);
+            }
+            pl011_write(uart, PL011_UARTICR, PL011_INTERRUPT_RECEIVE | PL011_INTERRUPT_RECEIVE_TIMEOUT);
+        }
+        UartKind::Ns16550 { reg_shift, reg_io_width } => {
+            while ns16550_read(uart, NS16550_LSR, reg_shift, reg_io_width) & NS16550_LSR_DATA_READY != 0 {
+                let byte = (ns16550_read(uart, NS16550_DATA, reg_shift, reg_io_width) & 0xFF) as u8;
+                crate::drivers::tty::tty_receive_char(byte);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -156,9 +201,22 @@ pub unsafe fn receive_interrupt() {
 
 pub fn putc(c: u8) {
     unsafe {
-        // Spin until TX FIFO has space.
-        while reg_read(UARTFR_OFFSET) & FR_TXFF != 0 {}
-        reg_write(UARTDR_OFFSET, c as u32);
+        let uart = UART;
+        // No serial console (none discovered yet, or the machine has none).
+        if uart.base == 0 {
+            return;
+        }
+        match uart.kind {
+            UartKind::Pl011 => {
+                // Spin until the transmit FIFO has room.
+                while pl011_read(uart, PL011_UARTFR) & PL011_FR_TXFF != 0 {}
+                pl011_write(uart, PL011_UARTDR, c as u32);
+            }
+            UartKind::Ns16550 { reg_shift, reg_io_width } => {
+                while ns16550_read(uart, NS16550_LSR, reg_shift, reg_io_width) & NS16550_LSR_TRANSMIT_EMPTY == 0 {}
+                ns16550_write(uart, NS16550_DATA, reg_shift, reg_io_width, c as u32);
+            }
+        }
     }
 }
 

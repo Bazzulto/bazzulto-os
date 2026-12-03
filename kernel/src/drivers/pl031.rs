@@ -1,8 +1,10 @@
-// platform/qemu_virt/rtc.rs — PL031 Real Time Clock driver.
+// drivers/pl031.rs - PL031 Real Time Clock driver.
 //
-// The PL031 RTC is present in QEMU virt at physical address 0x09010000.
-// It provides a 32-bit count of seconds since Unix epoch.  QEMU initialises
-// RTCDR to the host's current Unix timestamp when the VM starts.
+// The PL031 provides a 32-bit count of seconds; firmware and QEMU keep it
+// at seconds since the Unix epoch. The Arm platform baseline assumes no
+// RTC at all (docs/specs/arm-platform-baseline.md §10): the kernel uses a
+// PL031 only when the devicetree has an `arm,pl031` node, and only when
+// the bootloader gave no boot time (`platform::init`).
 //
 // Reference: ARM PL031 TRM DDI 0224B.
 //
@@ -17,15 +19,6 @@
 //   0x01C  RTCICR  — Interrupt Clear Register
 
 // ---------------------------------------------------------------------------
-// Physical base address
-// ---------------------------------------------------------------------------
-
-/// Physical base address of the PL031 RTC on QEMU virt.
-///
-/// Reference: QEMU hw/arm/virt.c virt_memmap[] entry for "pl031".
-const PL031_PHYS_BASE: u64 = 0x09010000;
-
-// ---------------------------------------------------------------------------
 // PL031 driver struct
 // ---------------------------------------------------------------------------
 
@@ -37,14 +30,11 @@ pub struct Pl031Rtc {
 }
 
 impl Pl031Rtc {
-    /// Construct the RTC driver.
-    ///
-    /// `hhdm_offset` is the HHDM direct-map offset added to the physical
-    /// address to obtain the virtual address, following the same pattern used
-    /// by the GIC and UART drivers.
-    pub fn new(hhdm_offset: u64) -> Self {
+    /// The PL031 whose registers start at physical `physical_base` (from
+    /// the devicetree), reached through the HHDM.
+    pub fn new(hhdm_offset: u64, physical_base: u64) -> Self {
         Self {
-            base_virt: (PL031_PHYS_BASE + hhdm_offset) as usize,
+            base_virt: (physical_base + hhdm_offset) as usize,
         }
     }
 
@@ -61,8 +51,6 @@ impl Pl031Rtc {
 
     /// Read the current time in seconds since Unix epoch from RTCDR.
     ///
-    /// QEMU initialises RTCDR to the host's current Unix timestamp when the
-    /// VM starts; subsequent reads reflect elapsed seconds.
     ///
     /// Reference: PL031 TRM DDI 0224B §3.3.1 "RTCDR register".
     pub fn read_seconds(&self) -> u32 {

@@ -1483,7 +1483,7 @@ impl Scheduler {
         phys: &mut crate::memory::PhysicalAllocator,
     ) -> Option<u64> {
         use crate::memory::VirtualAddress;
-        use crate::memory::virtual_memory::PAGE_FLAGS_USER_DATA;
+        use crate::memory::virtual_memory::PAGE_FLAGS_USER_FRAMEBUFFER;
 
         let cpu_id = Self::current_cpu_id();
         let current_pid = self.current_pids[cpu_id];
@@ -1503,7 +1503,7 @@ impl Scheduler {
             let phys_virt = phys_page.to_virtual(hhdm).as_ptr::<u8>();
             core::ptr::write_bytes(phys_virt, 0, page_size as usize);
             let va = VirtualAddress::new(base_va + page_index as u64 * page_size);
-            page_table.map(va, phys_page, PAGE_FLAGS_USER_DATA, phys).ok()?;
+            page_table.map(va, phys_page, PAGE_FLAGS_USER_FRAMEBUFFER, phys).ok()?;
         }
 
         let next_va = base_va + pages as u64 * page_size;
