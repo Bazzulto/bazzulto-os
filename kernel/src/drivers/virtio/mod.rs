@@ -24,7 +24,7 @@ pub mod keyboard;
 use alloc::vec::Vec;
 use core::ptr::read_volatile;
 
-use crate::firmware::devicetree::machine::Interrupt;
+use crate::firmware::description::Interrupt;
 
 // VirtIO MMIO register offsets, virtio spec 1.1 §4.2.2.
 const REG_MAGIC: u64 = 0x000;

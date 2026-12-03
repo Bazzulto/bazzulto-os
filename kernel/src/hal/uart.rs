@@ -6,7 +6,7 @@
 // and the console is the framebuffer only.
 
 use crate::drivers::uart;
-use crate::firmware::devicetree::machine::UartKind;
+use crate::firmware::description::UartKind;
 
 /// Point the UART driver at the console UART, if the machine has one the
 /// kernel can drive.
