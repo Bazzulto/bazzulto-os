@@ -424,8 +424,10 @@ release: kernel-release disk disk2 $(MKFATIMG_BIN)
 #
 # The machine is QEMU `virt` with `acpi=off`: edk2 then hands the OS a
 # devicetree instead of ACPI tables, and the kernel reads the machine from
-# it (release 1.1 phase P2). ACPI discovery is phase P3; until then a boot
-# with ACPI is refused with a message. The three variables below select a
+# it (release 1.1 phase P2). Without `acpi=off` the kernel reads the ACPI
+# tables instead (phase P3), but QEMU then describes its virtio-mmio disks
+# only in AML, so the full suite stays on the devicetree until virtio-pci
+# (phase P6). The three variables below select a
 # configuration of the test matrix (`make test-matrix`); the defaults are
 # the reference configuration the full suite runs on.
 QEMU_MACHINE_OPTIONS ?= virt,acpi=off

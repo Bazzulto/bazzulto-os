@@ -2,8 +2,10 @@
 //
 // A virtio-mmio device is a 0x200-byte register window plus one interrupt
 // (virtio spec 1.1 §4.2.2). On a devicetree machine each one is a
-// `virtio,mmio` node (Linux binding `virtio/mmio.yaml`); the platform layer
-// reads them all (`platform::discover_virtio_devices`) and hands each one
+// `virtio,mmio` node (Linux binding `virtio/mmio.yaml`); ACPI describes
+// them only in AML, which is not read (decision D4), so an ACPI boot has
+// none. The platform layer
+// reads them all (`platform::init`) and hands each one
 // to `register`. There is no fixed window, slot count or device limit: the
 // list is as long as the devicetree's.
 //

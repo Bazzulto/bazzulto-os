@@ -1,8 +1,8 @@
 // hal/platform.rs - Discovery and bring-up of the machine.
 //
 // `discover` reads the firmware's description of the machine (ACPI
-// tables, or a devicetree when there is no ACPI) and refuses a machine the Arm
-// platform baseline does not accept; `for_each_device_region` gives
+// tables, or a devicetree when there is no ACPI) and refuses a machine the
+// Arm platform baseline does not accept; `for_each_device_region` gives
 // `memory_init` the device registers to map; `init` brings the devices up
 // on the boot CPU (the only CPU that runs in release 1.1). All three
 // forward to `platform`.

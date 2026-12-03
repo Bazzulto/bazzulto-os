@@ -2,9 +2,10 @@
 //
 // Both go through PSCI (Arm DEN0022), which Arm BBR DEN0044 §4 requires of
 // the firmware. Which instruction reaches PSCI (HVC or SMC, the
-// "conduit") is a fact of the machine: the devicetree `/psci` `method`
-// (`platform::psci_conduit`). Without a usable PSCI the CPU halts with the
-// baseline's message (docs/specs/arm-platform-baseline.md §9).
+// "conduit") is a fact of the machine: the ACPI FADT `ARM_BOOT_ARCH`
+// flags or the devicetree `/psci` `method` (`platform::psci_conduit`).
+// Without a usable PSCI the CPU halts with the baseline's message
+// (docs/specs/arm-platform-baseline.md §9).
 
 use crate::arch::arm64::psci;
 

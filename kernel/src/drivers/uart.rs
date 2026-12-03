@@ -1,10 +1,10 @@
 // drivers/uart.rs - The serial console: PL011 / Arm Generic UART and 16550.
 //
 // Which UART the machine has, where its registers are and which interrupt
-// it raises come from the firmware (the devicetree `/chosen` `stdout-path`
-// node, read by `platform::discover`); `hal::uart::init` passes them to
-// `init`. Arm BSA DEN0094 RB_PER_05 allows two console UART families, and
-// both are supported (baseline §7, owner decision D11):
+// it raises come from the firmware (the ACPI SPCR or the devicetree
+// `/chosen` `stdout-path` node, read by `platform::discover`);
+// `hal::uart::init` passes them to `init`. Arm BSA DEN0094 RB_PER_05 allows
+// two console UART families, and both are supported (baseline §7, owner decision D11):
 //
 // - PL011 (PL011 TRM DDI 0183G) and the Arm Generic UART, a register
 //   subset of the PL011 r1p5 (BSA Appendix B). Only that subset is used:
