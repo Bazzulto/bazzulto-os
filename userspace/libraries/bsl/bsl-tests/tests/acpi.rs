@@ -202,7 +202,9 @@ fn qemu_virt_gicv3_without_its() {
 
 #[test]
 fn qemu_virt_gicv3_with_v2m() {
-    let memory = Memory::new(&qemu(&["FACP", "APIC.msi_gicv2m", "GTDT", "SPCR"]));
+    // With the GTDT of `-device sbsa-gwdt`: a platform watchdog structure
+    // after the PE timers, which the reader skips.
+    let memory = Memory::new(&qemu(&["FACP", "APIC.msi_gicv2m", "GTDT.gwdt", "SPCR"]));
     let description = memory.describe(0).expect("bootable ACPI tables");
     check_qemu_virt_common(&description);
     assert!(matches!(description.interrupt_controller, InterruptController::GicV3 { .. }));
