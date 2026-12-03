@@ -163,18 +163,6 @@ fn uart_interrupt(_argument: usize) {
     unsafe { uart::receive_interrupt() };
 }
 
-/// Initialise the GIC CPU interface and arm the timer on the calling
-/// secondary core. Both are banked per PE: the GICC registers (IHI 0048B
-/// §4.4) and CNTP_CTL_EL0 / CNTP_CVAL_EL0 (ARM ARM DDI 0487 §D11.2).
-///
-/// # Safety
-/// Must be called on the secondary core after `platform_init` ran on the
-/// boot CPU.
-pub unsafe fn secondary_cpu_init() {
-    gic::secondary_cpu_interface_init();
-    timer::arm_this_core();
-}
-
 /// Device register ranges outside the Limine memory map, which the kernel
 /// page table maps as Device memory: the GICv2 distributor and CPU
 /// interface, the PL011 and the virtio-mmio window. One 4 KiB page for each

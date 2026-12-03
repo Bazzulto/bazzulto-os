@@ -76,7 +76,7 @@ Disks and the keyboard come later: `kernel_main` calls `hal::disk::init` and `ha
 
 ## Who calls it, and what it calls
 
-- Callers: only the HAL forwarders in [`../hal/`](../hal/README.md): `hal::platform` (`platform_init`, `secondary_cpu_init`, `platform_mmio_regions`), `hal::disk`, `hal::keyboard`, `hal::uart` (`UART_PHYS_BASE`) and `hal::power` (`PSCI_CONDUIT`).
+- Callers: only the HAL forwarders in [`../hal/`](../hal/README.md): `hal::platform` (`platform_init`, `platform_mmio_regions`), `hal::disk`, `hal::keyboard`, `hal::uart` (`UART_PHYS_BASE`) and `hal::power` (`PSCI_CONDUIT`).
 - Callees: `arch::arm64::gic`, `arch::arm64::timer`, `hal::irq::set_handler` and `enable`, `hal::clock::set_boot_time`, `drivers::uart` for log lines and the receive interrupt, `drivers::tty::tty_receive_char` from the keyboard handler, `arch::arm64::exceptions::exceptions_init`.
 
 ## Contracts
@@ -107,7 +107,6 @@ One request is in flight per disk, because the descriptor chain and the 4 KiB DM
 At initialisation the driver accepts feature bit 9, `VIRTIO_BLK_F_FLUSH` (virtio 1.1 §5.2.3), when offered, and `disk_flush` then sends `VIRTIO_BLK_T_FLUSH` (type 4, §5.2.6). QEMU offers it with its default write-back cache and writes through for a driver that does not accept it (`virtio_blk_set_status` in `hw/block/virtio-blk.c`); the boot log shows `flush` or `no flush` per disk.
 - **Every MMIO address must cite** the device tree facts above or `hw/arm/virt.c`. Every register write names the register and the spec section (GIC: IHI 0048B and IHI 0069; timer: ARM ARM DDI 0487 D11; PL031: DDI 0224B; virtio: virtio 1.1 §4.2 and §5).
 - **Virtio uses the legacy (version 1) MMIO transport.** Register offsets in `virtio_blk.rs` and `keyboard_virtio.rs` follow that layout.
-- **Timer and GIC CPU interface registers are banked per core.** Each core sets up its own (`secondary_cpu_init`).
 
 ## Files
 
@@ -116,7 +115,7 @@ At initialisation the driver accepts feature bit 9, `VIRTIO_BLK_F_FLUSH` (virtio
 | `mod.rs` | Module list and re-exports of `platform_trait`. |
 | `dtb.rs` | Flattened Device Tree parser (`parse_dtb`, `DtbInfo`). |
 | `platform_trait.rs` | `Platform` trait, `DetectedPlatform`, `platform_set` / `platform_get`. |
-| `qemu_virt/mod.rs` | Board addresses and INTIDs, `PSCI_CONDUIT`, `platform_init`, `secondary_cpu_init`, `platform_mmio_regions`, the PL011 interrupt handler. |
+| `qemu_virt/mod.rs` | Board addresses and INTIDs, `PSCI_CONDUIT`, `platform_init`, `platform_mmio_regions`, the PL011 interrupt handler. |
 | `qemu_virt/rtc.rs` | PL031 driver (`Pl031Rtc`); the wall clock itself is `hal::clock`. |
 | `qemu_virt/virtio_mmio.rs` | Bus scan: `enumerate`, `find_device`, `find_device_by_index`; the window base and `VIRTIO_MMIO_INTID_BASE`. |
 | `qemu_virt/virtio_blk.rs` | Block device driver, up to four disks. |
@@ -126,6 +125,5 @@ At initialisation the driver accepts feature bit 9, `VIRTIO_BLK_F_FLUSH` (virtio
 
 - Limitation: the virtio-mmio base is a constant; it is not read from the DTB.
 - Limitation: `platform_get` has no caller; the recorded `DetectedPlatform` is not used after boot.
-- Limitation: GICv3 secondary cores are not initialised (`gic::secondary_cpu_interface_init` only logs a message).
 - Limitation: the PL031 is assumed at a fixed address; the baseline assumes no RTC and takes the boot time from the firmware (§10, P2).
 - Limitation: one request is in flight per disk (no request queue), and each is at most one 4 KiB bounce page.

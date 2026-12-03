@@ -25,7 +25,7 @@ sequenceDiagram
     Limine->>Limine: read limine.conf, load bazzulto.elf, fill .limine_requests
     Limine->>Start: jump at EL1, MMU on, IRQs masked
     Start->>Main: bl kernel_main
-    Main->>Main: UART, console, memory_init, hal::platform::init, SMP
+    Main->>Main: UART, console, memory_init, hal::platform::init
     Main->>Main: scheduler_init, virtio, vfs_init, mount Btrfs root
     Main->>Sched: spawn_from_vfs("/system/bin/bzinit")
     Main->>Sched: schedule_next() loop
@@ -56,7 +56,7 @@ Note: the default run has no `-smp` flag, so QEMU starts one CPU. Step 7 matters
 
 ## Step 2: Limine loads the kernel
 
-Where: [`esp/limine.conf`](../../../esp/limine.conf); request structures in [`kernel/src/main.rs`](../../../kernel/src/main.rs) (`FRAMEBUFFER_REQUEST`, `HHDM_REQUEST`, `MEMMAP_REQUEST`, `KERNEL_ADDRESS_REQUEST`, `BOOTLOADER_INFO_REQUEST`, `DEVICE_TREE_BLOB_REQUEST`, `SMP_REQUEST`, `KERNEL_FILE_REQUEST`) and their types in [`kernel/src/limine/mod.rs`](../../../kernel/src/limine/mod.rs).
+Where: [`esp/limine.conf`](../../../esp/limine.conf); request structures in [`kernel/src/main.rs`](../../../kernel/src/main.rs) (`FRAMEBUFFER_REQUEST`, `HHDM_REQUEST`, `MEMMAP_REQUEST`, `KERNEL_ADDRESS_REQUEST`, `BOOTLOADER_INFO_REQUEST`, `DEVICE_TREE_BLOB_REQUEST`, `KERNEL_FILE_REQUEST`) and their types in [`kernel/src/limine/mod.rs`](../../../kernel/src/limine/mod.rs).
 
 What happens:
 Limine reads `limine.conf`.
@@ -148,19 +148,13 @@ Before `hal::platform::init`, `kernel_main` calls `per_cpu_init(0)` for the boot
 
 Why it is done this way: the vector table must be installed before IRQs are unmasked, so that the first timer interrupt has a handler, and the per-CPU block must be set before that, so that the handler finds it. It used to be set in Phase 3.5, after IRQs were unmasked: on a slow host the first tick came in between and the kernel panicked ("TPIDR_EL1 is zero").
 
-## Step 7: Phase 3.5, secondary cores
+## Step 7: secondary cores stay off
 
-Where: `kernel_main` ("Phase 3.5"); [`kernel/src/smp/mod.rs`](../../../kernel/src/smp/mod.rs) `per_cpu_init`, `ap_entry`.
+Where: `kernel_main`, the comment after phase 3; [`kernel/src/smp/mod.rs`](../../../kernel/src/smp/mod.rs).
 
-What happens:
-`kernel_main` walks the CPUs listed in the Limine SMP response.
-The boot CPU (the bootstrap processor, BSP) is skipped: its per-CPU data, CPU 0, was set in step 6.
-For each other CPU (an application processor, AP) it stores the CPU number in `extra_argument` and then writes `ap_entry` into `goto_address`; Limine's parked core sees the write and jumps there.
-Each AP switches to its own stack, installs per-CPU data and the vector table, enables its GIC CPU interface and timer, increments `AP_ONLINE_COUNT`, and enters the same idle loop as the BSP (step 14).
-The BSP waits, with a timeout, until all APs are online.
-With no SMP response, the kernel runs single-core.
+What happens: nothing. Only the boot CPU runs. The other cores stay powered off exactly as the firmware handed them over (Arm BBR DEN0044 §5): the kernel makes no Limine MP request, because that request starts every core and leaves it spinning in bootloader memory.
 
-Limitation: `ap_entry` does not load the kernel page table built in step 5 into TTBR1_EL1, so an AP keeps Limine's tables. This is not exercised by the default single-CPU QEMU run. No issue is filed yet.
+Why it is done this way: release 1.1 runs one CPU ([docs/releases/1.1.md](../../releases/1.1.md), decision D10). The Limine MP path used Limine's `processor_id`, an ACPI Processor UID that is always 0 without ACPI, as the per-CPU index, so with more than one core the boot panicked. Starting cores belongs to the SMP milestone (roadmap v1.3), which will use PSCI `CPU_ON` only ([baseline §9](../../specs/arm-platform-baseline.md#9-power-reset-and-cpu-bring-up)).
 
 ## Step 8: Phase 4a, scheduler
 

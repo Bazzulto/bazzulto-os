@@ -631,5 +631,4 @@ confined them to the platform layer:
   addresses and the timer, UART and virtio INTIDs from the QEMU DTB; since
   P1 only that folder may hold them (`tools/check_hardware_boundary.py`)
   (breaks sections 1, 5, 7, 11).
-- `kernel/src/main.rs` issues the Limine MP request (`SMP_REQUEST`) and uses
-  Limine base revision 0 (breaks sections 2 and 9).
+- `kernel/src/main.rs` uses Limine base revision 0 (breaks section 2).

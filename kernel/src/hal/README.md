@@ -1,7 +1,7 @@
 # Hardware Abstraction Layer (HAL)
 
 The only door from the rest of the kernel to the hardware.
-The scheduler, the system calls, the file systems, the exception handlers, `kernel_main` and `smp` ask for a service by a neutral name (the tick count, the time of day, "call this function when INTID 48 fires", "power off", "read sector 2048 of disk 0") and never name a driver or a board.
+The scheduler, the system calls, the file systems, the exception handlers, and `kernel_main` ask for a service by a neutral name (the tick count, the time of day, "call this function when INTID 48 fires", "power off", "read sector 2048 of disk 0") and never name a driver or a board.
 Each module here is a set of free functions that forward to the driver for the hardware the machine has: the Arm-architected drivers in [`../arch/arm64/`](../arch/README.md) (GIC, Generic Timer, PSCI), the PL011 in [`../drivers/`](../drivers/README.md), and the board facts and virtio devices in [`../platform/`](../platform/README.md).
 The HAL touches no device register itself.
 
@@ -20,7 +20,7 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 
 ```mermaid
 flowchart LR
-    K["scheduler, systemcalls, fs, exceptions, kernel_main, smp, memory"] --> HAL["hal"]
+    K["scheduler, systemcalls, fs, exceptions, kernel_main, memory"] --> HAL["hal"]
     HAL --> ARCH["arch::arm64: gic, timer, psci"]
     HAL --> DRV["drivers::uart (PL011)"]
     HAL --> QV["platform::qemu_virt: platform_init, addresses, virtio"]
@@ -34,7 +34,7 @@ The arrow back from `platform::qemu_virt` is the registration direction: the boa
 | `timer` | `current_tick`, `TICK_INTERVAL_MS` | scheduler, sleeps and timeouts (`systemcalls`, `fs::poll`), Btrfs commits, procfs, the IRQ exception handlers | `arch::arm64::timer` |
 | `clock` | `wall_clock_now`, `set_boot_time` | `clock_gettime`, `gettimeofday`, Btrfs and identity timestamps; the board at boot | `arch::arm64::timer` counter reads; the vDSO data page |
 | `irq` | `set_handler`, `enable`, `dispatch` | the board's drivers; `exception_handler_irq_el0/el1` | `arch::arm64::gic` |
-| `platform` | `init`, `secondary_cpu_init`, `mmio_regions` | `kernel_main`, `smp::ap_entry`, `memory_init` | `platform::qemu_virt` |
+| `platform` | `init`, `mmio_regions` | `kernel_main`, `memory_init` | `platform::qemu_virt` |
 | `power` | `power_off`, `reset` | `sys_machine_poweroff`, `sys_machine_reboot` | `arch::arm64::psci` with the board's conduit |
 | `uart` | `init` | `kernel_main` (first line of output) | `drivers::uart::early_init` with the board's address |
 | `disk` | `BlockDevice`, `init`, `get_disk`, `disk_count`, `capacity` | every disk file system, `fs::partition`, `sys_mount`, `kernel_main` | `platform::qemu_virt::virtio_blk` |
@@ -62,7 +62,7 @@ Disk index 0 is named `diska`, 1 `diskb`, and so on (`VirtioBlkDevice::name`), i
 | `irq.rs` | Handler table indexed by INTID; `set_handler`, `enable`, `dispatch`. |
 | `timer.rs` | `current_tick`, `TICK_INTERVAL_MS`. |
 | `clock.rs` | Boot-time snapshot and `wall_clock_now`. |
-| `platform.rs` | `init`, `secondary_cpu_init`, `mmio_regions`. |
+| `platform.rs` | `init`, `mmio_regions`. |
 | `power.rs` | `power_off`, `reset` through PSCI. |
 | `uart.rs` | `init`: the early PL011 at the board's address. |
 | `disk.rs` | `BlockDevice`, `VirtioBlkDevice`, the disk registry, `capacity` of disk 0. |

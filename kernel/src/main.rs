@@ -118,15 +118,6 @@ static mut DEVICE_TREE_BLOB_REQUEST: limine::DeviceTreeBlobRequest =
 
 #[used]
 #[link_section = ".limine_requests"]
-static mut SMP_REQUEST: limine::SmpRequest = limine::SmpRequest {
-    id: limine::SMP_REQUEST_ID,
-    revision: 0,
-    flags: 0,
-    response: core::ptr::null_mut(),
-};
-
-#[used]
-#[link_section = ".limine_requests"]
 static mut KERNEL_FILE_REQUEST: limine::KernelFileRequest = limine::KernelFileRequest {
     id: limine::KERNEL_FILE_REQUEST_ID,
     revision: 0,
@@ -512,72 +503,11 @@ pub extern "C" fn kernel_main() -> ! {
     }
     uart::puts("Phase 3 complete.\r\n");
 
-    // -----------------------------------------------------------------------
-    // Phase 3.5: SMP — bring up secondary (AP) cores
-    // -----------------------------------------------------------------------
-
-    unsafe {
-        if !SMP_REQUEST.response.is_null() {
-            let smp_response = &*SMP_REQUEST.response;
-            let cpu_count = smp_response.cpu_count as usize;
-
-            uart::puts("SMP: BSP MPIDR = ");
-            uart::put_hex(smp_response.bsp_mpidr);
-            uart::puts("\r\n");
-
-            for cpu_index in 0..cpu_count {
-                // SAFETY: Limine guarantees cpu_count pointers in the cpus array,
-                // each pointing to a valid SmpCpuInfo.
-                let cpu_info = &mut **smp_response.cpus.add(cpu_index);
-
-                if cpu_info.mpidr == smp_response.bsp_mpidr {
-                    // This is the BSP, cpu_id 0: its per-CPU data was set
-                    // before IRQs were unmasked (Phase 3).
-                    continue;
-                }
-
-                // Assign a cpu_id: use processor_id (0-based, sequential on QEMU virt).
-                // Store it in extra_argument so ap_entry can read it without a lookup.
-                let cpu_id = cpu_info.processor_id as u64;
-                cpu_info.extra_argument = cpu_id;
-
-                uart::puts("SMP: waking AP cpu_id=");
-                uart::put_hex(cpu_id);
-                uart::puts("\r\n");
-
-                // Write goto_address with a volatile store.
-                // Limine polls this field with a load-acquire; writing it last
-                // (after extra_argument) ensures the AP sees the correct cpu_id.
-                // Reference: Limine protocol specification, limine_smp_info::goto_address.
-                core::ptr::write_volatile(
-                    &mut cpu_info.goto_address,
-                    smp::ap_entry as *const (),
-                );
-            }
-
-            // Wait for all AP cores to complete their initialisation.
-            // Use a spin loop with a finite timeout to avoid hanging forever if
-            // a core fails to start (e.g. firmware does not support SMP).
-            let expected_ap_count = cpu_count.saturating_sub(1); // exclude BSP
-            let mut timeout_iterations: u64 = 10_000_000;
-            while smp::AP_ONLINE_COUNT.load(core::sync::atomic::Ordering::Acquire)
-                < expected_ap_count
-                && timeout_iterations > 0
-            {
-                core::arch::asm!("nop");
-                timeout_iterations -= 1;
-            }
-
-            let online_count = smp::AP_ONLINE_COUNT.load(core::sync::atomic::Ordering::Acquire);
-            uart::puts("SMP: ");
-            uart::put_hex(online_count as u64);
-            uart::puts(" AP(s) online\r\n");
-        } else {
-            // Limine did not provide an SMP response; boot in single-core mode
-            // (the BSP's per-CPU data is already set, Phase 3).
-            uart::puts("SMP: no Limine SMP response — single-core mode\r\n");
-        }
-    }
+    // Secondary cores are not started: they stay powered off as the
+    // firmware handed them over (Arm BBR DEN0044 §5), and the kernel makes
+    // no Limine MP request, which would start them all and park them in
+    // bootloader memory. Bringing them up with PSCI CPU_ON is the SMP
+    // milestone (roadmap v1.3); docs/specs/arm-platform-baseline.md §9.
 
     // -----------------------------------------------------------------------
     // Phase 4: scheduler + file system + user processes

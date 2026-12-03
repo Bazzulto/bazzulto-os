@@ -173,19 +173,6 @@ pub unsafe fn init() {
     arm_next_tick();
 }
 
-/// Arm the EL1 physical timer on the calling core.
-///
-/// Called by each AP during SMP bringup.  The Generic Timer registers
-/// CNTP_CTL_EL0 and CNTP_CVAL_EL0 are banked per PE, so each core must
-/// arm its own timer independently.
-/// Reference: ARM ARM DDI 0487 §D11.2.23 (CNTP_CTL_EL0 is banked per PE).
-///
-/// # Safety
-/// Must be called from EL1 on the AP being initialised, after `init`.
-pub unsafe fn arm_this_core() {
-    arm_next_tick();
-}
-
 /// Handle a timer interrupt: count the tick and re-arm the timer.
 ///
 /// Registered with `hal::irq::set_handler` for the timer INTID; the

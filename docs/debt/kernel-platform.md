@@ -20,14 +20,6 @@ What counts as debt, and how to add an item: [README](README.md).
 - Fix: an IPI-driven kill of the other members before enabling SMP.
 - Issue: none yet.
 
-### Secondary cores never load the kernel page table
-
-- Where: `kernel/src/smp/mod.rs` `ap_entry`; only `PageTable::activate` writes `TTBR1_EL1`, on the boot CPU.
-- Limitation: application processors would keep Limine's page tables. Hidden because QEMU runs with one CPU.
-- Impact: blocks SMP (roadmap N7).
-- Fix: write `TTBR1_EL1` (and the matching `TCR_EL1`/`MAIR_EL1`) in `ap_entry`, then invalidate the TLB.
-- Issue: bz-2sn.
-
 ### Boot leftovers from the FAT32 era
 
 - Where: `esp/limine.conf` (`root=UUID=BA27-0001`); the storage passes in `kernel/src/main.rs` `kernel_main`; `systemcalls/terminal.rs` (unused private `sys_futex`).

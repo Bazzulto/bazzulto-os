@@ -26,20 +26,20 @@ Source of truth: the Limine protocol specification and `limine.h` in the Limine 
 | `KERNEL_ADDRESS_REQUEST` | `KernelAddressRequest` / `KernelAddressResponse` | Physical and virtual base of the kernel image, for the kernel page tables. |
 | `BOOTLOADER_INFO_REQUEST` | `BootloaderInfoRequest` / `BootloaderInfoResponse` | Name and version, printed on the console. |
 | `DEVICE_TREE_BLOB_REQUEST` | `DeviceTreeBlobRequest` / `DeviceTreeBlobResponse` | Address of the Device Tree Blob, passed to `hal::platform::init`. |
-| `SMP_REQUEST` | `SmpRequest` / `SmpResponse` / `SmpCpuInfo` | Secondary cores are started by writing `goto_address` with a volatile store. |
 | `KERNEL_FILE_REQUEST` | `KernelFileRequest` / `LimineFile` | The `cmdline` string; `root=` selects the root partition. |
 
 `cmdline` comes from the boot entry in `esp/limine.conf`.
 
 ## Who calls it, and what it calls
 
-- Callers: `kernel/src/main.rs` (request statics and `kernel_main`), and `kernel/src/smp/mod.rs` `ap_entry`, which receives its `SmpCpuInfo` from Limine on each secondary core.
+- Callers: `kernel/src/main.rs` (request statics and `kernel_main`).
 - Callees: none. Limine itself writes the `response` fields before `_start` (`kernel/src/arch/arm64/boot/start.S`) runs.
 
 ## Contracts
 
 - **Requests live in a writable section.** Limine writes the `response` pointer, so the statics are `static mut`; a `static` could be placed in read-only memory.
-- **Responses are read-only after entry,** except `SmpCpuInfo::goto_address`, which the bootstrap core writes once per secondary core.
+- **Responses are read-only after entry.**
+- **No MP request.** The Limine MP feature starts every core and parks it in bootloader memory; secondary cores must stay off as the firmware handed them over (Arm BBR DEN0044 §5, release 1.1 decision D10).
 - **Check every `response` for null.** Limine leaves it null when it does not support a request; `kernel_main` checks before dereferencing.
 - **Layouts must match `limine.h` byte for byte.** Every struct is `#[repr(C)]`; adding a field anywhere but the end breaks the protocol.
 

@@ -200,32 +200,6 @@ impl GicV2 {
         self.gicd_write(GICD_ISENABLER_BASE + reg_index * 4, bit_mask);
     }
 
-    /// Initialise the GIC CPU interface for the calling core.
-    ///
-    /// Called by each AP during SMP bringup.  The distributor (GICD) is
-    /// already configured by the BSP's `init()` call; this function only
-    /// re-runs the per-CPU steps (steps 5 and 6 of the full init sequence):
-    ///
-    ///   - Set the priority mask to allow all priorities (GICC_PMR = 0xFF).
-    ///   - Enable the CPU interface (GICC_CTLR = 1).
-    ///
-    /// The timer PPI is banked per CPU; it is enabled
-    /// in the per-CPU GICD_ISENABLER[0] and GICD_IPRIORITYR registers here
-    /// so that the timer interrupt is delivered to this core.
-    ///
-    /// # Safety
-    /// Must be called from EL1 on the AP being initialised, after the BSP
-    /// has completed `init()`.
-    pub unsafe fn cpu_interface_init(&self) {
-        // Set the priority mask to allow all interrupts.
-        // IHI 0048B §4.4.2.
-        self.gicc_write(GICC_PMR, PRIORITY_MASK_ALL);
-
-        // Enable the CPU interface on this core.
-        // IHI 0048B §4.4.1.
-        self.gicc_write(GICC_CTLR, 1);
-    }
-
     /// Acknowledge the highest-priority pending interrupt.
     ///
     /// Returns the INTID.  If no interrupt is pending, returns `INTID_SPURIOUS`.

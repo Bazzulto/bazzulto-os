@@ -132,20 +132,3 @@ pub unsafe fn end_of_interrupt(intid: u32) {
     }
 }
 
-/// Initialise the GIC CPU interface of the calling secondary core.
-///
-/// The distributor is already configured by `init` on the boot CPU; only
-/// the per-CPU part (GICC_PMR and GICC_CTLR on a GICv2) runs here.
-///
-/// # Safety
-/// Must be called on the secondary core, after `init` ran on the boot CPU.
-pub unsafe fn secondary_cpu_interface_init() {
-    match active_gic() {
-        ActiveGic::Version2(gic) => gic.cpu_interface_init(),
-        ActiveGic::Version3(_gic) => {
-            // GICv3 redistributor initialisation for APs would go here.
-            // Not yet implemented; GICv3 requires per-CPU GICR configuration.
-            uart::puts("SMP: GICv3 AP CPU interface init not yet implemented\r\n");
-        }
-    }
-}

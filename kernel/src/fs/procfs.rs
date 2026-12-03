@@ -191,9 +191,9 @@ fn procfs_cpuinfo() -> Option<ProcSnapshot> {
     let cpu_part         = (midr >> 4)  & 0xFFF;
     let cpu_revision     = midr         & 0xF;
 
-    // Number of logical processors = BSP (1) + APs.
-    let cpu_count = 1 + crate::smp::AP_ONLINE_COUNT
-        .load(core::sync::atomic::Ordering::Relaxed);
+    // Only the boot CPU runs: secondary cores stay powered off until the
+    // SMP milestone (docs/specs/arm-platform-baseline.md §9).
+    let cpu_count = 1;
 
     let mut text = String::new();
     for processor_index in 0..cpu_count {

@@ -1,8 +1,8 @@
-// hal/platform.rs - Bring-up of the machine and of each secondary core.
+// hal/platform.rs - Bring-up of the machine.
 //
-// `init` runs the board's bring-up order once, on the boot CPU;
-// `secondary_cpu_init` runs the per-core part on each other core. Until P2
-// both forward to `platform::qemu_virt`, the only board module.
+// `init` runs the board's bring-up order once, on the boot CPU (the only
+// CPU that runs in release 1.1). Until P2 it forwards to
+// `platform::qemu_virt`, the only board module.
 
 use super::MmioRegion;
 
@@ -25,11 +25,3 @@ pub unsafe fn init(hhdm_offset: u64, devicetree_phys: u64) {
     crate::platform::qemu_virt::platform_init(hhdm_offset, devicetree_phys);
 }
 
-/// Bring up the calling secondary core's interrupt controller interface
-/// and arm its timer.
-///
-/// # Safety
-/// Must be called on the secondary core, after `init` ran on the boot CPU.
-pub unsafe fn secondary_cpu_init() {
-    crate::platform::qemu_virt::secondary_cpu_init();
-}

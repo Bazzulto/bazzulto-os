@@ -43,7 +43,7 @@ The Limine request and response structures live in [`kernel/src/limine/`](kernel
 
 ## Layer 2: kernel subsystems
 
-`kernel_main` brings the subsystems up in this order: memory, platform (GIC, timer, exceptions), SMP, scheduler, virtio devices, VFS and filesystems, then PID 1.
+`kernel_main` brings the subsystems up in this order: memory, platform (GIC, timer, exceptions), scheduler, virtio devices, VFS and filesystems, then PID 1.
 Each folder below has its own README with a "Start reading here" list.
 
 | Folder | What it owns |
@@ -56,7 +56,7 @@ Each folder below has its own README with a "Start reading here" list.
 | [`vdso`](kernel/src/vdso/README.md) | The user-visible syscall trampoline page and its frozen ABI (`abi_verify.rs`). |
 | [`loader`](kernel/src/loader/README.md) | ELF loading, `PT_INTERP` (dynamic linker), initial stack, `spawn_from_vfs`. |
 | [`sync`](kernel/src/sync/README.md) | Ticket spinlock; sleeping mutex for state held across disk I/O. |
-| [`smp`](kernel/src/smp/README.md) | Per-CPU data and secondary-core entry (`ap_entry`). |
+| [`smp`](kernel/src/smp/README.md) | Per-CPU data (`PerCpuData` through `TPIDR_EL1`); only the boot CPU runs in 1.1. |
 | [`fs`](kernel/src/fs/README.md) | VFS and mount table, open file descriptions, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, poll readiness, epoll. |
 | [`drivers`](kernel/src/drivers/README.md) | PL011 UART, framebuffer console, TTY, PTY, input. |
 | [`hal`](kernel/src/hal/README.md) | The only way the rest of the kernel reaches hardware: tick, wall clock, interrupt handler table, bring-up, power, disks, keyboard, early UART. Enforced by `tools/check_hardware_boundary.py` in `make test`. |

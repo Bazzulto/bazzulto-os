@@ -10,7 +10,7 @@ The reference is the ARM Architecture Reference Manual (ARM ARM, DDI 0487).
 
 **AP / BSP (application processor / bootstrap processor).**
 The BSP is the CPU core that runs `kernel_main`; the APs are the other cores.
-The BSP wakes each AP through Limine, and each AP enters [`kernel/src/smp/mod.rs`](../kernel/src/smp/mod.rs) `ap_entry`.
+In release 1.1 the APs stay powered off; starting them with PSCI `CPU_ON` is the SMP milestone (roadmap v1.3). See [`kernel/src/smp/README.md`](../kernel/src/smp/README.md).
 
 **ASLR (address space layout randomization).**
 Placing the stack, the mmap area and the dynamic linker at random offsets, so attackers cannot predict addresses.
@@ -133,7 +133,7 @@ Created by `Scheduler::init` in [`kernel/src/scheduler/mod.rs`](../kernel/src/sc
 The number the GIC gives an interrupt source; the EL1 physical timer is INTID 30 (`INTID_TIMER` in [`kernel/src/platform/qemu_virt/mod.rs`](../kernel/src/platform/qemu_virt/mod.rs)).
 
 **Limine.**
-The bootloader that loads the kernel. The kernel declares requests (framebuffer, memory map, HHDM, SMP, ...) in `.limine_requests`, and Limine fills in the responses before jumping to `_start`.
+The bootloader that loads the kernel. The kernel declares requests (framebuffer, memory map, HHDM, devicetree, ...) in `.limine_requests`, and Limine fills in the responses before jumping to `_start`.
 Configured in [`esp/limine.conf`](../esp/limine.conf); structures in [`kernel/src/limine/`](../kernel/src/limine/README.md).
 
 **MMIO (memory-mapped I/O).**

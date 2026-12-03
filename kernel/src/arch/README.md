@@ -13,7 +13,7 @@ New to the code base? Read [ARCHITECTURE.md](../../../ARCHITECTURE.md) first, an
 
 ## How an exception enters and leaves
 
-The CPU jumps to `VBAR_EL1 + offset`, where the offset depends on where the exception came from and what kind it is (ARM ARM DDI 0487 §D1.10.2). `exceptions_init` writes `VBAR_EL1`; `platform::qemu_virt::platform_init` (reached through `hal::platform::init`) calls it after the GIC is ready, and `smp::ap_entry` calls it on each secondary core.
+The CPU jumps to `VBAR_EL1 + offset`, where the offset depends on where the exception came from and what kind it is (ARM ARM DDI 0487 §D1.10.2). `exceptions_init` writes `VBAR_EL1`; `platform::qemu_virt::platform_init` (reached through `hal::platform::init`) calls it after the GIC is ready.
 
 | Offset from `VBAR_EL1` | Taken from | Kind | Stub in `vectors.S` | Rust handler |
 |---|---|---|---|---|
@@ -58,7 +58,7 @@ top of KernelStack ────────────────────�
 
 ## Who calls it, and what it calls
 
-- Called by: the CPU (exceptions), Limine (`_start`), `platform_init` and `smp::ap_entry` (`exceptions_init`), `Scheduler::fork` (uses `fork_child_resume` as the child's first return address).
+- Called by: the CPU (exceptions), Limine (`_start`), `platform_init` (`exceptions_init`), `Scheduler::fork` (uses `fork_child_resume` as the child's first return address).
 - Calls: `systemcalls::dispatch`, `systemcalls::deliver_pending_signals`, `systemcalls::kill_current_process`, `memory::handle_page_fault`, `hal::irq::dispatch`, `hal::timer::current_tick`, `scheduler::with_scheduler`, `vdso::svc_is_from_vdso`, and `drivers::uart` for fault reports.
 
 ## Arm-architected drivers
@@ -96,7 +96,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 |---|---|
 | [`mod.rs`](mod.rs) | Declares `arm64`. |
 | [`arm64/mod.rs`](arm64/mod.rs) | Declares `boot`, `exceptions`, `gic`, `psci`, `timer` and `user_access`. |
-| [`arm64/gic/mod.rs`](arm64/gic/mod.rs) | The active GIC (`ActiveGic`), `init`, `enable_interrupt`, `acknowledge`, `end_of_interrupt`, `secondary_cpu_interface_init`, `INTID_SPURIOUS`. |
+| [`arm64/gic/mod.rs`](arm64/gic/mod.rs) | The active GIC (`ActiveGic`), `init`, `enable_interrupt`, `acknowledge`, `end_of_interrupt`, `INTID_SPURIOUS`. |
 | [`arm64/gic/gicv2.rs`](arm64/gic/gicv2.rs) | GICv2 distributor and CPU interface (IHI 0048B). |
 | [`arm64/gic/gicv3.rs`](arm64/gic/gicv3.rs) | GICv3 distributor and redistributor; CPU interface through `ICC_*_EL1` (IHI 0069). |
 | [`arm64/timer.rs`](arm64/timer.rs) | EL1 physical timer, `current_tick`, `TICK_INTERVAL_MS`, counter reads. |
@@ -112,6 +112,6 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 - Limitation: a user SIGSEGV, SIGBUS, SIGILL, SIGTRAP or SIGSYS from a fault always kills the process; it never runs a handler the process installed (bz-23t).
 - Limitation: the kernel is not preemptible. An IRQ taken at EL1 never switches process; only an IRQ taken at EL0 or a blocking system call does.
 - Limitation: the timer uses the EL1 physical timer (`CNTP_*`); the baseline asks for the virtual timer at EL1 and the EL2 physical timer at EL2 (P2, bz-i35.2).
-- Limitation: GICv3 secondary cores get no redistributor setup (`gic::secondary_cpu_interface_init` only logs a message), and LPIs and the ITS are not supported (P3, P5).
+- Limitation: only the boot CPU's GIC interface is set up (secondary cores stay off until SMP, roadmap v1.3), and LPIs and the ITS are not supported (P3, P5).
 - Limitation: a kernel fault (`exception_handler_sync_el1` on anything but a recoverable user page or a user copy) prints the frame and halts the whole machine.
 - Open bug: an EL1 data abort inside `__exception_sync_el0` was seen once and looks like a kernel stack overflow while saving FP state (bz-r61).
