@@ -56,7 +56,7 @@ Note: the default run has no `-smp` flag, so QEMU starts one CPU. Step 7 matters
 
 ## Step 2: Limine loads the kernel
 
-Where: [`esp/limine.conf`](../../../esp/limine.conf); request structures in [`kernel/src/main.rs`](../../../kernel/src/main.rs) (`FRAMEBUFFER_REQUEST`, `HHDM_REQUEST`, `MEMMAP_REQUEST`, `KERNEL_ADDRESS_REQUEST`, `BOOTLOADER_INFO_REQUEST`, `DEVICE_TREE_BLOB_REQUEST`, `KERNEL_FILE_REQUEST`) and their types in [`kernel/src/limine/mod.rs`](../../../kernel/src/limine/mod.rs).
+Where: [`esp/limine.conf`](../../../esp/limine.conf); request structures in [`kernel/src/main.rs`](../../../kernel/src/main.rs) (`BASE_REVISION`, `FRAMEBUFFER_REQUEST`, `HHDM_REQUEST`, `MEMMAP_REQUEST`, `KERNEL_ADDRESS_REQUEST`, `BOOTLOADER_INFO_REQUEST`, `DEVICE_TREE_BLOB_REQUEST`, `KERNEL_FILE_REQUEST`) and their types in [`kernel/src/limine/mod.rs`](../../../kernel/src/limine/mod.rs).
 
 What happens:
 Limine reads `limine.conf`.
@@ -65,8 +65,9 @@ Limine then scans the kernel's `.limine_requests` section for request structures
 Each request has a fixed ID; Limine writes a pointer to its answer into the request's `response` field.
 Finally Limine jumps to the ELF entry point, `_start`.
 
-At that moment the CPU is at Exception Level 1 (EL1, kernel privilege), the MMU is on with Limine's own page tables, and all interrupts are masked.
-All physical memory is mapped at a fixed offset, the Higher Half Direct Map (HHDM).
+The kernel asks for Limine base revision 6 (`BASE_REVISION`, Limine 12.11.3 in `esp/EFI/BOOT/BOOTAA64.EFI`), which fixes the machine state at entry (Limine PROTOCOL.md "Machine State at Entry", aarch64).
+At that moment the CPU is at Exception Level 1 (EL1, kernel privilege), or at EL2 with the Virtualization Host Extensions on when the firmware itself ran at EL2 and the CPU has FEAT_VHE; the MMU is on with Limine's own page tables, all interrupts are masked, and FP/SIMD instructions trap (`CPACR_EL1` = 0).
+The RAM-like regions of the memory map (usable, bootloader and ACPI data, the kernel, the framebuffer) are mapped at a fixed offset, the Higher Half Direct Map (HHDM); device registers are not.
 
 Why it is done this way: the kernel declares what it needs as data (requests) instead of parsing firmware tables itself.
 The requests are `static mut` because Limine writes into them before the kernel runs.
@@ -76,7 +77,8 @@ The requests are `static mut` because Limine writes into them before the kernel 
 Where: [`kernel/src/arch/arm64/boot/start.S`](../../../kernel/src/arch/arm64/boot/start.S) `_start`.
 
 What happens:
-`msr spsel, #1` selects `SP_EL1` as the stack pointer, because exception entry at EL1 always uses it (ARM ARM DDI 0487 §D1.8.2).
+`msr spsel, #1` selects `SP_EL1` (`SP_EL2` at EL2) as the stack pointer, because exception entry always uses the current level's own (ARM ARM DDI 0487 §D1.8.2).
+Then it sets `CPACR_EL1.FPEN` so FP and SIMD instructions no longer trap; Rust code may use them anywhere, so this must come before the first Rust instruction. At EL2 the same name reaches `CPTR_EL2` (VHE register redirection).
 `_start` points `sp` at `stack_top`, a 64 KiB stack in `.bss`.
 It fills the stack with the pattern `0x5afe5afe5afe5afe` so that `/proc/kstack` can later measure the deepest use.
 It clears the frame pointer `x29` so stack traces stop here, and calls `kernel_main`.
@@ -89,8 +91,9 @@ A guard page, `boot_stack_guard`, sits below the stack and stays unmapped (step 
 Where: [`kernel/src/main.rs`](../../../kernel/src/main.rs) `kernel_main` ("Step 0" to "Step 6"); [`kernel/src/drivers/uart.rs`](../../../kernel/src/drivers/uart.rs) `early_init`; [`kernel/src/drivers/console.rs`](../../../kernel/src/drivers/console.rs) `init`; [`kernel/src/display/mod.rs`](../../../kernel/src/display/mod.rs) `store`.
 
 What happens:
-`kernel_main` reads the HHDM offset first, because every device access goes through it.
-`uart::early_init` makes the PL011 serial port usable, and the first line, `Bazzulto OS (Rust) booting...`, goes out on serial.
+`kernel_main` reads the HHDM offset first, because every access to physical memory goes through it.
+It checks that Limine honoured base revision 6 (the third word of `BASE_REVISION` is 0) and otherwise stops with `[platform] refused: bootloader does not support Limine base revision 6`.
+The serial port is not usable yet: the HHDM does not map device registers, so the UART starts only after step 5 has mapped them.
 `console::init` records the framebuffer for the panic screen, so later fatal errors show on screen too; nothing else in the kernel draws there.
 `display::store` saves the framebuffer geometry for `sys_framebuffer_map`, which `bzdisplayd` calls in step 17.
 The kernel prints the bootloader name, the HHDM offset, the usable memory and its own load address.

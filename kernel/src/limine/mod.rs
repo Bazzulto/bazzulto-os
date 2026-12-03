@@ -1,8 +1,37 @@
-// Limine bootloader protocol bindings — revision 0
-// Source: limine/limine.h (BSD Zero Clause License)
+// Limine boot protocol bindings, base revision 6.
+// Source: the Limine protocol specification, PROTOCOL.md, and
+// include/limine.h (codeberg.org/Limine/limine-protocol, 0BSD licence).
 //
 // All structs are #[repr(C)] to match the layout that Limine writes into memory.
 // Requests are placed in .limine_requests via #[link_section] so Limine can find them.
+
+// ---------------------------------------------------------------------------
+// Base revision tag (PROTOCOL.md "Base Revisions")
+//
+// Three 64-bit words: two magic values and the requested base revision.
+// A bootloader that supports the requested revision sets the third word to
+// 0 (`LIMINE_BASE_REVISION_SUPPORTED`); one that does not leaves it as it
+// is. Bootloaders that implement base revision 3 or later also write the
+// revision they actually used into the second word.
+// ---------------------------------------------------------------------------
+
+/// The base revision this kernel is written for. Revision 6 fixes the
+/// whole AArch64 register state at entry, EL2 with VHE included, leaves
+/// FP/SIMD disabled (`CPACR_EL1` = 0), maps only RAM-like regions in the
+/// HHDM, and puts the framebuffer's memory type in `MAIR_EL1.Attr1`
+/// (PROTOCOL.md "Base Revision 4" and "Base Revision 6").
+pub const REQUESTED_BASE_REVISION: u64 = 6;
+
+/// `LIMINE_BASE_REVISION(N)`.
+pub const fn base_revision_tag(revision: u64) -> [u64; 3] {
+    [0xf9562b2d5c95a6c8, 0x6a7b384944536bdc, revision]
+}
+
+/// `LIMINE_BASE_REVISION_SUPPORTED`: true when the bootloader honoured the
+/// requested revision (it zeroed the third word).
+pub fn base_revision_supported(tag: &[u64; 3]) -> bool {
+    tag[2] == 0
+}
 
 // ---------------------------------------------------------------------------
 // Magic numbers
@@ -106,6 +135,9 @@ pub const MEMMAP_BAD_MEMORY: u64 = 4;
 pub const MEMMAP_BOOTLOADER_RECLAIMABLE: u64 = 5;
 pub const MEMMAP_KERNEL_AND_MODULES: u64 = 6;
 pub const MEMMAP_FRAMEBUFFER: u64 = 7;
+/// Base revision 4 and later: ACPI tables (and, from revision 5, SMBIOS and
+/// the EFI runtime regions) outside an ACPI region, mapped in the HHDM.
+pub const MEMMAP_RESERVED_MAPPED: u64 = 8;
 
 #[repr(C)]
 pub struct MemmapEntry {
@@ -213,6 +245,63 @@ pub struct DeviceTreeBlobRequest {
 
 unsafe impl Sync for DeviceTreeBlobRequest {}
 unsafe impl Sync for DeviceTreeBlobResponse {}
+
+// ---------------------------------------------------------------------------
+// RSDP request (PROTOCOL.md "RSDP Feature")
+//
+// A response means the firmware described the machine with ACPI. Without
+// ACPI there is no response.
+// ---------------------------------------------------------------------------
+
+pub const RSDP_REQUEST_ID: [u64; 4] = [
+    COMMON_MAGIC_0,
+    COMMON_MAGIC_1,
+    0xc5e77b6b397e7b43,
+    0x27637845accdcf3c,
+];
+
+#[repr(C)]
+pub struct RsdpResponse {
+    pub revision: u64,
+    /// HHDM address of the RSDP (base revision 4 and later).
+    pub address: *mut u8,
+}
+
+#[repr(C)]
+pub struct RsdpRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *mut RsdpResponse,
+}
+
+unsafe impl Sync for RsdpRequest {}
+
+// ---------------------------------------------------------------------------
+// Date at boot request (PROTOCOL.md "Date at Boot Feature")
+// ---------------------------------------------------------------------------
+
+pub const DATE_AT_BOOT_REQUEST_ID: [u64; 4] = [
+    COMMON_MAGIC_0,
+    COMMON_MAGIC_1,
+    0x502746e184c088aa,
+    0xfbc5ec83e6327893,
+];
+
+#[repr(C)]
+pub struct DateAtBootResponse {
+    pub revision: u64,
+    /// UNIX time in seconds, "taken from the system RTC", at boot.
+    pub timestamp: i64,
+}
+
+#[repr(C)]
+pub struct DateAtBootRequest {
+    pub id: [u64; 4],
+    pub revision: u64,
+    pub response: *mut DateAtBootResponse,
+}
+
+unsafe impl Sync for DateAtBootRequest {}
 
 // ---------------------------------------------------------------------------
 // Kernel file request — gives access to the kernel's own limine_file entry,

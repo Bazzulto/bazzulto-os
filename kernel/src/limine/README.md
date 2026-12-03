@@ -20,6 +20,7 @@ Source of truth: the Limine protocol specification and `limine.h` in the Limine 
 
 | Request (in `main.rs`) | Struct here | What the kernel does with the response |
 |---|---|---|
+| `BASE_REVISION` | `base_revision_tag`, `base_revision_supported` | The tag asks for base revision 6; `kernel_main` refuses to boot unless Limine zeroed its third word. |
 | `HHDM_REQUEST` | `HhdmRequest` / `HhdmResponse` | `offset` of the Higher Half Direct Map: every physical address is reachable at `offset + phys`. Used for all MMIO. |
 | `FRAMEBUFFER_REQUEST` | `FramebufferRequest` / `Framebuffer` | `console::init` and `display::store`. |
 | `MEMMAP_REQUEST` | `MemmapRequest` / `MemmapEntry` | Physical memory allocator; only `MEMMAP_USABLE` ranges are taken. |
@@ -37,6 +38,8 @@ Source of truth: the Limine protocol specification and `limine.h` in the Limine 
 
 ## Contracts
 
+- **Base revision 6.** The kernel is written for its entry state: EL1, or EL2 with VHE; `CPACR_EL1` = 0 (FP/SIMD enabled by `start.S`); the HHDM maps only usable, bootloader-reclaimable, executable, framebuffer, ACPI and reserved-mapped regions, so device registers must be mapped by the kernel; `MAIR_EL1.Attr1` is the framebuffer's memory type (PROTOCOL.md "Base Revision Changes Summary").
+
 - **Requests live in a writable section.** Limine writes the `response` pointer, so the statics are `static mut`; a `static` could be placed in read-only memory.
 - **Responses are read-only after entry.**
 - **No MP request.** The Limine MP feature starts every core and parks it in bootloader memory; secondary cores must stay off as the firmware handed them over (Arm BBR DEN0044 §5, release 1.1 decision D10).
@@ -51,5 +54,5 @@ Source of truth: the Limine protocol specification and `limine.h` in the Limine 
 
 ## Limitations
 
-- Limitation: the kernel does not declare a base revision tag, so it runs on revision 0 of the protocol (see the header comment of `mod.rs`).
+- Limitation: none of the protocol's own; the bootloader binary is Limine 12.11.3 (`esp/EFI/BOOT/BOOTAA64.EFI`, from the release's `limine-binary.tar.xz`), which supports only base revision 6 on AArch64.
 - Limitation: the `root=` comment in `esp/limine.conf` describes a FAT32 volume serial number (`root=UUID=BA27-0001`); with a Btrfs root, `kernel_main` treats any `UUID=` as "use the label `BAZZULTO`".

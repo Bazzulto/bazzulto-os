@@ -156,6 +156,11 @@ pub unsafe fn receive_interrupt() {
 
 pub fn putc(c: u8) {
     unsafe {
+        // No serial console (none discovered yet, or the machine has none):
+        // output goes to the framebuffer console only.
+        if UART_BASE == 0 {
+            return;
+        }
         // Spin until TX FIFO has space.
         while reg_read(UARTFR_OFFSET) & FR_TXFF != 0 {}
         reg_write(UARTDR_OFFSET, c as u32);

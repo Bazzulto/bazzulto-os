@@ -66,6 +66,13 @@ static LIMINE_REQUESTS_END: [u64; 2] = [0xadc0e0531bb10d03, 0x9572709f31764c62];
 // All accesses are wrapped in `unsafe`; this is safe because Limine writes once
 // before handing control to the kernel, and the kernel is single-core at this point.
 
+/// The Limine base revision tag. Limine zeroes its third word when it
+/// honours the revision, so it is a `static mut` in a writable section and
+/// read back with a volatile load (PROTOCOL.md "Base Revisions").
+#[used]
+#[link_section = ".limine_requests"]
+static mut BASE_REVISION: [u64; 3] = limine::base_revision_tag(limine::REQUESTED_BASE_REVISION);
+
 #[used]
 #[link_section = ".limine_requests"]
 static mut FRAMEBUFFER_REQUEST: limine::FramebufferRequest = limine::FramebufferRequest {
@@ -301,7 +308,8 @@ fn parse_uuid_root(value: &[u8]) -> Option<u32> {
 /// matches what the assembler `bl kernel_main` instruction expects (AAPCS64).
 #[no_mangle]
 pub extern "C" fn kernel_main() -> ! {
-    // --- Step 0: get HHDM offset (needed by UART and console) ---
+    // --- Step 0: get HHDM offset (needed by the console) ---
+    // Without it nothing is reachable and nothing can be printed.
     let hhdm_offset = unsafe {
         if HHDM_REQUEST.response.is_null() {
             halt();
@@ -309,9 +317,10 @@ pub extern "C" fn kernel_main() -> ! {
         (*HHDM_REQUEST.response).offset
     };
 
-    // --- Step 1: initialise early UART output ---
-    hal::uart::init(hhdm_offset);
-    uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
+    // No UART output yet: with base revision 6 the HHDM maps only RAM-like
+    // regions, so device registers are reachable only once memory_init has
+    // mapped them (Phase 2). Until then the framebuffer, which Limine maps,
+    // is the only console.
 
     // --- Step 2: initialise framebuffer console ---
     let fb = unsafe {
@@ -347,6 +356,13 @@ pub extern "C" fn kernel_main() -> ! {
     }
 
     console::println(concat!("Bazzulto OS ", bazzulto_release!(), " booting..."));
+
+    // --- Step 2b: the bootloader honoured base revision 6 ---
+    // SAFETY: Limine wrote the tag before entry; nothing else writes it.
+    let base_revision_tag = unsafe { core::ptr::read_volatile(&raw const BASE_REVISION) };
+    if !limine::base_revision_supported(&base_revision_tag) {
+        platform::refuse("bootloader does not support Limine base revision 6 (Limine \"Base Revisions\")");
+    }
 
     // --- Step 3: print bootloader info ---
     unsafe {
@@ -404,8 +420,7 @@ pub extern "C" fn kernel_main() -> ! {
         }
     }
 
-    console::println("Phase 1 complete — framebuffer + UART operational.");
-    uart::puts("Phase 1 complete.\r\n");
+    console::println("Phase 1 complete — framebuffer operational.");
 
     // -----------------------------------------------------------------------
     // Phase 2: memory subsystem
@@ -455,7 +470,23 @@ pub extern "C" fn kernel_main() -> ! {
         let _ = writeln!(console::ConsoleWriter, "Heap: operational.");
         let _ = writeln!(console::ConsoleWriter, "Phase 2 complete.");
     }
+
+    // The kernel page table maps the device registers now, so the serial
+    // console can start.
+    hal::uart::init(hhdm_offset);
+    uart::puts(concat!("Bazzulto OS ", bazzulto_release!(), " booting...\r\n"));
     uart::puts("Phase 2 complete.\r\n");
+    {
+        use core::fmt::Write;
+        let level = arch::arm64::cpu::current_exception_level();
+        let _ = writeln!(
+            console::ConsoleWriter,
+            "Limine base revision {}, kernel at EL{}{}",
+            limine::REQUESTED_BASE_REVISION,
+            level,
+            if level == 2 { " (VHE)" } else { "" }
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Phase 3: exceptions + GIC + timer

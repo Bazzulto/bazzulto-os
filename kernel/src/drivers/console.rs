@@ -165,8 +165,21 @@ pub fn console_panic_screen(header: &str) {
     print_str("================================================================\n\n");
     print_str(header);
     print_str("\n");
+    full_screen_message("!! KERNEL PANIC !!", header);
+}
 
-    // Render directly on the framebuffer.
+/// Show a boot refusal (`platform::refuse`) on the framebuffer, in the
+/// panic screen's layout under a "BOOT REFUSED" banner. The caller prints
+/// the same text on the UART. Before the UART is discovered (or on a
+/// machine without one) this screen is the only place a refusal shows.
+pub fn console_refusal_screen(text: &str) {
+    full_screen_message("BOOT REFUSED", text);
+}
+
+/// Fill the screen red, draw `title` on a banner and `body` below it.
+/// No heap, no locks: usable from a panic. Does nothing without a
+/// framebuffer.
+fn full_screen_message(title: &str, header: &str) {
     unsafe {
         let c = &*(&raw const CONSOLE);
         if c.address.is_null() || c.width == 0 {
@@ -194,8 +207,7 @@ pub fn console_panic_screen(header: &str) {
         let banner_y = 2; // Start at row 2
         fill_pixels(0, banner_y * CHAR_HEIGHT, c.width, 3 * CHAR_HEIGHT, PANIC_DARK_RED);
 
-        // Draw "!! KERNEL PANIC !!" centered on the banner.
-        let title = "!! KERNEL PANIC !!";
+        // Draw the title centered on the banner.
         let title_col = (c.columns.saturating_sub(title.len())) / 2;
         for (i, ch) in title.chars().enumerate() {
             draw_glyph(ch as u32, title_col + i, banner_y + 1);
