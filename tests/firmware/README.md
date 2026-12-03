@@ -3,9 +3,12 @@
 This folder keeps the firmware descriptions of real and emulated Arm machines:
 ACPI tables and devicetree blobs (DTBs), byte for byte as their source
 published or produced them. They are test data for the ACPI and devicetree
-parsers of milestone P1 (epic bz-i35): host unit tests will feed every file
-here to the parsers and compare the machine description they build with what
-this README says the machine is. No kernel code reads these files at run time.
+parsers of milestone P1 (epic bz-i35): host unit tests feed every file here to
+the parsers and compare the machine description they build with what this
+README says the machine is. The devicetree tests are
+`userspace/libraries/bsl/bsl-tests/tests/devicetree.rs` (run by `make test`);
+the ACPI tests arrive with the ACPI parser (release 1.1 phase P3). No kernel
+code reads these files at run time.
 
 Start with [`docs/specs/arm-platform-baseline.md`](../../docs/specs/arm-platform-baseline.md):
 it says what Bazzulto requires from a machine, and its "Validation targets and

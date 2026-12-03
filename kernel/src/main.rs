@@ -18,6 +18,7 @@ mod arch;
 mod crypto;
 mod display;
 mod drivers;
+mod firmware;
 mod fs;
 mod hal;
 mod ipc;
