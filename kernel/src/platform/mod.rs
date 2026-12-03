@@ -10,11 +10,17 @@
 // sequenceDiagram
 //     participant K as kernel_main
 //     participant P as platform
+//     participant A as firmware::acpi
 //     participant DT as firmware::devicetree
 //     participant M as memory_init
-//     K->>P: discover(RSDP?, DTB?)
-//     P->>DT: Fdt::from_address, describe(boot CPU affinity)
-//     DT-->>P: MachineDescription, or a refusal
+//     K->>P: discover(RSDP?, DTB?, memory map)
+//     alt Limine gave an RSDP
+//         P->>A: describe(map, RSDP, boot CPU affinity)
+//         A-->>P: MachineDescription, or a refusal
+//     else only a DTB
+//         P->>DT: Fdt::from_address, describe(boot CPU affinity)
+//         DT-->>P: MachineDescription, or a refusal
+//     end
 //     P->>P: check timer interrupt, CNTFRQ_EL0, store MACHINE
 //     K->>M: memory_init maps for_each_device_region
 //     K->>P: init(boot time)
@@ -22,21 +28,98 @@
 // ```
 //
 // Discovery follows docs/specs/arm-platform-baseline.md §1: ACPI first, the
-// devicetree only without ACPI, never both. Release 1.1 reads ACPI from
-// phase P3 on; until then a machine described by ACPI is refused with a
-// message that says so. Every refusal prints
-// `[platform] refused: <what> (<citation>)` (or `[dt] refused: ...`) on
-// every console the kernel has and stops the CPU (`refuse`).
+// devicetree only without ACPI, never both. Both readers give the values of
+// `firmware::description`; `Machine` keeps whichever description was read
+// and answers the questions `init` and the HAL ask, so nothing after this
+// file knows which firmware language the machine spoke. Every refusal
+// prints `[platform] refused: <what> (<citation>)` (or `[acpi] refused:`,
+// `[dt] refused:`) on every console the kernel has and stops the CPU
+// (`refuse`).
 
 use core::cell::UnsafeCell;
 use core::fmt::Write;
 
 use crate::arch::arm64::{cpu, gic, psci, timer};
 use crate::drivers::{pl031, uart};
+use crate::firmware::acpi;
+use crate::firmware::description::{ConsoleUart, Interrupt, PsciConduit, Region, TimerInterrupts, UartKind};
 use crate::firmware::devicetree::fdt::Fdt;
-use crate::firmware::devicetree::machine::{
-    self, Console, ConsoleUart, Interrupt, InterruptController, MachineDescription, PsciConduit, Region, Refusal,
-};
+use crate::firmware::devicetree::machine as devicetree;
+use crate::limine::{MemmapResponse, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_RESERVED_MAPPED};
+
+/// The machine, described by exactly one of the two firmware languages.
+#[derive(Clone, Copy)]
+enum Machine {
+    Acpi(acpi::machine::MachineDescription<'static>),
+    Devicetree(devicetree::MachineDescription<'static>),
+}
+
+impl Machine {
+    fn timer(&self) -> TimerInterrupts {
+        match self {
+            Machine::Acpi(machine) => machine.timer,
+            Machine::Devicetree(machine) => machine.timer,
+        }
+    }
+
+    fn console_uart(&self) -> Option<ConsoleUart> {
+        match self {
+            Machine::Acpi(machine) => match machine.console {
+                acpi::spcr::Console::Uart(uart) => Some(uart),
+                _ => None,
+            },
+            Machine::Devicetree(machine) => match machine.console {
+                devicetree::Console::Uart(uart) => Some(uart),
+                _ => None,
+            },
+        }
+    }
+
+    fn psci(&self) -> Option<PsciConduit> {
+        match self {
+            Machine::Acpi(machine) => machine.psci,
+            Machine::Devicetree(machine) => machine.psci,
+        }
+    }
+
+    fn for_each_device_region(&self, visit: impl FnMut(Region)) {
+        match self {
+            Machine::Acpi(machine) => machine.for_each_device_region(visit),
+            Machine::Devicetree(machine) => machine.for_each_device_region(visit),
+        }
+    }
+
+    /// Bring up the described GIC (see `gic::init`).
+    unsafe fn init_interrupt_controller(&self, hhdm_offset: u64, at_el2: bool) -> Result<(), &'static str> {
+        let affinity = cpu::affinity();
+        match self {
+            Machine::Acpi(machine) => match machine.interrupt_controller {
+                acpi::machine::InterruptController::GicV2 { distributor, cpu_interface } => {
+                    let controller = gic::Controller::<core::iter::Empty<Region>>::Version2 { distributor, cpu_interface };
+                    gic::init(controller, hhdm_offset, affinity, at_el2)
+                }
+                acpi::machine::InterruptController::GicV3 { distributor, redistributors } => {
+                    let controller = gic::Controller::Version3 { distributor, redistributors: redistributors.iter(), stride: None };
+                    gic::init(controller, hhdm_offset, affinity, at_el2)
+                }
+            },
+            Machine::Devicetree(machine) => match machine.interrupt_controller {
+                devicetree::InterruptController::GicV2 { distributor, cpu_interface } => {
+                    let controller = gic::Controller::<core::iter::Empty<Region>>::Version2 { distributor, cpu_interface };
+                    gic::init(controller, hhdm_offset, affinity, at_el2)
+                }
+                devicetree::InterruptController::GicV3 { distributor, redistributors } => {
+                    let controller = gic::Controller::Version3 {
+                        distributor,
+                        redistributors: redistributors.iter(),
+                        stride: redistributors.stride,
+                    };
+                    gic::init(controller, hhdm_offset, affinity, at_el2)
+                }
+            },
+        }
+    }
+}
 
 struct SyncCell<T>(UnsafeCell<T>);
 // SAFETY: written once by `discover` during single-threaded boot, before
@@ -44,10 +127,11 @@ struct SyncCell<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
 /// The machine as the firmware described it. `'static`: the devicetree
-/// lives in bootloader-reclaimable memory, which the kernel never reclaims.
-static MACHINE: SyncCell<Option<MachineDescription<'static>>> = SyncCell(UnsafeCell::new(None));
+/// lives in bootloader-reclaimable memory and the ACPI tables in ACPI
+/// memory, neither of which the kernel ever reclaims.
+static MACHINE: SyncCell<Option<Machine>> = SyncCell(UnsafeCell::new(None));
 
-fn machine() -> &'static MachineDescription<'static> {
+fn machine() -> &'static Machine {
     // SAFETY: see `SyncCell`.
     unsafe { (*MACHINE.0.get()).as_ref().expect("platform used before platform::discover") }
 }
@@ -87,40 +171,34 @@ impl StackText {
 /// Read the firmware's description of the machine, refuse the machine if
 /// it lacks what the baseline requires, and keep the description.
 ///
-/// `acpi_present`: Limine returned an RSDP. `devicetree`: the HHDM address
-/// of the devicetree blob Limine passed, if any.
+/// `rsdp`: the HHDM address of the ACPI RSDP Limine returned, if any
+/// (Limine "RSDP Feature": an HHDM address from base revision 4 on).
+/// `devicetree`: the HHDM address of the devicetree blob, if any.
+/// `memory_map`: the Limine memory map, which says where ACPI tables may be.
 ///
 /// # Safety
 /// Once, from single-threaded boot, before `memory_init` (which maps the
-/// device regions this finds). The blob must stay mapped and unchanged.
-pub unsafe fn discover(acpi_present: bool, devicetree: Option<*const u8>) {
-    if acpi_present {
-        refuse("ACPI is read only from release 1.1 phase P3; boot with a devicetree, QEMU -machine virt,acpi=off (BBR DEN0044 §6.4.3)");
-    }
-    let Some(address) = devicetree else {
-        refuse("firmware gave neither ACPI nor a devicetree (BBR DEN0044 §6.4.3, EBBR §2.4)");
+/// device regions this finds). The tables or the blob must stay mapped
+/// and unchanged.
+pub unsafe fn discover(
+    rsdp: Option<*const u8>,
+    devicetree: Option<*const u8>,
+    hhdm_offset: u64,
+    memory_map: &'static MemmapResponse,
+) {
+    let description = match (rsdp, devicetree) {
+        (Some(rsdp), _) => Machine::Acpi(describe_acpi(rsdp as u64 - hhdm_offset, hhdm_offset, memory_map)),
+        (None, Some(address)) => Machine::Devicetree(describe_devicetree(address)),
+        (None, None) => refuse("firmware gave neither ACPI nor a devicetree (BBR DEN0044 §6.4.3, EBBR §2.4)"),
     };
-    let tree = match Fdt::from_address(address) {
-        Ok(tree) => tree,
-        Err(error) => refuse_with_prefix("[dt] refused: ", error.describe()),
-    };
-    let description = match machine::describe(tree, cpu::affinity()) {
-        Ok(description) => description,
-        Err(Refusal::Devicetree(what)) => refuse_with_prefix("[dt] refused: ", what),
-        Err(Refusal::NoGic) => refuse("no GIC distributor described (BSA DEN0094 RB_GIC_01)"),
-        Err(Refusal::BootCpuNotListed(affinity)) => {
-            let mut text = StackText::new();
-            let _ = write!(text, "boot CPU MPIDR {:#x} is not in the firmware CPU list (BBR DEN0044 §5)", affinity);
-            refuse(text.as_str())
-        }
-    };
+    let timer_interrupts = description.timer();
 
     // The timer the kernel will use must have an interrupt (baseline §6).
     if cpu::kernel_runs_at_el2() {
-        if description.timer.physical_el2.is_none() {
+        if timer_interrupts.physical_el2.is_none() {
             refuse("no interrupt for the EL2 physical timer (BSA DEN0094 RB_PPI_01)");
         }
-    } else if description.timer.virtual_el1.is_none() {
+    } else if timer_interrupts.virtual_el1.is_none() {
         refuse("no interrupt for the EL1 virtual timer (BSA DEN0094 RB_PPI_01)");
     }
     if timer::read_counter_frequency() == 0 {
@@ -129,25 +207,99 @@ pub unsafe fn discover(acpi_present: bool, devicetree: Option<*const u8>) {
     *MACHINE.0.get() = Some(description);
 }
 
+/// The ACPI path (baseline §1 rule 1). The tables are read through the
+/// HHDM, and only where the memory map says the firmware put ACPI data:
+/// Limine base revision 4 and later guarantee that every table is in an
+/// ACPI reclaimable, ACPI NVS or reserved-mapped region, all of which the
+/// HHDM maps (Limine "Base Revision 4"). An address outside them is a
+/// broken table, refused instead of dereferenced.
+unsafe fn describe_acpi(
+    rsdp_address: u64,
+    hhdm_offset: u64,
+    memory_map: &'static MemmapResponse,
+) -> acpi::machine::MachineDescription<'static> {
+    let entries = core::slice::from_raw_parts(memory_map.entries, memory_map.entry_count as usize);
+    let map = move |physical: u64, length: usize| -> Option<&'static [u8]> {
+        let end = physical.checked_add(length as u64)?;
+        let in_acpi_memory = entries.iter().any(|&entry| {
+            let entry = &*entry;
+            matches!(entry.entry_type, MEMMAP_ACPI_RECLAIMABLE | MEMMAP_ACPI_NVS | MEMMAP_RESERVED_MAPPED)
+                && physical >= entry.base
+                && end <= entry.base + entry.length
+        });
+        // SAFETY: the range is in a region the HHDM maps (see above), and
+        // the firmware's tables are never written after boot.
+        in_acpi_memory.then(|| core::slice::from_raw_parts((physical + hhdm_offset) as *const u8, length))
+    };
+    match acpi::machine::describe(map, rsdp_address, cpu::affinity()) {
+        Ok(description) => description,
+        Err(refusal) => refuse_acpi(refusal),
+    }
+}
+
+fn refuse_acpi(refusal: acpi::tables::Refusal) -> ! {
+    use acpi::tables::Refusal;
+    let mut text = StackText::new();
+    let prefix = match refusal {
+        Refusal::MissingTable(signature) => {
+            let _ = write!(text, "no {} table (BBR DEN0044 §7.3.1)", signature);
+            "[acpi] refused: "
+        }
+        Refusal::Checksum(signature) => {
+            let _ = write!(text, "{} checksum invalid (ACPI 6.6 §5.2)", signature);
+            "[acpi] refused: "
+        }
+        Refusal::Malformed(signature, what) => {
+            let _ = write!(text, "{} {}", signature, what);
+            "[acpi] refused: "
+        }
+        Refusal::NoGic => refuse("no GIC distributor described (BSA DEN0094 RB_GIC_01)"),
+        Refusal::GicVersion(version) => {
+            let _ = write!(text, "GIC version {} not supported (BSA DEN0094 RB_GIC_01)", version);
+            "[platform] refused: "
+        }
+        Refusal::BootCpuNotListed(affinity) => {
+            let _ = write!(text, "boot CPU MPIDR {:#x} is not in the firmware CPU list (BBR DEN0044 §5)", affinity);
+            "[platform] refused: "
+        }
+    };
+    refuse_with_prefix(prefix, text.as_str())
+}
+
+/// The devicetree path (baseline §1 rule 2).
+unsafe fn describe_devicetree(address: *const u8) -> devicetree::MachineDescription<'static> {
+    let tree = match Fdt::from_address(address) {
+        Ok(tree) => tree,
+        Err(error) => refuse_with_prefix("[dt] refused: ", error.describe()),
+    };
+    match devicetree::describe(tree, cpu::affinity()) {
+        Ok(description) => description,
+        Err(devicetree::Refusal::Devicetree(what)) => refuse_with_prefix("[dt] refused: ", what),
+        Err(devicetree::Refusal::NoGic) => refuse("no GIC distributor described (BSA DEN0094 RB_GIC_01)"),
+        Err(devicetree::Refusal::BootCpuNotListed(affinity)) => {
+            let mut text = StackText::new();
+            let _ = write!(text, "boot CPU MPIDR {:#x} is not in the firmware CPU list (BBR DEN0044 §5)", affinity);
+            refuse(text.as_str())
+        }
+    }
+}
+
 /// Call `visit` with every device register range the machine has, so the
 /// kernel page table can map it (`memory_init`).
 pub fn for_each_device_region(visit: impl FnMut(Region)) {
     machine().for_each_device_region(visit);
 }
 
-/// The console UART `/chosen` `stdout-path` names, if the kernel has a
-/// driver for it.
+/// The console UART the firmware names (ACPI SPCR, devicetree `/chosen`
+/// `stdout-path`), if the kernel has a driver for it.
 pub fn console_uart() -> Option<ConsoleUart> {
-    match machine().console {
-        Console::Uart(uart) => Some(uart),
-        Console::None | Console::Unsupported(_) => None,
-    }
+    machine().console_uart()
 }
 
 /// The PSCI conduit, when the firmware has PSCI 0.2 or later and the
 /// kernel can reach it: an HVC from EL2 would trap to the kernel itself.
 pub fn psci_conduit() -> Option<psci::Conduit> {
-    match machine().psci? {
+    match machine().psci()? {
         PsciConduit::Smc => Some(psci::Conduit::Smc),
         PsciConduit::Hvc if !cpu::kernel_runs_at_el2() => Some(psci::Conduit::Hvc),
         PsciConduit::Hvc => None,
@@ -169,12 +321,13 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
     print_machine(machine, at_el2);
 
     // Interrupt controller.
-    if let Err(reason) = gic::init(&machine.interrupt_controller, hhdm_offset, cpu::affinity(), at_el2) {
+    if let Err(reason) = machine.init_interrupt_controller(hhdm_offset, at_el2) {
         refuse(reason);
     }
 
     // Timer: CNTHP at EL2, CNTV at EL1; `discover` checked the interrupt.
-    let timer_interrupt = if at_el2 { machine.timer.physical_el2 } else { machine.timer.virtual_el1 };
+    let timer_interrupts = machine.timer();
+    let timer_interrupt = if at_el2 { timer_interrupts.physical_el2 } else { timer_interrupts.virtual_el1 };
     let timer_interrupt = timer_interrupt.expect("checked by discover");
     crate::hal::irq::set_handler(timer_interrupt.intid, timer_tick, 0);
     gic::enable_interrupt(timer_interrupt.intid, gic::InterruptPriority::Timer, timer_interrupt.trigger);
@@ -190,8 +343,13 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
     }
 
     // Wall clock: the bootloader's boot time, else a PL031 the devicetree
-    // describes, else the epoch (baseline §10, owner decision D15).
-    let boot_seconds = match (boot_time, machine.real_time_clock) {
+    // describes, else the epoch (baseline §10, owner decision D15). ACPI
+    // describes an RTC only in AML (BBR DEN0044 §7.6.2), so it has none here.
+    let real_time_clock = match machine {
+        Machine::Devicetree(description) => description.real_time_clock,
+        Machine::Acpi(_) => None,
+    };
+    let boot_seconds = match (boot_time, real_time_clock) {
         (Some(timestamp), _) if timestamp >= 0 => {
             uart::puts("Clock: boot time from the bootloader (Limine Date at Boot)\r\n");
             timestamp as u64
@@ -225,15 +383,24 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
     }
 
     // The virtio-mmio devices; their drivers start later (`hal::disk`,
-    // `hal::keyboard`).
-    for node in machine.virtio_mmio_nodes() {
-        match node.interrupt {
-            Some(interrupt) => crate::drivers::virtio::register(hhdm_offset, node.registers.base, interrupt),
-            None => {
-                uart::puts("[virtio] node without a usable interrupt skipped at ");
-                uart::put_hex(node.registers.base);
-                uart::puts("\r\n");
+    // `hal::keyboard`). Only a devicetree lists them: QEMU describes them
+    // to ACPI only in the DSDT's AML, which Bazzulto does not interpret
+    // (decision D4), so under ACPI there are none until virtio-pci (P6).
+    match machine {
+        Machine::Devicetree(description) => {
+            for node in description.virtio_mmio_nodes() {
+                match node.interrupt {
+                    Some(interrupt) => crate::drivers::virtio::register(hhdm_offset, node.registers.base, interrupt),
+                    None => {
+                        uart::puts("[virtio] node without a usable interrupt skipped at ");
+                        uart::put_hex(node.registers.base);
+                        uart::puts("\r\n");
+                    }
+                }
             }
+        }
+        Machine::Acpi(_) => {
+            uart::puts("[virtio] no virtio-mmio devices: ACPI describes them only in AML (decision D4)\r\n");
         }
     }
 
@@ -242,48 +409,95 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
 }
 
 /// Log what the firmware described: the lines a reader checks first when
-/// a machine misbehaves.
-fn print_machine(machine: &MachineDescription, at_el2: bool) {
+/// a machine misbehaves (the P3 exit criterion: CPUs, GIC, timer, UART).
+fn print_machine(machine: &Machine, at_el2: bool) {
     let mut out = uart::UartWriter;
-    let _ = write!(out, "Machine (devicetree): {} CPU(s), boot CPU MPIDR affinity {:#x}, kernel at EL{}\r\n",
-                   machine.cpu_count, cpu::affinity(), if at_el2 { 2 } else { 1 });
-    match machine.interrupt_controller {
-        InterruptController::GicV2 { distributor, cpu_interface } => {
-            let _ = write!(out, "  GICv2: GICD {:#x}, GICC {:#x}\r\n", distributor.base, cpu_interface.base);
-        }
-        InterruptController::GicV3 { distributor, redistributors } => {
-            let _ = write!(out, "  GICv3: GICD {:#x}, GICR regions:", distributor.base);
-            for region in redistributors.iter() {
-                let _ = write!(out, " {:#x}+{:#x}", region.base, region.size);
+    let intid = |interrupt: Option<Interrupt>| interrupt.map(|interrupt| interrupt.intid).unwrap_or(0);
+    let uart_name = |kind: UartKind| match kind {
+        UartKind::Pl011 => "PL011",
+        UartKind::Ns16550 { .. } => "16550",
+    };
+    match machine {
+        Machine::Acpi(description) => {
+            let oem_id = core::str::from_utf8(&description.oem_id).unwrap_or("?");
+            let _ = write!(out, "Machine (ACPI, OEM {}, FADT {}.{}): {} CPU(s), boot CPU MPIDR affinity {:#x}, kernel at EL{}\r\n",
+                           oem_id.trim_end(), description.fadt_version.0, description.fadt_version.1,
+                           description.cpu_count, cpu::affinity(), if at_el2 { 2 } else { 1 });
+            match description.interrupt_controller {
+                acpi::machine::InterruptController::GicV2 { distributor, cpu_interface } => {
+                    let _ = write!(out, "  GICv2: GICD {:#x}, GICC {:#x}", distributor.base, cpu_interface.base);
+                }
+                acpi::machine::InterruptController::GicV3 { distributor, redistributors } => {
+                    let _ = write!(out, "  GICv{}: GICD {:#x}, redistributors from {}:", description.gic_version,
+                                   distributor.base,
+                                   if redistributors.from_discovery_ranges() { "GICR structures" } else { "GICC GICR Base Address" });
+                    for region in redistributors.iter() {
+                        let _ = write!(out, " {:#x}+{:#x}", region.base, region.size);
+                    }
+                }
             }
-            let _ = write!(out, "\r\n");
+            let _ = write!(out, "; {} ITS, {} MSI frame(s)\r\n",
+                           description.madt.its().count(), description.madt.msi_frames().count());
+            let timer = description.timer;
+            let _ = write!(out, "  Timer (GTDT): virtual EL1 INTID {}, EL2 INTID {} (0 = none); using {}\r\n",
+                           intid(timer.virtual_el1), intid(timer.physical_el2), if at_el2 { "CNTHP" } else { "CNTV" });
+            match description.console {
+                acpi::spcr::Console::Uart(uart) => {
+                    let _ = write!(out, "  Console UART (SPCR): {} at {:#x}, INTID {}\r\n",
+                                   uart_name(uart.kind), uart.registers.base, intid(uart.interrupt));
+                }
+                acpi::spcr::Console::None => {
+                    let _ = write!(out, "  Console UART: none (no SPCR)\r\n");
+                }
+                acpi::spcr::Console::UnsupportedInterface(interface_type) => {
+                    let _ = write!(out, "[console] SPCR interface type {:#04x} not supported: no serial console (BSA DEN0094 RB_PER_05)\r\n",
+                                   interface_type);
+                }
+                acpi::spcr::Console::Unusable(reason) => {
+                    let _ = write!(out, "[console] SPCR {}: no serial console\r\n", reason);
+                }
+            }
+        }
+        Machine::Devicetree(description) => {
+            let _ = write!(out, "Machine (devicetree): {} CPU(s), boot CPU MPIDR affinity {:#x}, kernel at EL{}\r\n",
+                           description.cpu_count, cpu::affinity(), if at_el2 { 2 } else { 1 });
+            match description.interrupt_controller {
+                devicetree::InterruptController::GicV2 { distributor, cpu_interface } => {
+                    let _ = write!(out, "  GICv2: GICD {:#x}, GICC {:#x}\r\n", distributor.base, cpu_interface.base);
+                }
+                devicetree::InterruptController::GicV3 { distributor, redistributors } => {
+                    let _ = write!(out, "  GICv3: GICD {:#x}, GICR regions:", distributor.base);
+                    for region in redistributors.iter() {
+                        let _ = write!(out, " {:#x}+{:#x}", region.base, region.size);
+                    }
+                    let _ = write!(out, "\r\n");
+                }
+            }
+            let timer = description.timer;
+            let _ = write!(out, "  Timer: CNTV INTID {}, CNTHP INTID {} (0 = none); using {}\r\n",
+                           intid(timer.virtual_el1), intid(timer.physical_el2), if at_el2 { "CNTHP" } else { "CNTV" });
+            match description.console {
+                devicetree::Console::Uart(uart) => {
+                    let _ = write!(out, "  Console UART: {} at {:#x}, INTID {}\r\n",
+                                   uart_name(uart.kind), uart.registers.base, intid(uart.interrupt));
+                }
+                devicetree::Console::None => {
+                    let _ = write!(out, "  Console UART: none (no /chosen stdout-path)\r\n");
+                }
+                devicetree::Console::Unsupported(compatible) => {
+                    let _ = write!(out, "[console] {} not supported: no serial console (BSA DEN0094 RB_PER_05)\r\n", compatible);
+                }
+            }
+            if let Some(rtc) = description.real_time_clock {
+                let _ = write!(out, "  PL031 RTC at {:#x}\r\n", rtc.base);
+            }
         }
     }
-    let describe = |interrupt: Option<Interrupt>| interrupt.map(|interrupt| interrupt.intid).unwrap_or(0);
-    let _ = write!(out, "  Timer: CNTV INTID {}, CNTHP INTID {} (0 = none); using {}\r\n",
-                   describe(machine.timer.virtual_el1), describe(machine.timer.physical_el2),
-                   if at_el2 { "CNTHP" } else { "CNTV" });
-    match machine.console {
-        Console::Uart(uart) => {
-            let _ = write!(out, "  Console UART: {} at {:#x}, INTID {}\r\n",
-                           match uart.kind { machine::UartKind::Pl011 => "PL011", machine::UartKind::Ns16550 { .. } => "16550" },
-                           uart.registers.base, describe(uart.interrupt));
-        }
-        Console::None => {
-            let _ = write!(out, "  Console UART: none (no /chosen stdout-path)\r\n");
-        }
-        Console::Unsupported(compatible) => {
-            let _ = write!(out, "[console] {} not supported: no serial console (BSA DEN0094 RB_PER_05)\r\n", compatible);
-        }
-    }
-    let _ = write!(out, "  PSCI: {}\r\n", match machine.psci {
+    let _ = write!(out, "  PSCI: {}\r\n", match machine.psci() {
         Some(PsciConduit::Hvc) => "hvc",
         Some(PsciConduit::Smc) => "smc",
         None => "none",
     });
-    if let Some(rtc) = machine.real_time_clock {
-        let _ = write!(out, "  PL031 RTC at {:#x}\r\n", rtc.base);
-    }
 }
 
 /// Set when the console UART has no interrupt: `timer_tick` reads it.
@@ -323,8 +537,9 @@ pub fn refuse_with_prefix(prefix: &str, reason: &str) -> ! {
     let _ = text.write_str(reason);
     crate::drivers::console::console_refusal_screen(text.as_str());
     loop {
-        // SAFETY: waiting for an interrupt has no other effect; IRQs are
-        // masked at this point of the boot, so the loop never ends.
+        // SAFETY: waiting for an interrupt has no other effect. Discovery
+        // refusals run with IRQs masked; a later one (the storage refusal)
+        // may take timer ticks, which return here: the loop never ends.
         unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
     }
 }

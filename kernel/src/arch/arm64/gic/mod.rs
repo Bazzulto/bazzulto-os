@@ -1,15 +1,15 @@
 // arch/arm64/gic/mod.rs - The Arm Generic Interrupt Controller, either version.
 //
 // Arm BSA DEN0094 lets a generic system have a GICv2 or a GICv3; which one
-// is a fact of the machine, read from the firmware description (the
-// devicetree, `firmware::devicetree::machine::InterruptController`) and
-// passed to `init`. This module keeps the one active
+// is a fact of the machine, read from the firmware description (ACPI
+// MADT or devicetree, both turned into a `Controller` by `platform::init`)
+// and passed to `init`. This module keeps the one active
 // controller and hides the version from everyone else: callers enable,
 // acknowledge and end interrupts by INTID and never see `GicV2` or `GicV3`.
 //
 // ```mermaid
 // flowchart LR
-//     P["platform::init"] -->|"init(InterruptController)"| G["gic::ACTIVE_GIC"]
+//     P["platform::init"] -->|"init(Controller)"| G["gic::ACTIVE_GIC"]
 //     H["hal::irq"] -->|"enable_interrupt, acknowledge, end_of_interrupt"| G
 //     G --> V2["GicV2 (GICD + GICC MMIO)"]
 //     G --> V3["GicV3 (GICD + GICR MMIO, ICC_* system registers)"]
@@ -24,7 +24,7 @@ pub mod gicv3;
 use core::cell::UnsafeCell;
 
 use crate::drivers::uart;
-use crate::firmware::devicetree::machine::{InterruptController, Trigger};
+use crate::firmware::description::{Region, Trigger};
 
 /// INTID the CPU interface returns when no interrupt is pending. It is the
 /// same value in both versions (IHI 0048B §3.3, IHI 0069 §2.2.1), so callers
@@ -38,6 +38,17 @@ pub const INTID_SPURIOUS: u32 = gicv2::INTID_SPURIOUS;
 pub enum InterruptPriority {
     Timer,
     Peripheral,
+}
+
+/// The interrupt controller as the firmware described it, in a form that
+/// does not depend on ACPI or the devicetree.
+pub enum Controller<Redistributors: Iterator<Item = Region>> {
+    /// GICv2: the distributor and the boot PE's CPU interface.
+    Version2 { distributor: Region, cpu_interface: Region },
+    /// GICv3 (or v4): the distributor and the regions holding the
+    /// redistributors, each walked until `GICR_TYPER.Last`. `stride` is a
+    /// devicetree `redistributor-stride`; ACPI has none.
+    Version3 { distributor: Region, redistributors: Redistributors, stride: Option<u64> },
 }
 
 /// Which GIC variant is active.
@@ -71,21 +82,21 @@ fn active_gic() -> &'static ActiveGic {
 /// Must be called once, on the boot PE, with IRQs masked, after the
 /// controller's registers are mapped in the HHDM.
 pub unsafe fn init(
-    controller: &InterruptController,
+    controller: Controller<impl Iterator<Item = Region>>,
     hhdm_offset: u64,
     affinity: u32,
     kernel_at_el2: bool,
 ) -> Result<(), &'static str> {
-    let gic = match *controller {
-        InterruptController::GicV2 { distributor, cpu_interface } => {
+    let gic = match controller {
+        Controller::Version2 { distributor, cpu_interface } => {
             uart::puts("GIC: GICv2\r\n");
             let mut gic = gicv2::GicV2::new(distributor.base, cpu_interface.base, hhdm_offset);
             gic.init();
             ActiveGic::Version2(gic)
         }
-        InterruptController::GicV3 { distributor, redistributors } => {
+        Controller::Version3 { distributor, redistributors, stride } => {
             uart::puts("GIC: GICv3\r\n");
-            let gic = gicv3::GicV3::new(distributor, redistributors.iter(), redistributors.stride, hhdm_offset, affinity)?;
+            let gic = gicv3::GicV3::new(distributor, redistributors, stride, hhdm_offset, affinity)?;
             gic.init(kernel_at_el2)?;
             ActiveGic::Version3(gic)
         }

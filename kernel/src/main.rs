@@ -2,7 +2,7 @@
 //!
 //! This is the Rust rewrite of the Bazzulto AArch64 kernel.
 //! Boot path: UEFI firmware → Limine (base revision 6) → _start (start.S) → kernel_main (here).
-//! The machine is learnt from the firmware's devicetree (`platform::discover`).
+//! The machine is learnt from the firmware's ACPI tables or devicetree (`platform::discover`).
 
 #![no_std]
 #![no_main]
@@ -446,8 +446,20 @@ pub extern "C" fn kernel_main() -> ! {
     // and nothing else can be reached before that. A machine the baseline
     // does not accept is refused here, on the framebuffer.
     // -----------------------------------------------------------------------
+    let memmap_resp = unsafe {
+        if MEMMAP_REQUEST.response.is_null() {
+            platform::refuse("no memory map from the bootloader (Limine Memory Map Feature, BBR DEN0044 §6.4.1)");
+        }
+        &*MEMMAP_REQUEST.response
+    };
     unsafe {
-        let acpi_present = !RSDP_REQUEST.response.is_null();
+        // The RSDP is an HHDM address from Limine base revision 4 on
+        // (Limine "RSDP Feature"); no response, no ACPI.
+        let rsdp = if RSDP_REQUEST.response.is_null() || (*RSDP_REQUEST.response).address.is_null() {
+            None
+        } else {
+            Some((*RSDP_REQUEST.response).address as *const u8)
+        };
         // The DTB pointer is an HHDM address in bootloader-reclaimable
         // memory (Limine "Device Tree Blob Feature"); no response, no DTB.
         let devicetree = if DEVICE_TREE_BLOB_REQUEST.response.is_null() {
@@ -456,7 +468,7 @@ pub extern "C" fn kernel_main() -> ! {
             let address = (*DEVICE_TREE_BLOB_REQUEST.response).address;
             if address.is_null() { None } else { Some(address as *const u8) }
         };
-        hal::platform::discover(acpi_present, devicetree);
+        hal::platform::discover(rsdp, devicetree, hhdm_offset, memmap_resp);
     }
 
     // -----------------------------------------------------------------------
@@ -470,13 +482,6 @@ pub extern "C" fn kernel_main() -> ! {
         }
         let resp = &*KERNEL_ADDRESS_REQUEST.response;
         (resp.physical_base, resp.virtual_base)
-    };
-
-    let memmap_resp = unsafe {
-        if MEMMAP_REQUEST.response.is_null() {
-            platform::refuse("no memory map from the bootloader (Limine Memory Map Feature, BBR DEN0044 §6.4.1)");
-        }
-        &*MEMMAP_REQUEST.response
     };
 
     unsafe {
@@ -642,7 +647,7 @@ pub extern "C" fn kernel_main() -> ! {
 
         let disk_count = hal::disk::disk_count();
         if disk_count == 0 {
-            uart::puts("[storage] no block devices — running from ramfs only\r\n");
+            uart::puts("[storage] no block devices\r\n");
         }
         let mut root_mounted = false;
         for disk_index in 0..disk_count {
@@ -795,16 +800,18 @@ pub extern "C" fn kernel_main() -> ! {
             }
         }
         if !root_mounted {
+            // No root volume: nothing to run, so stop with the baseline's
+            // refusal (§11) instead of failing later on a missing bzinit.
+            // Under ACPI this is the expected end of the boot until
+            // virtio-pci (release 1.1 phase P6): QEMU describes its
+            // virtio-mmio disks only in AML, which Bazzulto does not read.
             if root_label.is_some() {
-                // A specific root= was requested but not found — this is fatal.
-                // The system cannot boot without a root filesystem.
-                uart::puts("[storage] FATAL: root partition not found — kernel cannot continue\r\n");
-                uart::puts("[storage] Check that root= in limine.conf matches the disk UUID or label.\r\n");
-                loop {
-                    core::hint::spin_loop();
-                }
+                uart::puts("[storage] root= in limine.conf names a volume no disk has\r\n");
             }
-            uart::puts("[storage] WARNING: no Btrfs/FAT32 disk found — /system/bin/bzinit must be in ramfs\r\n");
+            platform::refuse_with_prefix(
+                "[storage] refused: ",
+                "no disk with a Btrfs volume labelled BAZZULTO on a supported controller",
+            );
         }
 
         // Second pass: mount deferred Btrfs partitions now that root is mounted.

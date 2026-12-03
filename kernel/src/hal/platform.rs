@@ -1,20 +1,25 @@
 // hal/platform.rs - Discovery and bring-up of the machine.
 //
-// `discover` reads the firmware's description of the machine (the
-// devicetree in release 1.1 phase P2) and refuses a machine the Arm
+// `discover` reads the firmware's description of the machine (ACPI
+// tables, or a devicetree when there is no ACPI) and refuses a machine the Arm
 // platform baseline does not accept; `for_each_device_region` gives
 // `memory_init` the device registers to map; `init` brings the devices up
 // on the boot CPU (the only CPU that runs in release 1.1). All three
 // forward to `platform`.
 
-use crate::firmware::devicetree::machine::Region;
+use crate::firmware::description::Region;
 
 /// See `platform::discover`.
 ///
 /// # Safety
 /// As `platform::discover`.
-pub unsafe fn discover(acpi_present: bool, devicetree: Option<*const u8>) {
-    crate::platform::discover(acpi_present, devicetree);
+pub unsafe fn discover(
+    rsdp: Option<*const u8>,
+    devicetree: Option<*const u8>,
+    hhdm_offset: u64,
+    memory_map: &'static crate::limine::MemmapResponse,
+) {
+    crate::platform::discover(rsdp, devicetree, hhdm_offset, memory_map);
 }
 
 /// Device register ranges the kernel page table must map, because the
