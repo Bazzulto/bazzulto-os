@@ -6,8 +6,11 @@ Kernel and native userspace are Rust; C programs run on a patched musl libc.
 
 ## Boot path
 
-QEMU `virt` → UEFI (`edk2-aarch64-code.fd`) → Limine → `bazzulto.elf` (Rust
-kernel, EL1) → `bzinit` (PID 1) → `bzdisplayd`, `permissiond`, `sh`.
+QEMU `virt,acpi=off` → UEFI (`edk2-aarch64-code.fd`) → Limine (base
+revision 6) → `bazzulto.elf` (Rust kernel, entered at EL1, or EL2 with VHE)
+→ `bzinit` (PID 1) → `bzdisplayd`, `permissiond`, `sh`. The kernel learns
+the machine from the devicetree Limine hands it; an ACPI boot is refused
+until 1.1 P3.
 
 This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
 (`disk.img`, label `BAZZULTO`); `disk2.img` is mounted at `/home/user`.
@@ -19,7 +22,8 @@ This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
   FAT32, procfs, devfs, tmpfs, BAFS submodule), `ipc`, `permission` (Binary
   Permission Model), `hal` (the only door to hardware: timer, clock, irq,
   platform, power, uart), `arch/arm64` (Generic Timer, GIC, PSCI),
-  `platform/qemu_virt` (board facts and virtio-mmio, until P2), `drivers`.
+  `firmware/devicetree` (allocation-free DTB reader), `platform` (machine
+  discovery and bring-up), `drivers` (`virtio/`, `pl031.rs`, UART, TTY).
 - `userspace/system/` — `bzinit`, `bzdisplayd`, `permissiond`, `bzctl`,
   `bzpermctl`.
 - `userspace/programs/` — `sh`, `coreutils`, `edit` (text editor), `sh-tests`
@@ -44,7 +48,8 @@ from `PATH` (override with `make CARGO=...`).
 
 ```bash
 make            # kernel + userspace + musl (first time) + disk images
-make test       # sh/coreutils/BSL unit tests on the host, then the QEMU regression suite
+make test       # host unit tests (sh, coreutils, BSL, devicetree), the QEMU suite, then make test-matrix
+make test-matrix # boot subsets: el2, smp4, gicv3, el2-gicv3-smp4, uart-only
 make test-bsl   # BSL host tests, then only the "bsl:" QEMU cases
 make run        # QEMU with a window
 make debug-run  # QEMU headless, serial on stdio
@@ -250,7 +255,8 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
 
 ## Verified machine facts for QEMU `virt`
 
-From the QEMU-generated DTB (`-machine virt,dumpdtb=...`):
+From the QEMU-generated DTB (`-machine virt,dumpdtb=...`); the kernel reads
+all of them from the devicetree at boot and the suite runs `acpi=off`:
 
 - RAM base `0x40000000`
 - GIC distributor `0x08000000`, CPU interface `0x08010000`, GICv2M `0x08020000`
@@ -263,11 +269,10 @@ These facts describe the test machine; they are not assumptions for code.
 **No code may hardcode a resolution, an address, an interrupt, a memory size,
 a core count or any hardware it did not discover at run time** from the
 firmware (UEFI, ACPI, DTB, Limine) or the device itself. A value that cannot
-be read is negotiated or refused with a clear message, never guessed. Existing
-hardcoded values in `platform/qemu_virt` are debt to remove in 1.1 (P2 and
-P3); do not add new ones. Outside `platform/` and `hal/`, nothing may name
-`qemu_virt`, a QEMU device address or a literal INTID: `make test` runs
-`tools/check_hardware_boundary.py` first and fails on them.
+be read is negotiated or refused with a clear message, never guessed. Nowhere
+in `kernel/src` may code name a machine, a QEMU device address or a literal
+INTID: `make test` runs `tools/check_hardware_boundary.py` first and fails on
+them (its allow-list holds only the `SA_ONSTACK` false positive).
 
 ## Hardware target: the Arm generic platform, never one machine
 
