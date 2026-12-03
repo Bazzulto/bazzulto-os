@@ -187,7 +187,8 @@ pub unsafe fn discover(
     memory_map: &'static MemmapResponse,
 ) {
     let description = match (rsdp, devicetree) {
-        (Some(rsdp), _) => Machine::Acpi(describe_acpi(rsdp as u64 - hhdm_offset, hhdm_offset, memory_map)),
+        // An RSDP below the HHDM wraps to an address `map` rejects.
+        (Some(rsdp), _) => Machine::Acpi(describe_acpi((rsdp as u64).wrapping_sub(hhdm_offset), hhdm_offset, memory_map)),
         (None, Some(address)) => Machine::Devicetree(describe_devicetree(address)),
         (None, None) => refuse("firmware gave neither ACPI nor a devicetree (BBR DEN0044 §6.4.3, EBBR §2.4)"),
     };
