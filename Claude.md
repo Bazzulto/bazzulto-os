@@ -24,7 +24,7 @@ This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
   FAT32, procfs, devfs, tmpfs, BAFS submodule), `ipc`, `permission` (Binary
   Permission Model), `hal` (the only door to hardware: timer, clock, irq,
   platform, power, uart), `arch/arm64` (Generic Timer, GIC, PSCI),
-  `firmware/devicetree` (allocation-free DTB reader), `platform` (machine
+  `firmware/devicetree` (allocation-free DTB reader), `firmware/acpi/iort.rs` (requester ID to ITS DeviceID), `platform` (machine
   discovery and bring-up), `drivers` (`virtio/`, `pcie/` (ECAM enumeration),
   `pl031.rs`, UART, TTY).
 - `userspace/system/` — `bzinit`, `bzdisplayd`, `permissiond`, `bzctl`,
@@ -228,6 +228,17 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
 - **Tier 1 is the canonical path**: `exec` and `spawn` classify the file
   that runs by its path after `vfs_resolve_with_path` (links, `.` and `..`
   resolved), never by the text the caller passed.
+- **MSI and MSI-X come through `hal::pcie::enable_interrupts`**: a driver
+  never programs an ITS, a GICv2m frame or a capability. The firmware gives the
+  route (IORT or `msi-map`), `gic::msi` the vectors (a GICv3 ITS or a GICv2m
+  frame; LPIs are INTIDs from 8192 with their own handler table), `drivers/pcie/msi.rs`
+  the capability. The function needs Bus Master Enable (it writes the message);
+  write only the Command half of its dword, because Status is write-1-to-clear.
+  Handlers are registered before a vector is enabled, and a vector before the
+  function is told to use it. Tables the ITS and redistributor read are
+  physically contiguous (`alloc_contiguous`) and Inner Shareable; hardware
+  that refuses that is refused. `selftest.rs` proves delivery on QEMU's `edu`
+  and virtio-rng and is checked on all three paths by `make test-matrix`.
 - **Display escape sequences**: `bzdisplayd` handles only `ESC[2J`,
   `ESC[H`, `ESC[<row>;<col>H`, `ESC[K`, `ESC[<n>C`/`D`, SGR `ESC[...m`
   (`0`, `1`/`22` bold, `7`/`27` inverse, `30`-`37`/`90`-`97`/`39`
