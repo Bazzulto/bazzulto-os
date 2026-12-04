@@ -89,6 +89,16 @@ pub const PAGE_FLAGS_KERNEL_DATA_BLOCK: u64 = PAGE_BLOCK_VALID
     | PAGE_PXN
     | PAGE_UXN;
 
+/// Device registers as a 2 MiB block: an ECAM window is 1 MiB per PCIe bus,
+/// up to 256 MiB, which would take 65536 page-table entries.
+pub const PAGE_FLAGS_KERNEL_DEVICE_BLOCK: u64 = PAGE_BLOCK_VALID
+    | PAGE_ACCESS_FLAG
+    | PAGE_KERNEL_READWRITE
+    | PAGE_ATTR_DEVICE
+    | PAGE_SH_OUTER
+    | PAGE_PXN
+    | PAGE_UXN;
+
 /// The framebuffer in the kernel's HHDM, as a 2 MiB block.
 pub const PAGE_FLAGS_KERNEL_FRAMEBUFFER_BLOCK: u64 = PAGE_BLOCK_VALID
     | PAGE_ACCESS_FLAG

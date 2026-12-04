@@ -36,13 +36,14 @@
 // `[dt] refused:`) on every console the kernel has and stops the CPU
 // (`refuse`).
 
+use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::fmt::Write;
 
 use crate::arch::arm64::{cpu, gic, psci, timer};
 use crate::drivers::{pl031, uart};
 use crate::firmware::acpi;
-use crate::firmware::description::{ConsoleUart, Interrupt, PsciConduit, Region, TimerInterrupts, UartKind};
+use crate::firmware::description::{ConsoleUart, EcamWindow, Interrupt, PciRange, PsciConduit, Region, TimerInterrupts, UartKind};
 use crate::firmware::devicetree::fdt::Fdt;
 use crate::firmware::devicetree::machine as devicetree;
 use crate::limine::{MemmapResponse, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_RESERVED_MAPPED};
@@ -86,6 +87,24 @@ impl Machine {
         match self {
             Machine::Acpi(machine) => machine.for_each_device_region(visit),
             Machine::Devicetree(machine) => machine.for_each_device_region(visit),
+        }
+    }
+
+    /// The ECAM windows of the machine's PCIe host bridges (none without
+    /// MCFG or a `pci-host-ecam-generic` node).
+    fn ecam_windows(&self) -> Vec<EcamWindow> {
+        match self {
+            Machine::Acpi(machine) => machine.pcie.iter().flat_map(|mcfg| mcfg.windows()).collect(),
+            Machine::Devicetree(machine) => machine.ecam_windows().collect(),
+        }
+    }
+
+    /// The host bridge windows; only a devicetree has them (ACPI keeps
+    /// them in AML).
+    fn pci_ranges(&self) -> Vec<PciRange> {
+        match self {
+            Machine::Acpi(_) => Vec::new(),
+            Machine::Devicetree(machine) => machine.pci_ranges().collect(),
         }
     }
 
@@ -404,6 +423,10 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
             uart::puts("[virtio] no virtio-mmio devices: ACPI describes them only in AML (decision D4)\r\n");
         }
     }
+
+    // PCIe: every function behind the described ECAM windows (P4). Their
+    // MSI targets and drivers come in later phases.
+    crate::drivers::pcie::init(hhdm_offset, &machine.ecam_windows(), &machine.pci_ranges());
 
     crate::arch::arm64::exceptions::exceptions_init();
     uart::puts("Exceptions: vectors set, IRQs unmasked\r\n");

@@ -12,6 +12,7 @@ pub mod clock;
 pub mod disk;
 pub mod irq;
 pub mod keyboard;
+pub mod pcie;
 pub mod platform;
 pub mod power;
 pub mod timer;

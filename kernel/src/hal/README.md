@@ -36,6 +36,7 @@ The arrows back into the HAL are the registration direction: the platform layer 
 | `timer` | `current_tick`, `TICK_INTERVAL_MS` | scheduler, sleeps and timeouts (`systemcalls`, `fs::poll`), Btrfs commits, procfs, the IRQ exception handlers | `arch::arm64::timer` |
 | `clock` | `wall_clock_now`, `set_boot_time` | `clock_gettime`, `gettimeofday`, Btrfs and identity timestamps; `platform::init` at boot | `arch::arm64::timer` counter reads; the vDSO data page |
 | `irq` | `set_handler`, `enable`, `dispatch` | `platform::init` and the drivers; `exception_handler_irq_el0/el1` | `arch::arm64::gic` |
+| `pcie` | `devices`: the PCIe functions whose BARs firmware assigned | the drivers of phases P5 to P9 (MSI, virtio-pci, NVMe, AHCI, xHCI) | `drivers::pcie` |
 | `platform` | `discover`, `for_each_device_region`, `init` | `kernel_main`, `memory_init` | `platform` |
 | `power` | `power_off`, `reset` | `sys_machine_poweroff`, `sys_machine_reboot` | `arch::arm64::psci` with the conduit the FADT `ARM_BOOT_ARCH` or the devicetree `/psci` `method` names |
 | `uart` | `init` | `kernel_main` (after `memory_init` mapped the UART) | `drivers::uart::init` with the SPCR or `stdout-path` UART |

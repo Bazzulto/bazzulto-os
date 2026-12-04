@@ -26,3 +26,9 @@ path = "tests/devicetree.rs"
 [[test]]
 name = "acpi"
 path = "tests/acpi.rs"
+
+# The PCIe enumeration (kernel/src/drivers/pcie/config.rs) on a fake
+# configuration space.
+[[test]]
+name = "pcie"
+path = "tests/pcie.rs"

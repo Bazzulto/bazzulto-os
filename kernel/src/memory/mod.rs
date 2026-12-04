@@ -331,7 +331,7 @@ pub unsafe fn memory_init(
         MEMMAP_KERNEL_AND_MODULES, MEMMAP_FRAMEBUFFER, MEMMAP_RESERVED_MAPPED, MEMMAP_USABLE,
     };
     use virtual_memory::{
-        PAGE_FLAGS_KERNEL_DEVICE, PAGE_FLAGS_KERNEL_FRAMEBUFFER, PAGE_FLAGS_KERNEL_FRAMEBUFFER_BLOCK,
+        PAGE_FLAGS_KERNEL_DEVICE, PAGE_FLAGS_KERNEL_DEVICE_BLOCK, PAGE_FLAGS_KERNEL_FRAMEBUFFER, PAGE_FLAGS_KERNEL_FRAMEBUFFER_BLOCK,
         PAGE_FLAGS_KERNEL_DATA_BLOCK, BLOCK_SIZE_2MIB,
     };
 
@@ -380,12 +380,18 @@ pub unsafe fn memory_init(
     // interrupt controller, the UART, the virtio-mmio devices). Which
     // ranges those are is a fact of the machine, read from the firmware
     // (`hal::platform::for_each_device_region`); each is mapped page by
-    // page as Device memory.
+    // page as Device memory, except the 2 MiB-aligned parts of a large
+    // range (a PCIe ECAM window), which take one block each.
     crate::hal::platform::for_each_device_region(|region| {
         let mut pa = address::align_down(region.base, page_size);
         while pa < region.base + region.size {
             let phys_addr = PhysicalAddress::new(pa);
             let virt_addr = phys_addr.to_virtual(hhdm_offset);
+            if pa & (BLOCK_SIZE_2MIB - 1) == 0 && pa + BLOCK_SIZE_2MIB <= region.base + region.size {
+                page_table.map_block(virt_addr, phys_addr, PAGE_FLAGS_KERNEL_DEVICE_BLOCK, &mut phys).ok();
+                pa += BLOCK_SIZE_2MIB;
+                continue;
+            }
             page_table
                 .map(virt_addr, phys_addr, PAGE_FLAGS_KERNEL_DEVICE, &mut phys)
                 .ok();
