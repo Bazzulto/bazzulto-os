@@ -5,6 +5,9 @@
 //! Options:
 //!   --volume-id <hex8>   Set the FAT32 Volume Serial Number (8 hex digits,
 //!                        e.g. BAZ70001).  Default: BAZZULTO label, random ID.
+//!   --sector-size <n>    Bytes per sector: 512 (default), 1024, 2048 or 4096.
+//!                        Use 4096 for a volume meant for a disk with 4096-byte
+//!                        logical blocks.
 //!   --label <label>      Set the 11-byte FAT32 volume label (default: BAZZULTO).
 //!                        Padded with spaces if shorter than 11 characters.
 //!
@@ -23,6 +26,7 @@ fn main() {
 
     // Parse optional flags and remaining args.
     let mut volume_id: Option<u32> = None;
+    let mut sector_size: u16 = 512;
     let mut volume_label: [u8; 11] = *b"BAZZULTO   ";
     let mut mappings: Vec<(String, String)> = Vec::new();
     let mut dir_only: Vec<String> = Vec::new();
@@ -38,6 +42,14 @@ fn main() {
                     std::process::exit(1);
                 }
             }
+        } else if arg == "--sector-size" {
+            sector_size = match iter.next().and_then(|value| value.parse().ok()) {
+                Some(size @ (512 | 1024 | 2048 | 4096)) => size,
+                _ => {
+                    eprintln!("mkfatimg: --sector-size must be 512, 1024, 2048 or 4096");
+                    std::process::exit(1);
+                }
+            };
         } else if arg == "--label" {
             if let Some(label) = iter.next() {
                 let bytes = label.as_bytes();
@@ -60,7 +72,7 @@ fn main() {
         }
     }
 
-    if let Err(e) = create_image(output, size_mb, volume_id, volume_label, &mappings, &dir_only, &tree_mappings) {
+    if let Err(e) = create_image(output, size_mb, volume_id, sector_size, volume_label, &mappings, &dir_only, &tree_mappings) {
         eprintln!("mkfatimg: {}", e);
         std::process::exit(1);
     }
@@ -70,6 +82,7 @@ fn create_image(
     output: &str,
     size_mb: u64,
     volume_id: Option<u32>,
+    sector_size: u16,
     volume_label: [u8; 11],
     mappings: &[(String, String)],
     dir_only: &[String],
@@ -91,6 +104,7 @@ fn create_image(
     // automatically selects FAT32 based on cluster count.
     let mut format_options = FormatVolumeOptions::new()
         .fat_type(FatType::Fat32)
+        .bytes_per_sector(sector_size)
         .volume_label(volume_label);
     if let Some(id) = volume_id {
         format_options = format_options.volume_id(id);

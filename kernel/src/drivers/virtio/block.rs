@@ -44,6 +44,7 @@ use super::queue::{
     DESCRIPTOR_FLAG_WRITE, DEVICE_AREA_ALIGN, PADDING_BYTES, QUEUE_SIZE, USED_OFFSET,
 };
 use super::transport::{Queue, Transport};
+use crate::hal::disk::{current_wait_mode, WaitMode};
 use crate::hal::dma;
 use crate::process::Pid;
 use crate::sync::Mutex;
@@ -64,6 +65,17 @@ const VIRTIO_BLK_TYPE_FLUSH: u32 = 4;
 /// (`virtio_blk_set_status` in QEMU `hw/block/virtio-blk.c`), so every write
 /// is durable when it completes in that case.
 const VIRTIO_BLK_FEATURE_FLUSH: u64 = 1 << 9;
+
+/// Feature bit 6, `VIRTIO_BLK_F_BLK_SIZE` (virtio spec 1.2 §5.2.3): the
+/// device-specific configuration holds `blk_size`, the device's logical block
+/// size, at byte 20 (§5.2.4). The protocol's units stay 512-byte sectors
+/// (§5.2.6.1) but QEMU, like real devices, refuses a request that does not
+/// start and end on a multiple of `blk_size`.
+const VIRTIO_BLK_FEATURE_BLK_SIZE: u64 = 1 << 6;
+/// Byte offset of `blk_size` in the configuration (§5.2.4); read through the
+/// 64-bit accessor at the dword-aligned offset below, `blk_size` being its
+/// upper half.
+const CONFIG_BLK_SIZE_PAIR_OFFSET: usize = 16;
 
 /// Sectors moved by one request: one DMA bounce page (4096 / 512).
 const SECTORS_PER_REQUEST: u32 = (PAGE_SIZE / 512) as u32;
@@ -127,6 +139,10 @@ struct DiskState {
     dma_buf_phys:     u64,
     last_used_index:  u16,
     capacity_sectors: u64,
+    /// The device's logical block size in bytes (`VIRTIO_BLK_F_BLK_SIZE`,
+    /// else 512). Requests always count 512-byte sectors, but must start and
+    /// end on a multiple of this.
+    block_size:       u32,
     initialized:      bool,
     /// `VIRTIO_BLK_F_FLUSH` was offered and accepted.
     flush_supported:  bool,
@@ -149,6 +165,7 @@ impl DiskState {
             dma_buf_phys: 0,
             last_used_index: 0,
             capacity_sectors: 0,
+            block_size: 512,
             initialized: false,
             flush_supported: false,
             coherent: true,
@@ -182,31 +199,6 @@ fn disk(disk_index: usize) -> Option<&'static Disk> {
 // ---------------------------------------------------------------------------
 // One request: build the chain, notify, wait
 // ---------------------------------------------------------------------------
-
-/// How the caller of a request waits for its completion.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WaitMode {
-    /// Block the current task until `disk_irq_handler` wakes it.
-    Sleep,
-    /// Poll the used ring (early boot, idle loop, scheduler lock held).
-    Poll,
-}
-
-/// Whether the current context may sleep for the disk.
-///
-/// Not when the scheduler lock is held (`with_scheduler` cannot nest, and
-/// on one CPU nobody else could release it), and not for the idle task,
-/// which is what runs at boot before the first process and in the idle
-/// loop: it has nothing to switch away from.
-fn current_wait_mode() -> WaitMode {
-    if crate::scheduler::scheduler_lock_is_held() {
-        return WaitMode::Poll;
-    }
-    // SAFETY: the scheduler is initialised before any disk exists
-    // (`scheduler_init` runs before `hal::disk::init` in `kernel_main`).
-    let is_idle = unsafe { crate::scheduler::with_scheduler(|scheduler| scheduler.current_pid() == Pid::IDLE) };
-    if is_idle { WaitMode::Poll } else { WaitMode::Sleep }
-}
 
 /// True once the device has returned the request in flight; consumes it.
 unsafe fn take_completion(state: &mut DiskState) -> bool {
@@ -443,7 +435,7 @@ unsafe fn init_disk(hhdm_offset: u64, disk: &Disk, index: usize, transport: Tran
     }
     // Accept only VIRTIO_BLK_F_FLUSH, when offered (and, on PCI,
     // VIRTIO_F_VERSION_1, which the transport adds).
-    let accepted_features = match transport.negotiate(VIRTIO_BLK_FEATURE_FLUSH) {
+    let accepted_features = match transport.negotiate(VIRTIO_BLK_FEATURE_FLUSH | VIRTIO_BLK_FEATURE_BLK_SIZE) {
         Ok(features) => features,
         Err(reason) => return fail(reason),
     };
@@ -455,6 +447,23 @@ unsafe fn init_disk(hhdm_offset: u64, disk: &Disk, index: usize, transport: Tran
         Ok(capacity) => capacity,
         Err(reason) => return fail(reason),
     };
+
+    // The logical block size: `blk_size` when negotiated, else 512 (§5.2.4).
+    // Decision D12 allows every power of two from 512 to 4096; anything else
+    // is refused rather than served with requests the device would fail.
+    if accepted_features & VIRTIO_BLK_FEATURE_BLK_SIZE != 0 {
+        let block_size = match transport.device_config_u64(CONFIG_BLK_SIZE_PAIR_OFFSET) {
+            Ok(pair) => (pair >> 32) as u32,
+            Err(reason) => return fail(reason),
+        };
+        if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
+            return fail("the logical block size (blk_size) is not a power of two from 512 to 4096 (release 1.1 decision D12)");
+        }
+        state.block_size = block_size;
+    }
+    if state.capacity_sectors < (state.block_size / 512) as u64 {
+        return fail("the capacity is smaller than one logical block");
+    }
 
     // Allocate the virtqueue page.
     let Some(queue_phys) = alloc_page() else { return fail("failed to allocate the virtqueue page") };
@@ -503,7 +512,9 @@ unsafe fn init_disk(hhdm_offset: u64, disk: &Disk, index: usize, transport: Tran
     crate::drivers::uart::puts(&alloc::format!("{}", transport));
     crate::drivers::uart::puts("), capacity=");
     crate::drivers::uart::put_hex(state.capacity_sectors);
-    crate::drivers::uart::puts(if state.flush_supported { " sectors, flush\r\n" } else { " sectors, no flush\r\n" });
+    crate::drivers::uart::puts(" sectors, block ");
+    crate::drivers::uart::put_dec(state.block_size as u64);
+    crate::drivers::uart::puts(if state.flush_supported { ", flush\r\n" } else { ", no flush\r\n" });
 
     true
 }
@@ -575,6 +586,46 @@ pub unsafe fn disk_flush(disk_index: usize) -> bool {
 pub fn disk_capacity(disk_index: usize) -> u64 {
     // SAFETY: `capacity_sectors` is written once at init.
     disk(disk_index).map_or(0, |disk| unsafe { (*disk.state.get()).capacity_sectors })
+}
+
+pub fn disk_block_size(disk_index: usize) -> u32 {
+    // SAFETY: written once at init.
+    disk(disk_index).map_or(512, |disk| unsafe { (*disk.state.get()).block_size })
+}
+
+/// A virtio-blk disk as the registry's storage driver: whole logical blocks
+/// (`hal::disk::LogicalDisk` translates the kernel's 512-byte sectors).
+/// A request is counted in 512-byte sectors on the wire, so `first` and
+/// `count` are scaled by the block size over 512; the bounce page holds a
+/// whole number of blocks, so no request splits one.
+pub struct VirtioBlockDriver {
+    pub index: usize,
+}
+
+impl crate::hal::block_translate::NativeBlocks for VirtioBlockDriver {
+    fn block_size(&self) -> usize {
+        disk_block_size(self.index) as usize
+    }
+
+    fn read_blocks(&self, first: u64, count: u32, buffer: &mut [u8]) -> bool {
+        let scale = (self.block_size() / 512) as u64;
+        unsafe { disk_read_sectors(self.index, first * scale, count * scale as u32, buffer) }
+    }
+
+    fn write_blocks(&self, first: u64, count: u32, buffer: &[u8]) -> bool {
+        let scale = (self.block_size() / 512) as u64;
+        unsafe { disk_write_sectors(self.index, first * scale, count * scale as u32, buffer) }
+    }
+}
+
+impl crate::hal::disk::StorageDriver for VirtioBlockDriver {
+    fn block_count(&self) -> u64 {
+        disk_capacity(self.index) / (disk_block_size(self.index) as u64 / 512)
+    }
+
+    fn flush(&self) -> bool {
+        unsafe { disk_flush(self.index) }
+    }
 }
 
 /// The letters after "disk" for disk `index`: a to z, then aa, ab, ...,

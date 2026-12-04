@@ -760,19 +760,31 @@ fn fat32_init_inner(vol: &mut Fat32Volume) -> bool {
         core::ptr::read_unaligned(vol.cluster_buf.as_ptr() as *const Fat32Bpb)
     };
 
-    vol.bytes_per_sector    = u16::from_le(bpb.bytes_per_sec) as u32;
-    vol.sectors_per_cluster = bpb.sec_per_clus as u32;
-    vol.bytes_per_cluster   = vol.bytes_per_sector * vol.sectors_per_cluster;
-    vol.fat_start_lba       = u16::from_le(bpb.rsvd_sec_cnt) as u64;
-    vol.fat_sectors         = u32::from_le(bpb.fat_sz32);
+    // Every sector count in the BPB is in units of the volume's own sector
+    // (BPB_BytsPerSec: 512, 1024, 2048 or 4096 bytes, FAT specification
+    // "Boot Sector"), while this driver and the block layer count 512-byte
+    // sectors. `scale` converts, so a volume formatted for a 4096-byte-block
+    // disk (a 4Kn device) works like any other; a size outside the four the
+    // specification allows is refused.
+    let bytes_per_sector = u16::from_le(bpb.bytes_per_sec) as u32;
+    if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096) {
+        crate::drivers::uart::puts("[fat32] BPB_BytsPerSec is not 512, 1024, 2048 or 4096: volume refused\r\n");
+        return false;
+    }
+    let scale = (bytes_per_sector / 512) as u64;
+    vol.bytes_per_sector    = 512;
+    vol.sectors_per_cluster = bpb.sec_per_clus as u32 * scale as u32;
+    vol.bytes_per_cluster   = bytes_per_sector * bpb.sec_per_clus as u32;
+    vol.fat_start_lba       = u16::from_le(bpb.rsvd_sec_cnt) as u64 * scale;
+    vol.fat_sectors         = u32::from_le(bpb.fat_sz32) * scale as u32;
     vol.num_fats            = bpb.num_fats as u32;
     vol.data_start_lba      = vol.fat_start_lba + vol.num_fats as u64 * vol.fat_sectors as u64;
     vol.root_cluster        = u32::from_le(bpb.root_clus);
-    vol.fsinfo_sector       = u16::from_le(bpb.fs_info) as u64;
+    vol.fsinfo_sector       = u16::from_le(bpb.fs_info) as u64 * scale;
     vol.volume_label        = bpb.vol_lab;
     vol.volume_id           = u32::from_le(bpb.vol_id);
 
-    let total_sectors = if bpb.tot_sec16 != 0 {
+    let total_sectors = scale * if bpb.tot_sec16 != 0 {
         u16::from_le(bpb.tot_sec16) as u64
     } else {
         u32::from_le(bpb.tot_sec32) as u64

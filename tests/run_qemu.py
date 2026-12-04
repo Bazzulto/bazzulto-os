@@ -634,6 +634,10 @@ def power_off_case(guest):
     deadline = time.time() + COMMAND_TIMEOUT
     while time.time() < deadline:
         if guest.process.poll() is not None:
+            # An NVMe controller is asked for a normal shutdown first (NVMe
+            # Base 3.6) and says so when it does not answer in time.
+            if "did not report shutdown complete" in guest.log():
+                return "an NVMe controller did not complete its shutdown"
             return None
         time.sleep(0.5)
     _, text = guest.new_output()
@@ -677,6 +681,34 @@ def msi_selftest_case(guest):
     log = guest.log()
     for kind, device in (("MSI", "edu"), ("MSI-X", "virtio-rng")):
         pattern = rf"\[msi\] self-test: {kind} vector of {device} \S+ fired \(INTID \d+ via {via}\)"
+        if not re.search(pattern, log):
+            return f"no {pattern!r} in the kernel log"
+    return None
+
+
+def data_disk_case(guest):
+    """Root and home sit on the disks of this configuration with the logical
+    block size it gives them (release 1.1 phase P7, decision D12).
+    `NVME_BLOCK_SIZE` (the nvme configurations of `make test-matrix`) or
+    `VIRTIO_BLOCK_SIZE` (the virtio-4096 one) is that size. The kernel log
+    shows two such disks brought up and the Btrfs root and home mounted from
+    them. On an NVMe machine the only virtio-blk disk is the ESP, so the
+    volumes can only come from NVMe. Without either variable (every other
+    configuration) there is nothing to check."""
+    log = guest.log()
+    nvme = os.environ.get("NVME_BLOCK_SIZE")
+    virtio = os.environ.get("VIRTIO_BLOCK_SIZE")
+    if nvme:
+        found = re.findall(rf"\[nvme\] \S+: namespace 1: \d+ blocks of {nvme} bytes", log)
+        wanted, size = "NVMe", nvme
+    elif virtio:
+        found = re.findall(rf"\[blk\] disk\w+ initialized .* block {virtio},", log)
+        wanted, size = "virtio-blk", virtio
+    else:
+        return None
+    if len(found) != 2:
+        return f"expected two {wanted} disks with {size}-byte blocks in the kernel log, found {len(found)}"
+    for pattern in (r"\[storage\] Btrfs mounted as / \(label: BAZZULTO\)", r"\[storage\] Btrfs mounted at /home/user \(label: BZZUTHOME\)"):
         if not re.search(pattern, log):
             return f"no {pattern!r} in the kernel log"
     return None
@@ -1170,6 +1202,7 @@ CASES = [
     # power-off through PSCI. Power-off ends the machine, so it is last.
     ("boot: PCIe functions are enumerated with their BARs", pcie_enumeration_case, 0, [], ()),
     ("boot: MSI and MSI-X vectors reach the CPU", msi_selftest_case, 0, [], ()),
+    ("boot: root and home are on the configured disks", data_disk_case, 0, [], ()),
     ("boot: a file written is read back", "echo boot-subset > /home/user/boot-check; cat /home/user/boot-check; rm /home/user/boot-check", 0, ["boot-subset"], ()),
     ("boot: Ctrl-C stops a foreground command", "sleep 30", 130, [], ("interrupt",)),
     ("boot: the clock starts from the firmware's boot time", "date +%Y | grep -v '^1970$' > /dev/null && echo clock-set", 0, ["clock-set"], ()),

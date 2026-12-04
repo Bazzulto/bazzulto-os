@@ -138,6 +138,11 @@ const GPT_BASIC_DATA_GUID: [u8; 16] = [
 /// If the disk has no recognisable partition table, returns a single
 /// `Partition` covering the entire device (type 0xFF).
 pub fn enumerate_partitions(disk: Arc<dyn BlockDevice>, disk_index: usize) -> Vec<Partition> {
+    // Partition tables count the device's own logical blocks (a GPT on a
+    // 4096-byte-block disk has its header at byte 4096, and its LBAs are
+    // multiples of 4096 bytes); `Partition` counts 512-byte sectors, the
+    // kernel's unit. `scale` converts: 1 for a 512-byte-block disk.
+    let scale = (disk.logical_block_size() / 512) as u64;
     let mut sector0 = [0u8; 512];
     if !disk.read_sectors(0, 1, &mut sector0) {
         return Vec::new();
@@ -182,17 +187,17 @@ pub fn enumerate_partitions(disk: Arc<dyn BlockDevice>, disk_index: usize) -> Ve
 
     let entry0_type = sector0[MBR_PARTITION_TABLE_OFFSET + MBR_ENTRY_TYPE_OFFSET];
     if entry0_type == MBR_TYPE_GPT_PROTECTIVE {
-        return parse_gpt(disk, disk_index);
+        return parse_gpt(disk, disk_index, scale);
     }
 
-    parse_mbr(disk, disk_index, &sector0)
+    parse_mbr(disk, disk_index, &sector0, scale)
 }
 
 // ---------------------------------------------------------------------------
 // MBR parser
 // ---------------------------------------------------------------------------
 
-fn parse_mbr(disk: Arc<dyn BlockDevice>, disk_index: usize, sector0: &[u8]) -> Vec<Partition> {
+fn parse_mbr(disk: Arc<dyn BlockDevice>, disk_index: usize, sector0: &[u8], scale: u64) -> Vec<Partition> {
     let mut partitions: Vec<Partition> = Vec::new();
 
     for entry_index in 0..MBR_ENTRY_COUNT {
@@ -210,6 +215,7 @@ fn parse_mbr(disk: Arc<dyn BlockDevice>, disk_index: usize, sector0: &[u8]) -> V
         ) as u64;
 
         if start_lba == 0 || sector_count == 0 { continue; }
+        let (start_lba, sector_count) = (start_lba * scale, sector_count * scale);
 
         partitions.push(Partition {
             disk: disk.clone(),
@@ -241,14 +247,14 @@ fn parse_mbr(disk: Arc<dyn BlockDevice>, disk_index: usize, sector0: &[u8]) -> V
 // GPT parser
 // ---------------------------------------------------------------------------
 
-fn parse_gpt(disk: Arc<dyn BlockDevice>, disk_index: usize) -> Vec<Partition> {
+fn parse_gpt(disk: Arc<dyn BlockDevice>, disk_index: usize, scale: u64) -> Vec<Partition> {
     let mut header = [0u8; 512];
-    if !disk.read_sectors(GPT_HEADER_LBA, 1, &mut header) {
+    if !disk.read_sectors(GPT_HEADER_LBA * scale, 1, &mut header) {
         return Vec::new();
     }
     if &header[0..8] != GPT_SIGNATURE { return Vec::new(); }
 
-    let entries_start_lba = u64::from_le_bytes(
+    let entries_start_lba = scale * u64::from_le_bytes(
         header[GPT_ENTRIES_START_LBA_OFFSET..GPT_ENTRIES_START_LBA_OFFSET + 8]
             .try_into().unwrap_or([0; 8])
     );
@@ -286,6 +292,7 @@ fn parse_gpt(disk: Arc<dyn BlockDevice>, disk_index: usize) -> Vec<Partition> {
             buf[base + 40..base + 48].try_into().unwrap_or([0; 8])
         );
         if start_lba == 0 || end_lba < start_lba { continue; }
+        let (start_lba, end_lba) = (start_lba * scale, (end_lba + 1) * scale - 1);
 
         let partition_type = if type_guid == GPT_BASIC_DATA_GUID { 0x0C } else { 0x01 };
 

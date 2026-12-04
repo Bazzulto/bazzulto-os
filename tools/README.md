@@ -13,7 +13,7 @@ Terms such as superblock, chunk and leaf are in [the glossary](../docs/glossary.
 1. `mkfs_btrfs/src/main.rs` `main`: parses the mappings, builds the whole filesystem in memory, then writes every block at a fixed offset. Read it top to bottom; its sections are marked with comment banners.
 2. `mkfs_btrfs/src/main.rs` `VirtualFs`: the in-memory file tree that the mappings fill before any Btrfs structure exists.
 3. `mkfs_btrfs/src/main.rs` `split_into_leaves` and `build_internal_node`: how the sorted filesystem items become B-tree nodes.
-4. `mkfatimg/src/main.rs` `create_image`: formats with the `fatfs` crate and copies files in. Much shorter, because the crate does the format work.
+4. `mkfatimg/src/main.rs` `create_image`: formats with the `fatfs` crate and copies files in. Much shorter, because the crate does the format work. `--sector-size 4096` (also 1024 and 2048; default 512) builds a volume for a disk with 4096-byte logical blocks (`make disk-fat32 FAT_SECTOR_SIZE=4096`); `mkfs_btrfs` needs no such option, its images hold no sector counts and no partition table.
 
 ## Who calls it, and what it calls
 

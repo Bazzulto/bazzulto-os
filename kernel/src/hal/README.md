@@ -40,10 +40,13 @@ The arrows back into the HAL are the registration direction: the platform layer 
 | `platform` | `discover`, `for_each_device_region`, `init` | `kernel_main`, `memory_init` | `platform` |
 | `power` | `power_off`, `reset` | `sys_machine_poweroff`, `sys_machine_reboot` | `arch::arm64::psci` with the conduit the FADT `ARM_BOOT_ARCH` or the devicetree `/psci` `method` names |
 | `uart` | `init` | `kernel_main` (after `memory_init` mapped the UART) | `drivers::uart::init` with the SPCR or `stdout-path` UART |
-| `disk` | `BlockDevice`, `init`, `get_disk`, `disk_count`, `capacity` | every disk file system, `fs::partition`, `sys_mount`, `kernel_main` | `drivers::virtio::block` |
+| `disk` | `BlockDevice`, `LogicalDisk`, `StorageDriver`, `WaitMode`, `init`, `get_disk`, `disk_count`, `capacity` | every disk file system, `fs::partition`, `sys_mount`, `kernel_main` | `drivers::virtio::block`, `drivers::nvme` |
+| `block_translate` | `NativeBlocks`, `read_sectors`, `write_sectors` (pure) | `LogicalDisk` | nothing |
 | `keyboard` | `init` | `kernel_main` | `drivers::virtio::keyboard` |
 
-Disk index 0 is named `diska`, 1 `diskb`, and so on (`virtio::block::disk_name`), in the order the virtio devices were found: virtio-mmio nodes in devicetree order, then virtio-pci functions in bus, device, function order. There is no limit on their number. Under ACPI the disks are the virtio-pci ones (QEMU describes virtio-mmio only in AML, which is not read: decision D4).
+Disk index 0 is named `diska`, 1 `diskb`, and so on (`virtio::block::disk_name`), in registration order: the virtio devices (virtio-mmio nodes in devicetree order, then virtio-pci functions in bus, device, function order), then the NVMe controllers (bus, device, function order). There is no limit on their number.
+
+A driver gives `hal::disk` whole logical blocks (`StorageDriver`, `NativeBlocks`); `LogicalDisk` is the one `BlockDevice` the file systems see, in 512-byte sectors whatever the block size (512 to 4096, decision D12). `block_translate.rs` aligns each request and does the read-modify-write for a partial-block write; the write path takes a lock only when the block is larger than a sector. `current_wait_mode` says whether the caller may sleep for the device or must poll, for every driver. Under ACPI the disks are the virtio-pci ones (QEMU describes virtio-mmio only in AML, which is not read: decision D4).
 
 ## Contracts
 

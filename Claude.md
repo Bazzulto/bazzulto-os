@@ -27,7 +27,7 @@ This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
   Permission Model), `hal` (the only door to hardware: timer, clock, irq,
   platform, power, uart), `arch/arm64` (Generic Timer, GIC, PSCI),
   `firmware/devicetree` (allocation-free DTB reader), `firmware/acpi/iort.rs` (requester ID to ITS DeviceID), `platform` (machine
-  discovery and bring-up), `drivers` (`virtio/`, `pcie/` (ECAM enumeration),
+  discovery and bring-up), `drivers` (`virtio/`, `nvme/`, `pcie/` (ECAM enumeration),
   `pl031.rs`, UART, TTY).
 - `userspace/system/` — `bzinit`, `bzdisplayd`, `permissiond`, `bzctl`,
   `bzpermctl`.
@@ -54,7 +54,7 @@ from `PATH` (override with `make CARGO=...`).
 ```bash
 make            # kernel + userspace + musl (first time) + disk images
 make test       # host unit tests (sh, coreutils, BSL, devicetree), the QEMU suite, then make test-matrix
-make test-matrix # boot subsets: el2, smp4, gicv3, gicv3-v2m, el2-gicv3-smp4, uart-only, noncoherent, dt-mmio, dt-gicv3, dt-gicv3-v2m; boot logs: nodisk-*
+make test-matrix # boot subsets: el2, smp4, gicv3, gicv3-v2m, el2-gicv3-smp4, uart-only, noncoherent, nvme-512, nvme-4096, nvme-noncoherent, virtio-4096, dt-mmio, dt-gicv3, dt-gicv3-v2m; boot logs: nodisk-*
 make test-bsl   # BSL host tests, then only the "bsl:" QEMU cases
 make run        # QEMU with a window
 make debug-run  # QEMU headless, serial on stdio
@@ -181,13 +181,33 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   after the superblock. The idle loop and the EL0 tick commit with
   `try_lock` only. Mount a partition once. Free space exists only in
   memory, rebuilt at mount.
-- **Disk I/O sleeps**: a task waiting for a virtio-blk request blocks until
+- **Disk I/O sleeps**: a task waiting for a virtio-blk or NVMe request blocks until
   the completion interrupt wakes it; the idle task (boot, idle loop) and
   code under the scheduler lock poll instead. So never do file system I/O
   inside `with_scheduler` (take `stat()` before it) or with a `SpinLock`
   held that another task could need: use `sync::Mutex`. Disk and mutex
   waits are uninterruptible (Linux D state): a signal does not end them,
   and `exit_group` waits for such threads instead of retiring them.
+- **The block layer speaks 512-byte sectors, drivers speak logical blocks**:
+  `BlockDevice::read_sectors/write_sectors/sector_count` count 512-byte
+  sectors whatever the device is. A disk driver (virtio-blk, NVMe) implements
+  `hal::block_translate::NativeBlocks` (whole logical blocks of 512 to 4096
+  bytes, decision D12) and `hal::disk::StorageDriver`; `hal::disk::LogicalDisk`
+  aligns every request (a partial-block write is a read-modify-write under a
+  lock). Anything that reads addresses in the device's own blocks (GPT, MBR,
+  the FAT BPB) multiplies by `BlockDevice::logical_block_size() / 512`
+  (`fs/partition.rs`, `fs/fat32.rs`). A size outside 512 to 4096, NVMe
+  metadata or protection information is refused with a message.
+- **NVMe**: `drivers/nvme/`. The page size is the controller's
+  (`CAP.MPSMIN`, never assumed 4 KiB), queues are physically contiguous and
+  page aligned, MDTS is in units of `CAP.MPSMIN`, data goes through a 128 KiB
+  bounce buffer with PRP entries (`format.rs` `build_prps`), interrupts come
+  only from `hal::pcie::enable_interrupts` (called first: it turns on memory
+  decode and bus mastering), DMA uses `hal::dma` unless the firmware says
+  coherent, every doorbell write follows a `DSB ST`, a polled wait has a
+  timeout and checks `CSTS.CFS`, and `hal::power` asks every controller for a
+  normal shutdown (`CC.SHN`) before PSCI. `format.rs` is pure and host tested;
+  the NVMe sections it cites are from Base 2.0c.
 - **New files belong to their creator**: after `create`/`mkdir` call
   `give_to_current_process`; check the parent directory with
   `current_process_may` first.

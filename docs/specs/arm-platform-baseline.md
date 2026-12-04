@@ -13,7 +13,7 @@ firmware handoff (`DEVICE_TREE_BLOB_REQUEST`, `MEMMAP_REQUEST`,
 `FRAMEBUFFER_REQUEST`), and at `kernel/src/hal/README.md`, the layer every
 discovered value must go through. The rules marked "owner decision" were taken on
 2026-12-01 and are recorded in [release 1.1](../releases/1.1.md). Implemented
-so far (release 1.1 phases P2 to P6, bz-i35.2 to bz-i35.6): both paths of
+so far (release 1.1 phases P2 to P7, bz-i35.2 to bz-i35.7): both paths of
 section 1, ACPI first (RSDP, XSDT, FADT, MADT, GTDT and SPCR, section 13)
 and the devicetree without ACPI; Limine base revision 6 with EL1 and EL2
 entry (section 2); the GIC (GICv2, GICv3 with redistributors from MADT GICR
@@ -23,8 +23,9 @@ devicetree and virtio 1.x (PCIe) storage and keyboard on both (sections 11, 12;
 phase P6, bz-i35.6), with DMA cache maintenance unless the firmware says a
 device is coherent (section 4); PCIe enumeration through ECAM from the MCFG or a
 `pci-host-ecam-generic` node (section 8); MSI and MSI-X through a GICv3 ITS (DeviceID
-from the IORT or `msi-map`) or a GICv2m frame (section 5, release 1.1 phase P5, bz-i35.5). Not implemented yet: the
-other drivers behind PCIe (NVMe, AHCI, xHCI: P7 to P9); [Current debt](#current-debt-against-this-baseline)
+from the IORT or `msi-map`) or a GICv2m frame (section 5, release 1.1 phase P5, bz-i35.5); NVMe controllers (class 01h/08h/02h) with
+logical blocks of 512 to 4096 bytes on every disk driver (section 11, phase P7, bz-i35.7). Not implemented yet: the
+other drivers behind PCIe (AHCI, xHCI: P8 and P9); [Current debt](#current-debt-against-this-baseline)
 lists what still breaks a rule.
 
 ## Sources
@@ -546,8 +547,9 @@ controller; otherwise
 **Bazzulto supports.**
 
 - On PCIe: AHCI 1.3 or later SATA controllers (PCI class 01h, subclass 06h,
-  programming interface 01h), NVMe, and virtio-blk (virtio 1.x "modern" PCI
-  transport). AHCI is in scope because BSA RB_PER_03 makes it the only
+  programming interface 01h), NVMe (PCI class 01h, subclass 08h, programming
+  interface 02h; NVM Express Base 2.0 and the NVM command set), and
+  virtio-blk (virtio 1.x "modern" PCI transport). AHCI is in scope because BSA RB_PER_03 makes it the only
   allowed SATA controller, so a SATA-only machine must work (owner decision,
   2026-12-01).
 - On a devicetree: virtio-mmio nodes (`virtio,mmio`), which is how QEMU
@@ -556,7 +558,18 @@ controller; otherwise
 - Logical block sizes that are a power of two from 512 to 4096 bytes, on
   every controller (an NVMe LBA format, a SATA logical sector, a virtio-blk
   `blk_size`) (owner decision, 2026-12-01). Any other size is skipped with
-  `[storage] <device>: logical block size <s> not supported: skipped`.
+  `[storage] <device>: logical block size <s> not supported: skipped`; the
+  NVMe driver says `[nvme] <function>: the namespace's logical block size is
+  not a power of two from 512 to 4096 bytes ...: device refused` and the
+  virtio-blk one `[blk] <disk>: ... the logical block size (blk_size) is not a
+  power of two from 512 to 4096 ...: skipped`.
+- NVMe specifics: the memory page size is the controller's `CAP.MPSMIN`
+  (never assumed 4 KiB), one I/O queue pair, PRP data transfers cut to MDTS,
+  one MSI-X or MSI vector through `hal::pcie::enable_interrupts` (a function
+  with neither is refused), the first active namespace only, and no
+  per-block metadata or end-to-end protection information (refused with a
+  message). A normal shutdown (`CC.SHN`) is requested before power-off and
+  reset.
 
 **Bazzulto never assumes.** How many disks exist, their order, or which one
 holds the root: the root is found by its Btrfs label. A 512-byte block size:
@@ -661,6 +674,10 @@ and phase P2 (bz-i35.2) removed them: no address, INTID or frequency of a
 particular machine remains in `kernel/src/`, and `tools/check_hardware_boundary.py`
 now checks the whole kernel. What still breaks a rule:
 
+- NVMe (phase P7) has run only on QEMU's `nvme` device. The NVM Command
+  Set and NVMe over PCIe Transport specifications were not available when it
+  was written: Read and Write, the Identify Namespace layout, BAR0 and the
+  doorbell placement follow QEMU and other drivers. See `docs/DEBT.md` 1.9.
 - AML is not interpreted (decision D4), so under ACPI the devices QEMU
   describes only in the DSDT (its virtio-mmio disks and keyboard) are not
   found; the reference test machine has its disks and keyboard on PCIe

@@ -1,11 +1,17 @@
-// hal/disk.rs — Block device HAL: BlockDevice trait, global disk registry,
-// and a thin wrapper around drivers/virtio/block.rs.
+// hal/disk.rs - Block device HAL: the BlockDevice trait, the disk registry,
+// and `LogicalDisk`, which gives every storage driver (virtio-blk, NVMe) the
+// same 512-byte-sector face whatever logical block the device has.
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
+
+use super::block_translate::{self, NativeBlocks};
+use crate::process::Pid;
+use crate::sync::Mutex;
 
 // ---------------------------------------------------------------------------
 // BlockDevice trait
@@ -45,46 +51,117 @@ pub trait BlockDevice: Send + Sync {
     /// Total device capacity in 512-byte sectors.
     fn sector_count(&self) -> u64;
 
-    /// Sector size in bytes (always 512 for the current virtio-blk implementation).
+    /// The kernel's sector size in bytes: always 512. `read_sectors`,
+    /// `write_sectors` and `sector_count` count in these, whatever the
+    /// device's own logical block is (`LogicalDisk` translates).
     fn sector_size(&self) -> u32 { 512 }
+
+    /// The device's logical block size in bytes: a power of two from 512 to
+    /// 4096 (release 1.1 decision D12). Software that reads structures whose
+    /// addresses are in the device's own blocks, such as a GPT or an MBR
+    /// partition table, needs it to turn those addresses into sectors.
+    fn logical_block_size(&self) -> u32 { 512 }
 
     /// Human-readable name for logging.
     fn name(&self) -> &str;
 }
 
 // ---------------------------------------------------------------------------
-// VirtioBlkDevice — wraps the virtio-blk platform functions
+// How a task waits for a device
 // ---------------------------------------------------------------------------
 
-/// `BlockDevice` implementation backed by one virtio-blk device.
-///
-/// `index` identifies which device (0 = diska, 1 = diskb, …, in the order
-/// the firmware described them). All I/O is delegated to
-/// `drivers::virtio::block`, which serialises requests per disk with a
-/// sleeping lock.
-pub struct VirtioBlkDevice {
-    index: usize,
-    name: alloc::string::String,
+/// How the caller of a request waits for its completion.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaitMode {
+    /// Block the current task until the device's completion interrupt wakes it.
+    Sleep,
+    /// Poll the completion (early boot, idle loop, scheduler lock held).
+    Poll,
 }
 
-unsafe impl Send for VirtioBlkDevice {}
-unsafe impl Sync for VirtioBlkDevice {}
+/// Whether the current context may sleep for a disk.
+///
+/// Not when the scheduler lock is held (`with_scheduler` cannot nest, and
+/// on one CPU nobody else could release it), and not for the idle task,
+/// which is what runs at boot before the first process and in the idle
+/// loop: it has nothing to switch away from.
+pub fn current_wait_mode() -> WaitMode {
+    if crate::scheduler::scheduler_lock_is_held() {
+        return WaitMode::Poll;
+    }
+    // SAFETY: the scheduler is initialised before any disk exists
+    // (`scheduler_init` runs before `hal::disk::init` in `kernel_main`).
+    let is_idle = unsafe { crate::scheduler::with_scheduler(|scheduler| scheduler.current_pid() == Pid::IDLE) };
+    if is_idle { WaitMode::Poll } else { WaitMode::Sleep }
+}
 
-impl BlockDevice for VirtioBlkDevice {
+// ---------------------------------------------------------------------------
+// LogicalDisk - a storage driver behind the BlockDevice trait
+// ---------------------------------------------------------------------------
+
+/// What a storage driver (virtio-blk, NVMe) provides: whole logical blocks.
+pub trait StorageDriver: NativeBlocks + Send + Sync {
+    /// Capacity in logical blocks.
+    fn block_count(&self) -> u64;
+    /// Make every completed write durable; `true` when the device has no
+    /// volatile cache to flush.
+    fn flush(&self) -> bool;
+}
+
+/// A disk the registry serves: a `StorageDriver` seen as 512-byte sectors.
+///
+/// With a 512-byte logical block every request goes straight through. With a
+/// larger block `block_translate` aligns it, and writes take `write_lock`,
+/// because a partial-block write is a read followed by a write
+/// (read-modify-write) that no other write to the device may interleave
+/// with. Where the caller cannot sleep (`WaitMode::Poll`) the lock is only
+/// tried, and a busy lock fails the write like a busy device does.
+pub struct LogicalDisk<D: StorageDriver> {
+    driver: D,
+    name: String,
+    write_lock: Mutex<()>,
+}
+
+impl<D: StorageDriver> LogicalDisk<D> {
+    pub fn new(driver: D, name: String) -> Self {
+        Self { driver, name, write_lock: Mutex::new(()) }
+    }
+}
+
+impl<D: StorageDriver> BlockDevice for LogicalDisk<D> {
     fn read_sectors(&self, lba: u64, count: u32, buf: &mut [u8]) -> bool {
-        unsafe { crate::drivers::virtio::block::disk_read_sectors(self.index, lba, count, buf) }
+        if self.driver.block_size() == 512 {
+            let bytes = count as usize * 512;
+            return count != 0 && buf.len() >= bytes && self.driver.read_blocks(lba, count, &mut buf[..bytes]);
+        }
+        block_translate::read_sectors(&self.driver, lba, count, buf)
     }
 
     fn write_sectors(&self, lba: u64, count: u32, buf: &[u8]) -> bool {
-        unsafe { crate::drivers::virtio::block::disk_write_sectors(self.index, lba, count, buf) }
+        if self.driver.block_size() == 512 {
+            let bytes = count as usize * 512;
+            return count != 0 && buf.len() >= bytes && self.driver.write_blocks(lba, count, &buf[..bytes]);
+        }
+        let _guard = match current_wait_mode() {
+            WaitMode::Sleep => self.write_lock.lock(),
+            WaitMode::Poll => match self.write_lock.try_lock() {
+                Some(guard) => guard,
+                None => return false,
+            },
+        };
+        block_translate::write_sectors(&self.driver, lba, count, buf)
     }
 
     fn flush(&self) -> bool {
-        unsafe { crate::drivers::virtio::block::disk_flush(self.index) }
+        self.driver.flush()
     }
 
     fn sector_count(&self) -> u64 {
-        crate::drivers::virtio::block::disk_capacity(self.index)
+        self.driver.block_count() * (self.driver.block_size() as u64 / 512)
+    }
+
+    fn logical_block_size(&self) -> u32 {
+        self.driver.block_size() as u32
     }
 
     fn name(&self) -> &str {
@@ -127,21 +204,26 @@ pub fn get_disk(index: usize) -> Option<Arc<dyn BlockDevice>> {
 // Legacy free functions — kept for callers that have not been updated
 // ---------------------------------------------------------------------------
 
-/// Initialise every virtio-blk device the firmware described and register
-/// each in the disk registry, in order. There is no limit on their number.
+/// Initialise every storage controller the firmware described (virtio-blk,
+/// then NVMe) and register each disk, in that order. There is no limit on
+/// their number; the order is only the `diska`, `diskb`, ... naming, nothing
+/// finds a volume by it (the root is found by its Btrfs label).
 ///
 /// # Safety
 /// Must be called once during single-threaded kernel boot.
 pub unsafe fn init(hhdm_offset: u64) {
     let count = crate::drivers::virtio::block::init_all(hhdm_offset);
     for index in 0..count {
-        let name = crate::drivers::virtio::block::disk_name(index);
-        let device: Arc<dyn BlockDevice> = Arc::new(VirtioBlkDevice { index, name });
-        register_disk(device);
+        let name = crate::drivers::virtio::block::disk_name(disk_count());
+        register_disk(Arc::new(LogicalDisk::new(crate::drivers::virtio::block::VirtioBlockDriver { index }, name)));
+    }
+    for driver in crate::drivers::nvme::init_all(hhdm_offset) {
+        let name = crate::drivers::virtio::block::disk_name(disk_count());
+        register_disk(Arc::new(LogicalDisk::new(driver, name)));
     }
 }
 
 /// Total capacity in 512-byte sectors for disk 0.
 pub fn capacity() -> u64 {
-    crate::drivers::virtio::block::disk_capacity(0)
+    get_disk(0).map_or(0, |disk| disk.sector_count())
 }

@@ -38,6 +38,8 @@ One request is in flight per disk, because the descriptor chain and the 4 KiB DM
 
 At initialisation the driver accepts feature bit 9, `VIRTIO_BLK_F_FLUSH` (virtio 1.1 §5.2.3), when offered, and `disk_flush` then sends `VIRTIO_BLK_T_FLUSH` (type 4, §5.2.6). QEMU offers it with its default write-back cache and writes through for a driver that does not accept it (`virtio_blk_set_status` in `hw/block/virtio-blk.c`); the boot log shows `flush` or `no flush` per disk.
 
+The driver also accepts `VIRTIO_BLK_F_BLK_SIZE` (bit 6, §5.2.3) and reads `blk_size` (§5.2.4, byte 20 of the configuration), the device's logical block size. Requests are still counted in 512-byte sectors (§5.2.6), but QEMU fails one that does not start and end on a multiple of `blk_size`, so `VirtioBlockDriver` implements `hal::block_translate::NativeBlocks` and `hal::disk::LogicalDisk` aligns the requests. A `blk_size` that is not a power of two from 512 to 4096 refuses the disk (decision D12). The boot log shows `block 512` or `block 4096` per disk.
+
 ## Contracts
 
 - **Device order is disk order.** Disk 0 is `diska`, then `diskb`, ..., `diskz`, `diskaa` (`disk_name`). virtio-mmio nodes come first in devicetree order, then PCIe functions in bus, device, function order. Nothing depends on the order but `userspace/config/disk-mounts` (`//dev:diskb:1/` is `/home/user`) and the test machines, which attach the root disk first, then the home disk, then the ESP. The root is found by its label.
@@ -65,7 +67,6 @@ At initialisation the driver accepts feature bit 9, `VIRTIO_BLK_F_FLUSH` (virtio
 ## Limitations
 
 - Limitation: one request is in flight per disk (no request queue), and each is at most one 4 KiB bounce page.
-- Limitation: the logical block size is taken as 512 bytes; `blk_size` (decision D12) is not read yet (phase P7 brings D12 to every controller).
 - Limitation: only the first virtio-input device is driven, and it is assumed to be a keyboard (the event types are not queried).
 - Limitation: a devicetree `dma-coherent` property is looked for on the node itself, not on its parents.
 - Limitation: virtio-pci devices are reached by physical address; no IOMMU is programmed (`VIRTIO_F_ACCESS_PLATFORM` is not asked for), as in all of 1.1.
