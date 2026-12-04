@@ -10,8 +10,9 @@
 //   - the CPU interface: system registers ICC_*_EL1, not MMIO.
 //
 // Nothing about the machine is assumed. The distributor and the
-// redistributor regions come from the firmware (devicetree `arm,gic-v3`
-// `reg`); the PE's own redistributor is found by walking the regions and
+// redistributor regions come from the firmware (ACPI MADT GICD and GICR
+// structures or GICC `GICR Base Address` fields, or devicetree
+// `arm,gic-v3` `reg`); the PE's own redistributor is found by walking the regions and
 // matching GICR_TYPER.Affinity_Value against this PE's MPIDR affinity,
 // stopping at GICR_TYPER.Last; the number of SPIs is GICD_TYPER's; the
 // architecture revision is checked in GICD_PIDR2.
@@ -34,7 +35,7 @@
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::firmware::devicetree::machine::{Region, Trigger};
+use crate::firmware::description::{Region, Trigger};
 
 // GICD registers (IHI 0069, "The GIC Distributor register map").
 const GICD_CTLR: usize = 0x0000;
@@ -109,7 +110,9 @@ impl GicV3 {
     /// Find this PE's redistributor and check the architecture revision.
     /// `affinity` is this PE's MPIDR affinity packed as GICR_TYPER packs it
     /// (`arch::arm64::cpu::affinity`). `stride` is the devicetree's
-    /// `redistributor-stride`, if it has one.
+    /// `redistributor-stride`, if it has one. A region may hold one
+    /// redistributor (an ACPI GICC `GICR Base Address`) or many (a GICR
+    /// discovery range, a devicetree region): the walk is the same.
     ///
     /// # Safety
     /// The distributor and every redistributor region must be mapped at

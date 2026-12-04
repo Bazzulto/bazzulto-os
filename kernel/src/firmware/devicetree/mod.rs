@@ -3,3 +3,6 @@
 
 pub mod fdt;
 pub mod machine;
+
+// `machine.rs` reaches the shared value types as `super::description`.
+use super::description;

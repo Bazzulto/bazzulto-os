@@ -424,8 +424,10 @@ release: kernel-release disk disk2 $(MKFATIMG_BIN)
 #
 # The machine is QEMU `virt` with `acpi=off`: edk2 then hands the OS a
 # devicetree instead of ACPI tables, and the kernel reads the machine from
-# it (release 1.1 phase P2). ACPI discovery is phase P3; until then a boot
-# with ACPI is refused with a message. The three variables below select a
+# it (release 1.1 phase P2). Without `acpi=off` the kernel reads the ACPI
+# tables instead (phase P3), but QEMU then describes its virtio-mmio disks
+# only in AML, so the full suite stays on the devicetree until virtio-pci
+# (phase P6). The three variables below select a
 # configuration of the test matrix (`make test-matrix`); the defaults are
 # the reference configuration the full suite runs on.
 QEMU_MACHINE_OPTIONS ?= virt,acpi=off
@@ -500,8 +502,16 @@ test: check-hardware-boundary kernel disk disk2
 #   gicv3    gic-version=3: GICv3 redistributor discovery, affinity routing
 #   el2-gicv3-smp4  all three at once
 #   uart-only  no framebuffer device: the console is the PL011 only
+# and, booted from the ACPI tables (release 1.1 phase P3), the boot log
+# only (tests/run_qemu_boot_log.py): QEMU describes its virtio-mmio disks
+# only in AML, so under ACPI the kernel discovers the machine, brings up
+# the GIC, timer, console and PSCI, and then refuses for lack of a root
+# disk; the full suite moves to ACPI with virtio-pci in phase P6:
+#   acpi-gicv2           QEMU's default: GICv2 + v2m, PSCI over HVC
+#   acpi-gicv3           GICv3 + ITS, redistributors from MADT GICR structures
+#   acpi-el2-gicv3-smp4  kernel at EL2: EL2 timer from the GTDT, PSCI over SMC, four GICCs
 # One configuration alone: `make test-matrix-el2` (and so on).
-TEST_MATRIX := el2 smp4 gicv3 el2-gicv3-smp4 uart-only
+TEST_MATRIX := el2 smp4 gicv3 el2-gicv3-smp4 uart-only acpi-gicv2 acpi-gicv3 acpi-el2-gicv3-smp4
 
 .PHONY: test-matrix $(addprefix test-matrix-,$(TEST_MATRIX))
 test-matrix: $(addprefix test-matrix-,$(TEST_MATRIX))
@@ -516,12 +526,33 @@ test-matrix-el2-gicv3-smp4:
 	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4
 test-matrix-uart-only:
 	$(MAKE) test-boot-subset QEMU_SCREEN=
+test-matrix-acpi-gicv2:
+	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt \
+	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*: 1 CPU' 'GICv2: GICD .*1 MSI frame' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: hvc'"
+test-matrix-acpi-gicv3:
+	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,gic-version=3 \
+	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*kernel at EL1' 'GICv3: GICD .*from GICR structures.*1 ITS' 'using CNTV' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: hvc'"
+test-matrix-acpi-el2-gicv3-smp4:
+	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4 \
+	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*: 4 CPU.*kernel at EL2' 'GICv3: GICD' 'using CNTHP' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: smc'"
 
 # The boot subset on the configuration the QEMU_* variables select.
 .PHONY: test-boot-subset
 test-boot-subset: kernel disk disk2
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	CASE_PREFIX=boot: python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
+
+# The serial log of one boot on the configuration the QEMU_* variables
+# select: the configuration's BOOT_LOG_PATTERNS (the discovered machine),
+# then what every ACPI boot must show (the GIC up, PSCI answering, IRQs on,
+# the storage refusal), in that order.
+.PHONY: test-boot-log
+test-boot-log: kernel disk disk2
+	cp $(KERNEL_ELF) esp/bazzulto.elf
+	python3 tests/run_qemu_boot_log.py $(BOOT_LOG_PATTERNS) \
+	    'GIC: GICv' 'PSCI: version' 'Exceptions: vectors set, IRQs unmasked' \
+	    '\[storage\] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller' \
+	    -- $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 
 # Fail when kernel code hardcodes a QEMU virt address or an interrupt
 # number, or names a board module (release 1.1 P1, tightened in P2).

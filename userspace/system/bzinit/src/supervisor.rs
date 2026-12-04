@@ -14,7 +14,7 @@ use bazzulto_system::time::{DateTime, clock_gettime, ClockId};
 use bazzulto_io::stream::stderr;
 use crate::protocol::Command;
 use crate::service::{ServiceState, ServiceStatus, RestartStrategy};
-use crate::service_policy::{decide_after_exit, ExitDecision};
+use crate::service_policy::{decide_after_exit, exited_unavailable, ExitDecision};
 
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
@@ -147,6 +147,15 @@ fn handle_child_exit(
             service_state.status = ServiceStatus::Stopped;
             log_event(&service_state.definition.name, "stopped");
         }
+        return;
+    }
+    if exited_unavailable(exit_status) {
+        // The service says this machine cannot run it (see
+        // `service_policy::EXIT_UNAVAILABLE`): a restart would fail the
+        // same way, so it is down until `bzctl start`.
+        service_state.status = ServiceStatus::Failed;
+        service_state.restart_at = None;
+        log_event(&service_state.definition.name, "failed: unavailable on this machine (exit 69); not restarted");
         return;
     }
     schedule_restart_or_fail(service_state, now);

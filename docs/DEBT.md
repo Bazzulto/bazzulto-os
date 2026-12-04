@@ -3,7 +3,7 @@
 Solo lo pendiente. Lo implementado no se registra aquí; los documentos de
 `docs/debts/` son históricos y este archivo manda cuando se contradicen.
 
-**Actualizado:** 2026-12-01
+**Actualizado:** 2026-12-03
 
 ---
 
@@ -97,6 +97,33 @@ Quedan marcos grandes fuera de los caminos calientes: `btrfs_mount` (11,5 KiB)
 llama a `read_superblock` (9,7 KiB), así que `mount` de un Btrfs usa más de
 21 KiB de los 64 KiB; `sys_mq_receive` y `sys_mq_send` usan 3 y 2 KiB. Deberían
 pasar sus buffers al heap.
+
+### 1.9 Descubrimiento del hardware (release 1.1)
+
+La lista normativa está en `docs/specs/arm-platform-baseline.md`, "Current
+debt"; aquí, lo que queda de la fase P3 (ACPI, bz-i35.3):
+
+- No se interpreta AML (decisión D4): bajo ACPI, QEMU describe sus discos y
+  teclado virtio-mmio solo en el DSDT, así que el arranque ACPI se detiene
+  en `[storage] refused: ...` hasta virtio-pci (P6). La suite completa sigue
+  en `acpi=off` hasta entonces.
+- Bajo ACPI no se ejercitan, por falta de shell, la entrega continua del tick,
+  la interrupción de recepción de la UART ni PSCI `SYSTEM_OFF` /
+  `SYSTEM_RESET`: el caso de arranque comprueba `PSCI_VERSION` por el
+  conducto del FADT y que no haya INTID inesperados ni excepciones. Se
+  cubren cuando la suite pase a ACPI (P6).
+- Los redistribuidores GICv3 dados por el `GICR Base Address` de cada GICC
+  solo se prueban en el host (tabla derivada de `APIC.its_off`): QEMU usa
+  siempre estructuras GICR.
+- Una consola 16550 descrita por SPCR (tipos 0x00, 0x01, 0x12) solo se prueba
+  en el host; ninguna configuración de QEMU la tiene, y el driver solo
+  admite registros de 1 o 4 bytes (un SPCR con acceso de 2 bytes deja la
+  consola muda).
+- MCFG, IORT y PPTT no se leen todavía (P4, P5; la PPTT no hace falta con
+  una sola CPU). Las estructuras ITS y marco MSI del MADT se leen y se
+  muestran, pero nada las usa hasta P5.
+- No hay volcado de tablas ACPI de una máquina real (las de la Raspberry Pi 4
+  son plantillas del firmware): ver `tests/firmware/README.md`, "Wanted".
 
 ---
 

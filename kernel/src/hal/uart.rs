@@ -1,12 +1,13 @@
 // hal/uart.rs - The serial console: which UART, and where.
 //
 // The UART driver (`drivers/uart.rs`) knows no address and no type; this
-// passes it the console UART the firmware named (devicetree `/chosen`
-// `stdout-path`, EBBR Table 2.7). Without one, serial output is dropped
+// passes it the console UART the firmware named (the ACPI SPCR, BBR
+// DEN0044 §7.3.1.8, or the devicetree `/chosen` `stdout-path`, EBBR
+// Table 2.7). Without one, serial output is dropped
 // and the console is the framebuffer only.
 
 use crate::drivers::uart;
-use crate::firmware::devicetree::machine::UartKind;
+use crate::firmware::description::UartKind;
 
 /// Point the UART driver at the console UART, if the machine has one the
 /// kernel can drive.

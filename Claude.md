@@ -9,8 +9,10 @@ Kernel and native userspace are Rust; C programs run on a patched musl libc.
 QEMU `virt,acpi=off` → UEFI (`edk2-aarch64-code.fd`) → Limine (base
 revision 6) → `bazzulto.elf` (Rust kernel, entered at EL1, or EL2 with VHE)
 → `bzinit` (PID 1) → `bzdisplayd`, `permissiond`, `sh`. The kernel learns
-the machine from the devicetree Limine hands it; an ACPI boot is refused
-until 1.1 P3.
+the machine from the ACPI tables when Limine hands over an RSDP, otherwise
+from the devicetree (`firmware/acpi`, `firmware/devicetree`). The suite runs
+`acpi=off`: under ACPI QEMU describes its virtio-mmio disks only in AML, so
+the ACPI boot cases stop at the storage refusal until virtio-pci (1.1 P6).
 
 This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
 (`disk.img`, label `BAZZULTO`); `disk2.img` is mounted at `/home/user`.

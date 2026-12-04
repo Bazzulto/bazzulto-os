@@ -1129,6 +1129,9 @@ CASES = [
     ("boot: a file written is read back", "echo boot-subset > /home/user/boot-check; cat /home/user/boot-check; rm /home/user/boot-check", 0, ["boot-subset"], ()),
     ("boot: Ctrl-C stops a foreground command", "sleep 30", 130, [], ("interrupt",)),
     ("boot: the clock starts from the firmware's boot time", "date +%Y | grep -v '^1970$' > /dev/null && echo clock-set", 0, ["clock-set"], ()),
+    # Without a framebuffer bzdisplayd exits 69 (EX_UNAVAILABLE) and bzinit
+    # marks it failed instead of restarting it (uart-only configuration).
+    ("boot: bzdisplayd is never restarted", "grep -q \"bzdisplayd' restarting\" /data/logs/bazzulto.log || echo no-display-restart", 0, ["no-display-restart"], ()),
     ("boot: a reboot comes back to the shell", "printf 'reboot\\n' | su\necho back-after-reboot", 0, ["back-after-reboot"], ("reboot", "keys:system<ret>")),
     ("boot: power off", power_off_case, 0, [], ()),
 ]

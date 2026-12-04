@@ -15,7 +15,7 @@
 
 use core::ptr::{read_volatile, write_volatile};
 
-use crate::firmware::devicetree::machine::Trigger;
+use crate::firmware::description::Trigger;
 
 // ---------------------------------------------------------------------------
 // Interrupt IDs (INTID)

@@ -13,11 +13,14 @@ firmware handoff (`DEVICE_TREE_BLOB_REQUEST`, `MEMMAP_REQUEST`,
 `FRAMEBUFFER_REQUEST`), and at `kernel/src/hal/README.md`, the layer every
 discovered value must go through. The rules marked "owner decision" were taken on
 2026-12-01 and are recorded in [release 1.1](../releases/1.1.md). Implemented
-so far (release 1.1 phase P2, bz-i35.2): the devicetree path of section 1,
-Limine base revision 6 with EL1 and EL2 entry (section 2), the GIC, timer,
-console UART, PSCI and wall clock from the devicetree (sections 5, 6, 7, 9,
-10), virtio-mmio storage (section 11). Not implemented yet: ACPI (phase P3),
-PCIe and everything behind it (P4 to P9); [Current debt](#current-debt-against-this-baseline)
+so far (release 1.1 phases P2, bz-i35.2, and P3, bz-i35.3): both paths of
+section 1, ACPI first (RSDP, XSDT, FADT, MADT, GTDT and SPCR, section 13)
+and the devicetree without ACPI; Limine base revision 6 with EL1 and EL2
+entry (section 2); the GIC (GICv2, GICv3 with redistributors from MADT GICR
+or GICC structures), timer, console UART, PSCI and wall clock from either
+description (sections 3, 5, 6, 7, 9, 10); virtio-mmio storage on a
+devicetree (section 11). Not implemented yet: PCIe and everything behind it
+(P4 to P9), so under ACPI QEMU boots to the storage refusal; [Current debt](#current-debt-against-this-baseline)
 lists what still breaks a rule.
 
 ## Sources
@@ -121,7 +124,7 @@ flowchart TD
     dt --> hal
 ```
 
-`kernel_main` (`kernel/src/main.rs`) asks Limine for both responses; `platform::discover` (`kernel/src/platform/mod.rs`) takes this decision. The devicetree path is `kernel/src/firmware/devicetree/` (`Fdt::new` checks the header, `machine::describe` the nodes); until the ACPI parser exists (phase P3) the ACPI branch refuses with `[platform] refused: ACPI is read only from release 1.1 phase P3; boot with a devicetree, QEMU -machine virt,acpi=off (BBR DEN0044 §6.4.3)`.
+`kernel_main` (`kernel/src/main.rs`) asks Limine for both responses; `platform::discover` (`kernel/src/platform/mod.rs`) takes this decision. The ACPI path is `kernel/src/firmware/acpi/` (`tables::xsdt_address` checks the RSDP, `Xsdt::find` each table and its checksum, `machine::describe` the FADT, MADT, GTDT and SPCR); it reads a table only inside the ACPI regions of the Limine memory map. The devicetree path is `kernel/src/firmware/devicetree/` (`Fdt::new` checks the header, `machine::describe` the nodes). Both produce the values of `kernel/src/firmware/description.rs`, so nothing after discovery depends on the path.
 
 Rules:
 
@@ -573,12 +576,17 @@ value it needs is in a static table:
 | DBG2 | when serial debug is enabled (BBR §7.3.1.7) | ignored | debug UART (kept for the debugger) |
 | MCFG | when PCIe exists (BBR §7.3.1.9) | optional | ECAM regions |
 | IORT | recommended (BBR Appendix E; IORT DEN0049) | required only to use an ITS | RequesterID to DeviceID, DMA coherency |
-| PPTT | mandatory in BBR 2.2 (§7.3.1.10) | ignored in 1.1 | topology (P3) |
+| PPTT | mandatory in BBR 2.2 (§7.3.1.10) | ignored in 1.1 | topology (not needed while one PE runs) |
 | DSDT, SSDT | mandatory DSDT (BBR §7.3.1.4) | present but never interpreted | AML |
 
 Refusals: a missing mandatory table gives
 `[acpi] refused: no <SIG> table (BBR DEN0044 §7.3.1)`; a bad checksum gives
-`[acpi] refused: <SIG> checksum invalid (ACPI 6.6 §5.2)`. The kernel accepts
+`[acpi] refused: <SIG> checksum invalid (ACPI 6.6 §5.2)`; any other broken
+table (wrong signature, a `Length` or structure length outside the table, an
+RSDP before revision 2, a table address outside the firmware's ACPI memory,
+a FADT before 5.1, a GTDT before revision 2, two GICDs, a GICv3 without
+redistributors) gives `[acpi] refused: <SIG> <what> (<citation>)`. The full
+list is in `kernel/src/firmware/acpi/README.md`. The kernel accepts
 tables older than the ACPI 6.6 that BBR §7.3 asks for, as long as every field
 it reads exists in the table's revision, because QEMU `virt` produces a
 revision 6.3 FADT and a revision 2 SPCR.
@@ -623,8 +631,14 @@ and phase P2 (bz-i35.2) removed them: no address, INTID or frequency of a
 particular machine remains in `kernel/src/`, and `tools/check_hardware_boundary.py`
 now checks the whole kernel. What still breaks a rule:
 
-- ACPI is not read: a machine described by ACPI is refused (breaks section 1
-  rule 1; phase P3, bz-i35.3).
+- AML is not interpreted (decision D4), so under ACPI the devices QEMU
+  describes only in the DSDT (its virtio-mmio disks and keyboard) are not
+  found: an ACPI boot of QEMU reaches the console, prints the machine and
+  stops with the section 11 storage refusal until virtio-pci (phase P6).
+- Under ACPI, interrupt delivery after bring-up and PSCI `SYSTEM_OFF` /
+  `SYSTEM_RESET` are not exercised by a test (no shell yet); the GICC
+  `GICR Base Address` form of section 5 and a 16550 SPCR console are tested
+  on the host only.
 - DMA from virtio-mmio devices is assumed coherent; a node without
   `dma-coherent` is not given cache maintenance (breaks section 4; phase P6).
 - Logical block sizes other than 512 bytes are not read from virtio-blk

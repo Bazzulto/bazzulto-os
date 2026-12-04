@@ -20,3 +20,9 @@ path = "tests/kernel_pure.rs"
 [[test]]
 name = "devicetree"
 path = "tests/devicetree.rs"
+
+# The ACPI reader (kernel/src/firmware/acpi), run on every ACPI fixture in
+# tests/firmware/ and on broken copies of them.
+[[test]]
+name = "acpi"
+path = "tests/acpi.rs"

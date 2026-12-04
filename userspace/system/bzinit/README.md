@@ -54,7 +54,7 @@ user           = "user"
 | `name`, `binary` | required | A file without them is rejected. |
 | `arguments` | none | `["-c", "..."]`: `argv[1..]` of the binary. A service with arguments is started with `fork` + `exec` (see Contracts). |
 | `after` | none | Names of services that must be started first. Unknown names are ignored. |
-| `restart` | `never` | `always`: start it again after an exit, with the backoff below. Anything else: an exit leaves it `failed`. |
+| `restart` | `never` | `always`: start it again after an exit, with the backoff below. Anything else: an exit leaves it `failed`. An exit with status 69 always leaves it `failed` (see "Unavailable on this machine"). |
 | `restart_delay_max_seconds` | 60 | Longest wait between two restarts. The wait is 1 s, 2 s, 4 s, ... up to this. |
 | `restart_limit` | 5 | Quick exits in a row after which the service is `failed` (at least 1). |
 | `restart_window_seconds` | 10 | A run this long or shorter is a quick exit; a longer one resets the count. |
@@ -76,7 +76,7 @@ stateDiagram-v2
     [*] --> running: boot (autostart)
     [*] --> stopped: boot (autostart = false)
     running --> waiting: exit, restart = always, fewer than restart_limit quick exits
-    running --> failed: exit, restart_limit quick exits in a row (or restart = never)
+    running --> failed: exit, restart_limit quick exits in a row (or restart = never, or exit status 69)
     waiting --> running: restart_at reached
     running --> stopping: bzctl stop / restart (SIGTERM)
     stopping --> stopped: exit (SIGKILL after stop_timeout_seconds)
@@ -88,6 +88,8 @@ stateDiagram-v2
 ```
 
 `waiting` and `stopping` are the names `bzctl status` prints; the states are `ServiceStatus` in `src/service.rs`.
+
+**Unavailable on this machine.** A service that exits with status 69 (`EX_UNAVAILABLE` from BSD `<sysexits.h>`, `service_policy::EXIT_UNAVAILABLE`) says that this machine cannot run it, so a restart would fail the same way: `handle_child_exit` marks it `failed` at once, whatever `restart` says, and logs `failed: unavailable on this machine (exit 69); not restarted`. `bzctl start` still tries again. bzdisplayd uses it when the machine has no framebuffer, or one it cannot draw on (a UART-only machine, baseline §12); before, it was restarted five times, printing "no framebuffer" each time. A signal or any other status goes through the backoff below. The status is a property of the exit, not of the service file, so a service needs no key for it.
 
 **The backoff.** `src/service_policy.rs` `decide_after_exit` counts quick exits: an exit at most `restart_window_seconds` after the start adds one, a later exit resets the count to zero. The delay before the next start is `restart_delay_seconds`: 1 s for the first exit in a row, doubling for each further quick exit, capped at `restart_delay_max_seconds`. With the defaults, a service that dies at once is started again after 1, 2, 4 and 8 seconds, and its fifth quick exit makes it `failed`. `bzctl status` shows the count as RETRIES. A spawn that fails counts as a run of zero seconds. `bzctl start` and `bzctl restart` reset the count.
 

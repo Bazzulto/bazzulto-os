@@ -27,7 +27,7 @@ use core::cell::UnsafeCell;
 
 use crate::arch::arm64::gic::{self, InterruptPriority, INTID_SPURIOUS};
 use crate::drivers::uart;
-pub use crate::firmware::devicetree::machine::Interrupt;
+pub use crate::firmware::description::Interrupt;
 
 /// A handler takes the `argument` given at registration, so one function
 /// can serve several devices (virtio-blk passes its disk index).

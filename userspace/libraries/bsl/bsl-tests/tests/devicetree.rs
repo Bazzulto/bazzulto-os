@@ -6,8 +6,10 @@
 // Each expected value is the one tests/firmware/README.md and the fixture's
 // own source (`dtc -I dtb -O dts <file>`) state.
 
-// At the crate root, so `machine.rs`'s `super::fdt` finds `fdt` as it does
-// in the kernel.
+// At the crate root, so `machine.rs`'s `super::fdt` and
+// `super::description` resolve as they do in the kernel.
+#[path = "../../../../../kernel/src/firmware/description.rs"]
+mod description;
 #[path = "../../../../../kernel/src/firmware/devicetree/fdt.rs"]
 mod fdt;
 #[path = "../../../../../kernel/src/firmware/devicetree/machine.rs"]

@@ -7,6 +7,7 @@ It understands a small subset of ANSI escape sequences: cursor movement, erase (
 Text on the stderr pipe is red unless its program chose a color.
 It keeps a scrollback of the lines that left the top of the screen, shown with Shift-PgUp and Shift-PgDn.
 It is not a window system: there is no compositing and no client protocol.
+On a machine without a framebuffer, or with one in a format it cannot draw, it prints why and exits with status 69 (`EX_UNAVAILABLE`), which bzinit takes as final and does not restart (bzinit README, "Unavailable on this machine"); the console is then the UART alone.
 It does not read the keyboard: keys go to the kernel TTY, which echoes them into the stdout pipe, and passes bzdisplayd only the scrollback keys. What programs write to the terminal itself (`/dev/tty`: the password prompts of `su` and `passwd`) comes into the stdout pipe the same way, because bzdisplayd registers that pipe with the kernel at start.
 
 See [ARCHITECTURE.md](../../../ARCHITECTURE.md), [the boot walkthrough](../../../docs/explanation/walkthroughs/boot-to-shell.md), [the escape-sequence spec](../../../docs/specs/bzdisplayd-escapes.md) and [the glossary](../../../docs/glossary.md) (framebuffer, TTY, CSI, SGR, display pipe).

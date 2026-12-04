@@ -41,28 +41,9 @@
 // Like `fdt.rs`, this file uses only `core` so the host tests can build it.
 
 use super::fdt::{cell, read_cells, Fdt, Node};
-
-/// A physical register range.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Region {
-    pub base: u64,
-    pub size: u64,
-}
-
-/// How a GIC interrupt is signalled. The GIC programs only this; it has
-/// no polarity control (IHI 0048B §4.3.13, IHI 0069 §12.9.12 GICD_ICFGR).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trigger {
-    Edge,
-    Level,
-}
-
-/// An interrupt as the GIC sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Interrupt {
-    pub intid: u32,
-    pub trigger: Trigger,
-}
+// The values ACPI and the devicetree both produce (`firmware/description.rs`),
+// re-exported so callers of this reader find them here too.
+pub use super::description::{ConsoleUart, Interrupt, PsciConduit, Region, TimerInterrupts, Trigger, UartKind};
 
 /// The interrupt controller the devicetree describes.
 #[derive(Clone, Copy)]
@@ -94,35 +75,6 @@ impl<'a> RedistributorRegions<'a> {
     }
 }
 
-/// The two Generic Timer interrupts the kernel may use: the EL1 virtual
-/// timer (CNTV) when it runs at EL1, the EL2 physical timer (CNTHP) at EL2
-/// (baseline §6, owner decision D9).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TimerInterrupts {
-    pub virtual_el1: Option<Interrupt>,
-    pub physical_el2: Option<Interrupt>,
-}
-
-/// The register interface of the console UART.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UartKind {
-    /// `arm,pl011` or `arm,sbsa-uart` (the Arm Generic UART, a PL011
-    /// register subset; BSA DEN0094 Appendix B).
-    Pl011,
-    /// `ns16550a` or `ns16550`: register `n` is at `n << reg_shift`, accessed
-    /// `reg_io_width` bytes wide (binding `serial/8250.yaml`; defaults 0 and 1).
-    Ns16550 { reg_shift: u32, reg_io_width: u32 },
-}
-
-/// The console UART named by `/chosen` `stdout-path` (EBBR Table 2.7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConsoleUart {
-    pub kind: UartKind,
-    pub registers: Region,
-    /// `None`: the node has no usable interrupt; the UART is polled.
-    pub interrupt: Option<Interrupt>,
-}
-
 /// What `stdout-path` gave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Console<'a> {
@@ -130,14 +82,6 @@ pub enum Console<'a> {
     Uart(ConsoleUart),
     /// A node the kernel has no driver for; its first `compatible`.
     Unsupported(&'a str),
-}
-
-/// The instruction that reaches the PSCI firmware (binding `arm/psci.yaml`
-/// `method`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PsciConduit {
-    Hvc,
-    Smc,
 }
 
 /// Why a devicetree cannot boot the kernel. The kernel prints these with

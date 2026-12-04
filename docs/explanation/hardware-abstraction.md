@@ -33,27 +33,39 @@ sequenceDiagram
     participant L as Limine
     participant M as kernel_main
     participant P as platform::discover
+    participant A as firmware::acpi
     participant D as firmware::devicetree
     participant MI as memory_init
     participant I as platform::init
-    L->>M: DEVICE_TREE_BLOB_REQUEST and RSDP_REQUEST responses
-    M->>P: ACPI present?, DTB address
-    P->>D: Fdt::from_address, describe(boot CPU affinity)
-    D-->>P: MachineDescription (CPUs, GIC, timer, UART, PSCI, RTC, virtio) or a refusal
+    L->>M: RSDP_REQUEST, DEVICE_TREE_BLOB_REQUEST and MEMMAP_REQUEST responses
+    M->>P: RSDP?, DTB address?, memory map
+    alt RSDP
+        P->>A: describe(map, RSDP, boot CPU affinity)
+        A-->>P: MachineDescription (CPUs, GIC, timer, UART, PSCI) or a refusal
+    else DTB only
+        P->>D: Fdt::from_address, describe(boot CPU affinity)
+        D-->>P: MachineDescription (CPUs, GIC, timer, UART, PSCI, RTC, virtio) or a refusal
+    end
     M->>MI: map every region for_each_device_region names
     M->>I: GIC, timer, PSCI version, clock, UART interrupt, virtio devices, vectors
 ```
 
-### Step 1: Limine hands over a devicetree
+### Step 1: Limine hands over ACPI tables or a devicetree
 
 Where: `kernel/src/main.rs` `DEVICE_TREE_BLOB_REQUEST`, `RSDP_REQUEST`; types in `kernel/src/limine/mod.rs`.
 
 A devicetree is a data structure that firmware gives the OS to describe the machine: one node per device, each with a `compatible` string (what it is, for example `arm,pl011`), a `reg` property (where its registers are) and `interrupts`.
 The binary form is the flattened devicetree, or DTB (Devicetree Specification v0.4 §5).
 Arm EBBR §2.4 makes the firmware pass either ACPI tables or a devicetree, never both; QEMU `virt` with `acpi=off` gives a devicetree, edk2 passes it on, and Limine answers the kernel's request with its address.
-An RSDP response means ACPI: the kernel refuses that machine until phase P3 adds the ACPI reader ([baseline §1](../specs/arm-platform-baseline.md#1-discovery-where-every-value-comes-from)).
+An RSDP response means ACPI, which wins over a devicetree ([baseline §1](../specs/arm-platform-baseline.md#1-discovery-where-every-value-comes-from)): QEMU `virt` without `acpi=off` gives ACPI tables, as servers and PCs do (the SBBR recipe).
 
-### Step 2: the devicetree reader describes the machine
+### Step 2a: the ACPI reader describes the machine
+
+Where: `kernel/src/firmware/acpi/` (`tables.rs` `xsdt_address`, `Xsdt::find`; `machine.rs` `describe`; one file per table).
+
+The RSDP leads to the XSDT, the list of every table. `describe` checks each table it reads against its checksum and takes from the FADT whether PSCI exists and its conduit, from the MADT the CPUs (GICC structures), the GIC version and distributor (GICD) and the GICv3 redistributors (GICR, or each GICC's redistributor address), from the GTDT the timer interrupts, and from the optional SPCR the console UART. AML (the DSDT and SSDTs) is never interpreted, so a device described only there, like QEMU's virtio-mmio disks, is not found. Like the devicetree reader, it allocates nothing and uses only `core`; it reads memory only through a `map` callback, which in the kernel accepts only the ACPI regions of the memory map, so it is tested on the host against every ACPI table in `tests/firmware/`. Both readers produce the values of `kernel/src/firmware/description.rs`, kept by the platform layer as one `Machine`.
+
+### Step 2b: the devicetree reader describes the machine
 
 Where: `kernel/src/firmware/devicetree/fdt.rs` (`Fdt`, `Node`) and `machine.rs` (`describe`, `MachineDescription`).
 
@@ -73,10 +85,10 @@ Limine base revision 6 maps only RAM-like regions in the HHDM, so the kernel map
 Where: `kernel/src/platform/mod.rs` `init`.
 
 `gic::init` starts the described GIC: a GICv2 at its distributor and CPU interface, or a GICv3 whose redistributor for the boot CPU is found by affinity.
-The timer interrupt the devicetree gives is registered and enabled; `timer::init` uses the EL1 virtual timer at EL1 and the EL2 physical timer at EL2.
+The timer interrupt the firmware gives is registered and enabled; `timer::init` uses the EL1 virtual timer at EL1 and the EL2 physical timer at EL2.
 `psci::version` is the first PSCI call, through the described conduit.
 The boot time comes from Limine's "Date at Boot", else a described PL031, else the epoch.
-The console UART's receive interrupt is registered when it has one, and every `virtio,mmio` window is probed (`drivers::virtio::register`); the disk and keyboard drivers start later, when `kernel_main` calls `hal::disk::init` and `hal::keyboard::init`.
+The console UART's receive interrupt is registered when it has one, and every `virtio,mmio` window of a devicetree is probed (`drivers::virtio::register`); the disk and keyboard drivers start later, when `kernel_main` calls `hal::disk::init` and `hal::keyboard::init`.
 `exceptions_init` installs the vector table and unmasks interrupts.
 
 From then on, `hal::irq::dispatch` routes each interrupt through a table indexed by INTID; every INTID in it came from the devicetree.
