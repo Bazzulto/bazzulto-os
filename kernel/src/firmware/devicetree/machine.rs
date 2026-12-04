@@ -19,6 +19,7 @@
 //     D --> U["/chosen stdout-path: PL011 or 16550"]
 //     D --> P["/psci: hvc or smc"]
 //     D --> R["arm,pl031 (optional)"]
+//     D --> E["pci-host-ecam-generic (optional): reg, bus-range, ranges"]
 //     G --> I["interrupts: interrupt-parent, interrupt-map"]
 //     U --> I
 //     T --> I
@@ -43,7 +44,9 @@
 use super::fdt::{cell, read_cells, Fdt, Node};
 // The values ACPI and the devicetree both produce (`firmware/description.rs`),
 // re-exported so callers of this reader find them here too.
-pub use super::description::{ConsoleUart, Interrupt, PsciConduit, Region, TimerInterrupts, Trigger, UartKind};
+pub use super::description::{
+    ConsoleUart, EcamWindow, Interrupt, PciRange, PciSpace, PsciConduit, Region, TimerInterrupts, Trigger, UartKind,
+};
 
 /// The interrupt controller the devicetree describes.
 #[derive(Clone, Copy)]
@@ -183,6 +186,10 @@ pub fn regions<'a>(node: Node<'a>) -> impl Iterator<Item = Result<Region, ()>> +
         let base = translate(parent.ok_or(())?, address).ok_or(())?;
         Ok(Region { base, size })
     })
+}
+
+fn parent_address_cells(node: Node) -> u32 {
+    node.parent().map(address_cells).unwrap_or(2)
 }
 
 fn first_region(node: Node) -> Option<Region> {
@@ -334,6 +341,77 @@ fn named_interrupt(gic: Node, node: Node, name: &str, position: usize) -> Option
 }
 
 // ---------------------------------------------------------------------------
+// PCIe host bridges
+// ---------------------------------------------------------------------------
+
+/// Linux binding `pci/host-generic-pci.yaml`: a host bridge whose
+/// configuration space is ECAM. (`pci-host-cam-generic` is the older CAM
+/// layout, with 256 bytes per function, and other controllers use their
+/// own layouts: neither is read.)
+const ECAM_HOST_COMPATIBLE: &str = "pci-host-ecam-generic";
+
+const PCI_BUS_COUNT: u64 = 256;
+
+fn ecam_hosts<'a>(tree: Fdt<'a>) -> impl Iterator<Item = Node<'a>> + 'a {
+    tree.nodes().filter(|node| node.is_enabled() && node.is_compatible(ECAM_HOST_COMPATIBLE))
+}
+
+/// The ECAM window of host bridge `node`, the `index`-th in the tree.
+///
+/// - `reg`: the ECAM region, whose first byte is the configuration space of
+///   the first bus of `bus-range` (binding `host-generic-pci.yaml`);
+/// - `bus-range`: `<first last>`, default `<0 255>` (binding
+///   `pci/pci-bus-common.yaml`, PCI bus binding §2.1);
+/// - `linux,pci-domain`: the segment number; without it the bridges are
+///   numbered in tree order (binding `pci-host-bridge.yaml`).
+fn ecam_window(node: Node, index: usize) -> Result<EcamWindow, Refusal> {
+    let malformed = Refusal::Devicetree("pci-host-ecam-generic reg, bus-range or linux,pci-domain missing or malformed (binding pci/host-generic-pci.yaml)");
+    let (first, last) = match node.property("bus-range") {
+        Some(range) => (cell(range, 0).ok_or(malformed)?, cell(range, 1).ok_or(malformed)?),
+        None => (0, 255),
+    };
+    let segment = match node.property("linux,pci-domain") {
+        Some(_) => node.property_u32("linux,pci-domain").ok_or(malformed)?,
+        None => index as u32,
+    };
+    let region = first_region(node).ok_or(malformed)?;
+    if last < first || last as u64 >= PCI_BUS_COUNT || segment > u16::MAX as u32 {
+        return Err(malformed);
+    }
+    let window = EcamWindow { segment: segment as u16, first_bus: first as u8, last_bus: last as u8, base: region.base };
+    if region.size < window.region().size || region.base.checked_add(region.size).is_none() {
+        return Err(Refusal::Devicetree("pci-host-ecam-generic reg smaller than its bus-range needs, 1 MiB per bus (PCIe Base §7.2.2)"));
+    }
+    Ok(window)
+}
+
+/// The host bridge windows of `node` (`ranges`, PCI bus binding §2.2.1):
+/// entries of `<phys.hi phys.mid phys.lo> <CPU address> <size>`, where the
+/// CPU address takes the parent's `#address-cells` and the size the node's
+/// `#size-cells`. `phys.hi` bits [25:24] say the space (0 configuration,
+/// 1 I/O, 2 32-bit memory, 3 64-bit memory); bit 30 prefetchable, unused
+/// here. Configuration space entries are skipped.
+fn pci_ranges<'a>(node: Node<'a>, segment: u16) -> impl Iterator<Item = PciRange> + 'a {
+    const PCI_ADDRESS_CELLS: u32 = 3;
+    let parent = node.parent();
+    let parent_cells = parent_address_cells(node);
+    let length_cells = size_cells(node);
+    let entry_bytes = ((PCI_ADDRESS_CELLS + parent_cells + length_cells) * 4) as usize;
+    node.property("ranges").unwrap_or(&[]).chunks_exact(entry_bytes).filter_map(move |entry| {
+        let space = match (cell(entry, 0)? >> 24) & 3 {
+            1 => PciSpace::Io,
+            2 => PciSpace::Memory32,
+            3 => PciSpace::Memory64,
+            _ => return None,
+        };
+        let pci_address = read_cells(&entry[4..], 2)?;
+        let cpu_address = translate(parent?, read_cells(&entry[12..], parent_cells)?)?;
+        let size = read_cells(&entry[((PCI_ADDRESS_CELLS + parent_cells) * 4) as usize..], length_cells)?;
+        Some(PciRange { segment, space, pci_address, cpu_address, size })
+    })
+}
+
+// ---------------------------------------------------------------------------
 // The description
 // ---------------------------------------------------------------------------
 
@@ -432,6 +510,22 @@ pub fn describe(tree: Fdt, boot_cpu_affinity: u32) -> Result<MachineDescription,
         .find(|node| node.is_enabled() && node.is_compatible("arm,pl031"))
         .and_then(first_region);
 
+    // PCIe host bridges: refuse a description that contradicts itself
+    // instead of walking configuration space at a wrong address.
+    for (index, node) in ecam_hosts(tree).enumerate() {
+        let window = ecam_window(node, index)?;
+        if ecam_hosts(tree).take(index).enumerate().any(|(earlier, other)| {
+            ecam_window(other, earlier).is_ok_and(|other| other.conflicts_with(&window))
+        }) {
+            return Err(Refusal::Devicetree("two pci-host-ecam-generic nodes share a segment's buses or ECAM memory (binding pci/host-generic-pci.yaml)"));
+        }
+        let ranges = node.property("ranges").map_or(0, |ranges| ranges.len());
+        let entry_bytes = ((3 + parent_address_cells(node) + size_cells(node)) * 4) as usize;
+        if ranges % entry_bytes != 0 {
+            return Err(Refusal::Devicetree("pci-host-ecam-generic ranges malformed (PCI bus binding §2.2.1)"));
+        }
+    }
+
     Ok(MachineDescription {
         tree,
         cpu_count,
@@ -464,6 +558,19 @@ fn describe_console<'a>(gic: Node<'a>, node: Node<'a>) -> Console<'a> {
 }
 
 impl<'a> MachineDescription<'a> {
+    /// Every ECAM window, in devicetree order; `describe` checked them.
+    pub fn ecam_windows(&self) -> impl Iterator<Item = EcamWindow> + 'a {
+        ecam_hosts(self.tree).enumerate().filter_map(|(index, node)| ecam_window(node, index).ok())
+    }
+
+    /// Every host bridge window of every ECAM host.
+    pub fn pci_ranges(&self) -> impl Iterator<Item = PciRange> + 'a {
+        ecam_hosts(self.tree)
+            .enumerate()
+            .filter_map(|(index, node)| Some(pci_ranges(node, ecam_window(node, index).ok()?.segment)))
+            .flatten()
+    }
+
     /// Every enabled `virtio,mmio` node, in devicetree order.
     pub fn virtio_mmio_nodes(&self) -> impl Iterator<Item = VirtioMmioNode> + 'a {
         let gic = self.gic_node;
@@ -495,5 +602,6 @@ impl<'a> MachineDescription<'a> {
             visit(rtc);
         }
         self.virtio_mmio_nodes().for_each(|node| visit(node.registers));
+        self.ecam_windows().for_each(|window| visit(window.region()));
     }
 }

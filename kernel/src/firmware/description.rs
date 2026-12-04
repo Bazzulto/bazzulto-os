@@ -70,3 +70,64 @@ pub enum PsciConduit {
     Hvc,
     Smc,
 }
+
+/// One ECAM window: the memory-mapped configuration space of the buses
+/// `first_bus..=last_bus` of PCI segment `segment`.
+///
+/// ECAM gives every function 4 KiB of configuration space at
+/// `base + (bus - first_bus) << 20 | device << 15 | function << 12`
+/// (PCIe Base §7.2.2, "PCI Express Enhanced Configuration Access
+/// Mechanism"), so a bus takes 1 MiB. `base` is where `first_bus` starts:
+/// the devicetree's `reg` is already that address, and the MCFG's base
+/// address is the one of bus 0, so the MCFG reader adds `first_bus << 20`
+/// (the reading Linux gives both, `drivers/acpi/pci_mcfg.c` and
+/// `drivers/pci/ecam.c`; the MCFG text itself, PCI Firmware Specification
+/// 3.3 §4.1.2, only says "base address").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EcamWindow {
+    pub segment: u16,
+    pub first_bus: u8,
+    pub last_bus: u8,
+    pub base: u64,
+}
+
+/// Configuration space of one bus: 32 devices x 8 functions x 4 KiB.
+pub const ECAM_BYTES_PER_BUS: u64 = 1 << 20;
+
+impl EcamWindow {
+    /// The physical range the window occupies.
+    pub fn region(&self) -> Region {
+        Region { base: self.base, size: (self.last_bus as u64 - self.first_bus as u64 + 1) * ECAM_BYTES_PER_BUS }
+    }
+
+    /// True when the two windows describe the same buses of a segment or
+    /// the same physical memory: the firmware then contradicts itself.
+    pub fn conflicts_with(&self, other: &EcamWindow) -> bool {
+        let (mine, theirs) = (self.region(), other.region());
+        let buses_overlap = self.segment == other.segment && self.first_bus <= other.last_bus && other.first_bus <= self.last_bus;
+        let memory_overlaps = mine.base < theirs.base.saturating_add(theirs.size) && theirs.base < mine.base.saturating_add(mine.size);
+        buses_overlap || memory_overlaps
+    }
+}
+
+/// Which PCI address space a host bridge window forwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PciSpace {
+    Io,
+    Memory32,
+    Memory64,
+}
+
+/// A host bridge window: PCI bus addresses `pci_address..+size` of
+/// `space` are the CPU physical addresses `cpu_address..`. Only the
+/// devicetree describes them (`ranges`); ACPI keeps them in the root
+/// bridge's `_CRS`, which is AML (decision D4), so under ACPI there are
+/// none and BAR values are taken as CPU addresses (baseline §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciRange {
+    pub segment: u16,
+    pub space: PciSpace,
+    pub pci_address: u64,
+    pub cpu_address: u64,
+    pub size: u64,
+}

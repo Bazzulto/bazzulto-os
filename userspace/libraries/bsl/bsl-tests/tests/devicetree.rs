@@ -15,6 +15,7 @@ mod fdt;
 #[path = "../../../../../kernel/src/firmware/devicetree/machine.rs"]
 mod machine;
 
+use description::{EcamWindow, PciRange, PciSpace};
 use fdt::{Fdt, FdtError};
 use machine::{
     describe, Console, ConsoleUart, Interrupt, InterruptController, MachineDescription, PsciConduit, Refusal,
@@ -175,8 +176,8 @@ fn device_regions_cover_every_device() {
     let description = machine(&blob);
     let mut regions = Vec::new();
     description.for_each_device_region(|region| regions.push(region));
-    // Distributor, CPU interface, UART, RTC, 32 virtio-mmio slots.
-    assert_eq!(regions.len(), 36);
+    // Distributor, CPU interface, UART, RTC, 32 virtio-mmio slots, the ECAM window.
+    assert_eq!(regions.len(), 37);
     assert!(regions.contains(&Region { base: 0x0900_0000, size: 0x1000 }));
 }
 
@@ -249,4 +250,117 @@ fn a_tree_without_a_gic_is_refused() {
     renamed[position..position + 3].copy_from_slice(b"xxx");
     let tree = Fdt::new(&renamed).unwrap();
     assert_eq!(describe(tree, 0).err(), Some(Refusal::NoGic));
+}
+
+// ---------------------------------------------------------------------------
+// PCIe host bridges (release 1.1 phase P4)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn qemu_virt_pcie_window_and_ranges() {
+    for name in ["virt-gicv2", "virt-gicv3", "virt-gicv3-its", "virt-gicv3-its-smp4", "virt-el2-gicv3-smp2"] {
+        let blob = fixture(&format!("qemu-virt/dtb/{name}.dtb"));
+        let description = machine(&blob);
+        // `reg` is 0x4010000000 + 256 MiB, `bus-range` 0-255, `linux,pci-domain` 0.
+        assert_eq!(
+            description.ecam_windows().collect::<Vec<_>>(),
+            vec![EcamWindow { segment: 0, first_bus: 0, last_bus: 255, base: 0x40_1000_0000 }],
+            "{name}"
+        );
+        let range = |space, pci_address, cpu_address, size| PciRange { segment: 0, space, pci_address, cpu_address, size };
+        assert_eq!(
+            description.pci_ranges().collect::<Vec<_>>(),
+            vec![
+                range(PciSpace::Io, 0, 0x3eff_0000, 0x1_0000),
+                range(PciSpace::Memory32, 0x1000_0000, 0x1000_0000, 0x2eff_0000),
+                range(PciSpace::Memory64, 0x80_0000_0000, 0x80_0000_0000, 0x80_0000_0000),
+            ],
+            "{name}"
+        );
+        let mut regions = Vec::new();
+        description.for_each_device_region(|region| regions.push(region));
+        assert!(regions.contains(&Region { base: 0x40_1000_0000, size: 0x1000_0000 }), "{name}");
+    }
+}
+
+#[test]
+fn fvp_pcie_has_one_memory_window_and_no_io() {
+    let blob = fixture("arm-fvp-base-revc/dtb/fvp-base-revc.dtb");
+    let description = machine(&blob);
+    assert_eq!(
+        description.ecam_windows().collect::<Vec<_>>(),
+        vec![EcamWindow { segment: 0, first_bus: 0, last_bus: 255, base: 0x4000_0000 }]
+    );
+    // No `linux,pci-domain`: the first host is segment 0.
+    assert_eq!(
+        description.pci_ranges().collect::<Vec<_>>(),
+        vec![PciRange { segment: 0, space: PciSpace::Memory32, pci_address: 0x5000_0000, cpu_address: 0x5000_0000, size: 0x1000_0000 }]
+    );
+}
+
+#[test]
+fn a_board_without_an_ecam_host_has_no_pcie() {
+    // The Raspberry Pi 4's PCIe node is `brcm,bcm2711-pcie`, not ECAM.
+    let blob = fixture("raspberry-pi-4/dtb/bcm2711-rpi-4-b.dtb");
+    let description = machine(&blob);
+    assert_eq!(description.ecam_windows().count(), 0);
+    assert_eq!(description.pci_ranges().count(), 0);
+}
+
+/// Replace the value of property `name` of the first node whose name starts
+/// with `node_prefix`, keeping its length (the blob is patched in place).
+fn patch_property(blob: &mut [u8], node_prefix: &str, name: &str, value: &[u32]) {
+    let be = |bytes: &[u8], at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let (structure, strings) = (be(blob, 8), be(blob, 12));
+    let mut position = structure;
+    let mut node = String::new();
+    loop {
+        match be(blob, position) {
+            1 => {
+                let end = blob[position + 4..].iter().position(|&byte| byte == 0).unwrap();
+                node = String::from_utf8(blob[position + 4..position + 4 + end].to_vec()).unwrap();
+                position += (4 + end + 1 + 3) & !3;
+            }
+            2 | 4 => position += 4,
+            3 => {
+                let (length, name_offset) = (be(blob, position + 4), be(blob, position + 8));
+                let name_start = strings + name_offset;
+                let found = &blob[name_start..name_start + blob[name_start..].iter().position(|&byte| byte == 0).unwrap()];
+                if node.starts_with(node_prefix) && found == name.as_bytes() {
+                    assert_eq!(length, value.len() * 4, "{name} has another length");
+                    for (index, cell) in value.iter().enumerate() {
+                        blob[position + 12 + index * 4..position + 16 + index * 4].copy_from_slice(&cell.to_be_bytes());
+                    }
+                    return;
+                }
+                position += 12 + ((length + 3) & !3);
+            }
+            _ => panic!("{node_prefix}: no property {name}"),
+        }
+    }
+}
+
+fn refused_pcie(edit: impl Fn(&mut Vec<u8>)) -> Refusal {
+    let mut blob = fixture("qemu-virt/dtb/virt-gicv2.dtb");
+    edit(&mut blob);
+    describe(Fdt::new(&blob).unwrap(), 0).err().expect("a refused devicetree")
+}
+
+#[test]
+fn a_contradictory_pcie_node_is_refused() {
+    let is_pcie_refusal = |refusal: Refusal| matches!(refusal, Refusal::Devicetree(what) if what.contains("pci-host-ecam-generic"));
+    // bus-range with the last bus below the first, and past bus 255.
+    assert!(is_pcie_refusal(refused_pcie(|blob| patch_property(blob, "pcie@", "bus-range", &[9, 8]))));
+    assert!(is_pcie_refusal(refused_pcie(|blob| patch_property(blob, "pcie@", "bus-range", &[0, 256]))));
+    // reg too small for 256 buses (1 MiB each): 1 MiB.
+    assert!(is_pcie_refusal(refused_pcie(|blob| patch_property(blob, "pcie@", "reg", &[0x40, 0x1000_0000, 0, 0x10_0000]))));
+    // reg that wraps the address space.
+    assert!(is_pcie_refusal(refused_pcie(|blob| patch_property(blob, "pcie@", "reg", &[u32::MAX, u32::MAX - 0xFFF, 0, 0x1000_0000]))));
+    // A segment that does not fit 16 bits.
+    assert!(is_pcie_refusal(refused_pcie(|blob| patch_property(blob, "pcie@", "linux,pci-domain", &[0x1_0001]))));
+    // With 16 buses, 16 MiB of reg is enough and the node is accepted.
+    let mut blob = fixture("qemu-virt/dtb/virt-gicv2.dtb");
+    patch_property(&mut blob, "pcie@", "bus-range", &[0, 15]);
+    let description = machine(&blob);
+    assert_eq!(description.ecam_windows().next().unwrap().last_bus, 15);
 }

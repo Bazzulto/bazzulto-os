@@ -12,17 +12,20 @@
 //     X --> M["APIC: GICC -> CPUs, boot CPU listed; GICD -> version, base; GICR or GICC -> redistributors"]
 //     X --> G["GTDT: Virtual EL1 and EL2 timer GSIVs and flags"]
 //     X --> S["SPCR (optional): console UART"]
+//     X --> P["MCFG (optional): ECAM windows"]
 // ```
 //
 // FADT, MADT and GTDT are mandatory (BBR DEN0044 §7.3.1.3, §7.3.1.5,
 // §7.3.1.6) and checked against their checksums; SPCR is optional (BBR
-// §7.3.1.8). No AML is read (decision D4): the DSDT's devices, among them
-// QEMU's virtio-mmio disks, are invisible on this path.
+// §7.3.1.8); MCFG is required only when the machine has PCIe (BBR §7.3.1.9),
+// so its absence means no PCIe. No AML is read (decision D4): the DSDT's
+// devices, among them QEMU's virtio-mmio disks, are invisible on this path.
 
 use super::description::{PsciConduit, Region, TimerInterrupts};
 use super::fadt;
 use super::gtdt;
 use super::madt::{Madt, Redistributors};
+use super::mcfg::Mcfg;
 use super::spcr::{self, Console};
 use super::tables::{xsdt_address, Refusal, Xsdt};
 
@@ -63,6 +66,8 @@ pub struct MachineDescription<'a> {
     pub madt: Madt<'a>,
     pub timer: TimerInterrupts,
     pub console: Console,
+    /// The ECAM windows; `None` without an MCFG (no PCIe).
+    pub pcie: Option<Mcfg<'a>>,
     pub psci: Option<PsciConduit>,
 }
 
@@ -84,6 +89,11 @@ pub fn describe<'a>(
     let console = match xsdt.find(&map, "SPCR")? {
         Some(table) => spcr::parse(table),
         None => Console::None,
+    };
+
+    let pcie = match xsdt.find(&map, "MCFG")? {
+        Some(table) => Some(Mcfg::new(table)?),
+        None => None,
     };
 
     // CPUs: every enabled GICC; the boot PE must be one of them (BBR §5).
@@ -128,6 +138,7 @@ pub fn describe<'a>(
         madt,
         timer,
         console,
+        pcie,
         psci: fadt.psci,
     })
 }
@@ -149,6 +160,9 @@ impl<'a> MachineDescription<'a> {
         }
         if let Console::Uart(uart) = self.console {
             visit(uart.registers);
+        }
+        if let Some(mcfg) = self.pcie {
+            mcfg.windows().for_each(|window| visit(window.region()));
         }
     }
 }
