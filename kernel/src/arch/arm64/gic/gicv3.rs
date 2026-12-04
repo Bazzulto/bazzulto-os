@@ -28,6 +28,12 @@
 //     R["this PE's GICR SGI frame: PPIs 16-31, IGROUPR0, ICFGR1, ISENABLER0"] --> C
 // ```
 //
+// LPIs (message-signalled interrupts through an ITS, `its.rs`) need two
+// more things from the redistributor: the LPI configuration table
+// (GICR_PROPBASER, one byte per LPI: enable bit and priority) and the pending
+// table (GICR_PENDBASER). `enable_lpis` gives them to this PE's
+// redistributor and switches LPIs on (GICR_CTLR.EnableLPIs).
+//
 // At EL2 (VHE) the kernel's own system register interface is enabled by
 // ICC_SRE_EL2; the ICC_*_EL1 registers it then uses are the same ones
 // (they are not redirected by HCR_EL2.E2H).
@@ -47,6 +53,10 @@ const GICD_IPRIORITYR: usize = 0x0400;
 const GICD_ICFGR: usize = 0x0C00;
 const GICD_IROUTER: usize = 0x6000;
 const GICD_PIDR2: usize = 0xFFE8;
+/// GICD_TYPER bit 17 LPIS: the GIC supports LPIs. Bits [23:19] IDbits: the
+/// number of INTID bits the GIC supports, minus one.
+const GICD_TYPER_LPIS: u32 = 1 << 17;
+const GICD_TYPER_ID_BITS_SHIFT: u32 = 19;
 
 /// GICD_CTLR bit 31, RWP: a write to GICD_CTLR or GICD_ICENABLER is still
 /// taking effect.
@@ -61,6 +71,30 @@ const GICD_CTLR_ARE_AND_GROUP1: u32 = (1 << 4) | (1 << 1) | (1 << 0);
 const GICR_CTLR: usize = 0x0000;
 const GICR_TYPER: usize = 0x0008;
 const GICR_WAKER: usize = 0x0014;
+const GICR_PROPBASER: usize = 0x0070;
+const GICR_PENDBASER: usize = 0x0078;
+/// GICR_CTLR bit 0 EnableLPIs: the redistributor forwards LPIs.
+const GICR_CTLR_ENABLE_LPIS: u32 = 1 << 0;
+/// GICR_TYPER bit 0 PLPIS: physical LPIs are supported. Bits [23:8]
+/// Processor_Number: the number an ITS without PTA names this PE by.
+const GICR_TYPER_PLPIS: u64 = 1 << 0;
+const GICR_TYPER_PROCESSOR_NUMBER_SHIFT: u32 = 8;
+/// GICR_PROPBASER / GICR_PENDBASER fields (IHI 0069): InnerCache [9:7],
+/// Shareability [11:10], OuterCache [58:56], the property table's
+/// IDbits [4:0], the pending table's PTZ (pending table is zero) bit 62.
+/// Cacheability 0b111 is Normal write-back read- and write-allocate;
+/// shareability 0b01 is Inner Shareable.
+const GICR_BASER_INNER_CACHE_SHIFT: u32 = 7;
+const GICR_BASER_SHAREABILITY_SHIFT: u32 = 10;
+const GICR_BASER_OUTER_CACHE_SHIFT: u32 = 56;
+const GICR_BASER_CACHE_WRITE_BACK: u64 = 0b111;
+const GICR_BASER_INNER_SHAREABLE: u64 = 0b01;
+const GICR_BASER_SHAREABILITY_MASK: u64 = 0b11 << GICR_BASER_SHAREABILITY_SHIFT;
+const GICR_PENDBASER_PTZ: u64 = 1 << 62;
+/// A table base address is bits [51:12] (property) or [51:16] (pending);
+/// the tables are page-aligned and below 2^48 here.
+const GICR_PROPBASER_ADDRESS_MASK: u64 = 0xF_FFFF_FFFF_F000;
+const GICR_PENDBASER_ADDRESS_MASK: u64 = 0xF_FFFF_FFFF_0000;
 /// GICR_CTLR bit 3, RWP: a write to GICR_ICENABLER0 is still taking effect.
 const GICR_CTLR_RWP: u32 = 1 << 3;
 /// GICR_TYPER bit 4, Last: the last redistributor of its region.
@@ -104,6 +138,16 @@ pub struct GicV3 {
     gicr: usize,
     /// GICD_IROUTER value that routes an SPI to this PE.
     route_to_this_pe: u64,
+    hhdm_offset: u64,
+}
+
+/// How an ITS names this PE's redistributor in `MAPC` and `SYNC`
+/// (IHI 0069, ITS command encodings): by the redistributor's physical
+/// address when GITS_TYPER.PTA is 1, else by processor number.
+#[derive(Clone, Copy)]
+pub struct RedistributorTarget {
+    pub physical_base: u64,
+    pub processor_number: u32,
 }
 
 impl GicV3 {
@@ -138,7 +182,7 @@ impl GicV3 {
                     // GICD_IROUTER: Aff3 in bits [39:32], Aff2:Aff1:Aff0 in
                     // [23:0], bit 31 (IRM) 0 = route to exactly this PE.
                     let route_to_this_pe = (((affinity >> 24) as u64) << 32) | (affinity & 0x00FF_FFFF) as u64;
-                    return Ok(GicV3 { gicd, gicr: (frame + hhdm_offset) as usize, route_to_this_pe });
+                    return Ok(GicV3 { gicd, gicr: (frame + hhdm_offset) as usize, route_to_this_pe, hhdm_offset });
                 }
                 if typer & GICR_TYPER_LAST != 0 {
                     break;
@@ -258,6 +302,68 @@ impl GicV3 {
     /// After `acknowledge` returned a non-spurious `intid`.
     pub unsafe fn end_of_interrupt(&self, intid: u32) {
         asm!("msr ICC_EOIR1_EL1, {}", in(reg) intid as u64);
+    }
+
+    /// This PE's redistributor as an ITS names it.
+    pub fn redistributor_target(&self) -> RedistributorTarget {
+        // SAFETY: the redistributor is mapped (`new`).
+        let typer = unsafe { read_volatile((self.gicr + GICR_TYPER) as *const u64) };
+        RedistributorTarget {
+            physical_base: self.gicr as u64 - self.hhdm_offset,
+            processor_number: ((typer >> GICR_TYPER_PROCESSOR_NUMBER_SHIFT) & 0xFFFF) as u32,
+        }
+    }
+
+    /// The number of INTID bits this GIC implements (GICD_TYPER.IDbits + 1),
+    /// or 0 when it has no LPI support at all.
+    pub fn lpi_interrupt_id_bits(&self) -> u32 {
+        // SAFETY: the distributor is mapped (`new`).
+        let typer = unsafe { self.gicd_read(GICD_TYPER) };
+        if typer & GICD_TYPER_LPIS == 0 {
+            return 0;
+        }
+        ((typer >> GICD_TYPER_ID_BITS_SHIFT) & 0x1F) + 1
+    }
+
+    /// Give this PE's redistributor its LPI tables and switch LPIs on
+    /// (IHI 0069, "LPI configuration": GICR_PROPBASER, GICR_PENDBASER,
+    /// GICR_CTLR.EnableLPIs). `property_table` and `pending_table` are
+    /// physical addresses: the property table is `2^id_bits - 8192` bytes
+    /// of LPI configuration bytes, 4 KiB aligned; the pending table is
+    /// `2^id_bits / 8` bytes, 64 KiB aligned, and is zero. Both are normal
+    /// memory the redistributor reads through the caches (Inner Shareable,
+    /// write-back); a redistributor that does not snoop would need cache
+    /// maintenance this kernel does not do, and is refused.
+    ///
+    /// # Safety
+    /// Once, on the boot PE, after `init`, with the tables allocated,
+    /// zeroed (the pending table) and written (the property table).
+    pub unsafe fn enable_lpis(&self, property_table: u64, pending_table: u64, id_bits: u32) -> Result<(), &'static str> {
+        let typer = read_volatile((self.gicr + GICR_TYPER) as *const u64);
+        if typer & GICR_TYPER_PLPIS == 0 {
+            return Err("redistributor GICR_TYPER.PLPIS is 0: no LPIs (GIC IHI 0069 GICR_TYPER)");
+        }
+        let control = (self.gicr + GICR_CTLR) as *mut u32;
+        if read_volatile(control) & GICR_CTLR_ENABLE_LPIS != 0 {
+            return Err("firmware left GICR_CTLR.EnableLPIs set: its LPI tables are not ours (GIC IHI 0069 GICR_PROPBASER)");
+        }
+        let attributes = (GICR_BASER_CACHE_WRITE_BACK << GICR_BASER_INNER_CACHE_SHIFT)
+            | (GICR_BASER_CACHE_WRITE_BACK << GICR_BASER_OUTER_CACHE_SHIFT)
+            | (GICR_BASER_INNER_SHAREABLE << GICR_BASER_SHAREABILITY_SHIFT);
+        let propbaser = (self.gicr + GICR_PROPBASER) as *mut u64;
+        let pendbaser = (self.gicr + GICR_PENDBASER) as *mut u64;
+        // IDbits is the number of INTID bits minus one.
+        write_volatile(propbaser, (property_table & GICR_PROPBASER_ADDRESS_MASK) | attributes | (id_bits as u64 - 1));
+        write_volatile(pendbaser, (pending_table & GICR_PENDBASER_ADDRESS_MASK) | attributes | GICR_PENDBASER_PTZ);
+        // The shareability field reads back 0 when the redistributor does
+        // not support the attribute we asked for.
+        if read_volatile(propbaser) & GICR_BASER_SHAREABILITY_MASK == 0 || read_volatile(pendbaser) & GICR_BASER_SHAREABILITY_MASK == 0 {
+            return Err("redistributor does not snoop its LPI tables (Inner Shareable refused); cache maintenance is not implemented");
+        }
+        // The tables are written before the redistributor may read them.
+        asm!("dsb sy");
+        write_volatile(control, read_volatile(control) | GICR_CTLR_ENABLE_LPIS);
+        Ok(())
     }
 
     /// GICD_TYPER.ITLinesNumber [4:0]: 32 * (N + 1) INTIDs exist, the first

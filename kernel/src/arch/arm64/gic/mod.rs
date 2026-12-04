@@ -20,6 +20,10 @@
 
 pub mod gicv2;
 pub mod gicv3;
+mod its;
+mod its_command;
+pub mod msi;
+mod v2m;
 
 use core::cell::UnsafeCell;
 
@@ -30,6 +34,13 @@ use crate::firmware::description::{Region, Trigger};
 /// same value in both versions (IHI 0048B §3.3, IHI 0069 §2.2.1), so callers
 /// can test for it without knowing the version.
 pub const INTID_SPURIOUS: u32 = gicv2::INTID_SPURIOUS;
+
+/// LPIs, the interrupts an ITS raises for message-signalled interrupts,
+/// start at INTID 8192 (IHI 0069 §2.2.1). The kernel hands out the first
+/// `LPI_COUNT` of them: the size of its own handler table, not a hardware
+/// limit (`msi.rs`).
+pub const LPI_FIRST: u32 = 8192;
+pub const LPI_COUNT: u32 = 256;
 
 /// How urgent an interrupt is. The timer is the most urgent, so preemption
 /// works while a device interrupt is pending; every device shares one
@@ -103,6 +114,14 @@ pub unsafe fn init(
     };
     *ACTIVE_GIC.0.get() = Some(gic);
     Ok(())
+}
+
+/// The GICv3 driver, when the machine has a GICv3 (an ITS needs it).
+pub(crate) fn gicv3() -> Option<&'static gicv3::GicV3> {
+    match active_gic() {
+        ActiveGic::Version3(gic) => Some(gic),
+        ActiveGic::Version2(_) => None,
+    }
 }
 
 /// Enable interrupt `intid` at `priority`, edge- or level-triggered as
