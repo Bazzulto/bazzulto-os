@@ -434,6 +434,23 @@ QEMU_MACHINE_OPTIONS ?= virt,acpi=off
 QEMU_CPU             ?= cortex-a72
 QEMU_SMP             ?= 1
 QEMU_SCREEN          ?= -device ramfb
+# PCIe devices for the enumeration tests (release 1.1 phase P4), on every
+# configuration: the host bridge's own function 00:00.0; two root ports, the
+# first with a virtio-rng behind it, the second with a PCIe-to-PCI bridge
+# and a legacy virtio-rng on the PCI bus behind that (edk2 gives it no I/O
+# window, so its I/O BAR stays unassigned and the kernel must skip it); and a
+# PCIe expander bridge, a second root bus (64) in the same ECAM window, with
+# a root port and a virtio-rng. QEMU adds a virtio-net at 00:01.0 itself.
+QEMU_PCIE := \
+	    -device pcie-root-port,id=rp0,bus=pcie.0,chassis=1 \
+	    -device virtio-rng-pci,bus=rp0 \
+	    -device pcie-root-port,id=rp1,bus=pcie.0,chassis=2 \
+	    -device pcie-pci-bridge,id=pcibr0,bus=rp1 \
+	    -device virtio-rng-pci,bus=pcibr0,addr=1 \
+	    -device pxb-pcie,id=pxb0,bus_nr=64,bus=pcie.0 \
+	    -device pcie-root-port,id=rp2,bus=pxb0,chassis=3 \
+	    -device virtio-rng-pci,bus=rp2
+
 QEMU_MACHINE := \
 	    -machine $(QEMU_MACHINE_OPTIONS) \
 	    -cpu $(QEMU_CPU) \
@@ -441,6 +458,7 @@ QEMU_MACHINE := \
 	    -m 2G \
 	    -bios $(UEFI_FW) \
 	    $(QEMU_SCREEN) \
+	    $(QEMU_PCIE) \
 	    -device virtio-keyboard-device,bus=virtio-mmio-bus.0 \
 	    -monitor none \
 	    -serial stdio \
@@ -542,15 +560,28 @@ test-boot-subset: kernel disk disk2
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	CASE_PREFIX=boot: python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 
+# What PCIe enumeration prints for QEMU_PCIE, in log order: the ECAM window
+# from the MCFG, the host bridge, the BARs of a modern virtio-rng (a 32-bit
+# and a 64-bit prefetchable one), the legacy device skipped for its
+# unassigned I/O BAR, a function behind the expander bridge, the count.
+PCIE_LOG_PATTERNS := \
+	    'PCIe: segment 0 buses 0-255, ECAM' \
+	    '0000:00:00\.0 1b36:0008 class 060000 \(host bridge\)' \
+	    '0000:01:00\.0 1af4:1044' \
+	    'BAR4 mem64 0x[0-9a-f]+\+0x4000 prefetchable' \
+	    '\[pcie\] 0000:03:01\.0: BAR 0 not assigned by firmware: device skipped' \
+	    '0000:41:00\.0 1af4:1044' \
+	    'PCIe: [0-9]+ function\(s\) usable'
+
 # The serial log of one boot on the configuration the QEMU_* variables
 # select: the configuration's BOOT_LOG_PATTERNS (the discovered machine),
-# then what every ACPI boot must show (the GIC up, PSCI answering, IRQs on,
-# the storage refusal), in that order.
+# then what every ACPI boot must show (the GIC up, PSCI answering, PCIe
+# enumeration, IRQs on, the storage refusal), in that order.
 .PHONY: test-boot-log
 test-boot-log: kernel disk disk2
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	python3 tests/run_qemu_boot_log.py $(BOOT_LOG_PATTERNS) \
-	    'GIC: GICv' 'PSCI: version' 'Exceptions: vectors set, IRQs unmasked' \
+	    'GIC: GICv' 'PSCI: version' $(PCIE_LOG_PATTERNS) 'Exceptions: vectors set, IRQs unmasked' \
 	    '\[storage\] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller' \
 	    -- $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 

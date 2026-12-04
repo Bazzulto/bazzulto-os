@@ -24,6 +24,10 @@ Written by `build_argv_on_stack` in [`kernel/src/loader/mod.rs`](../kernel/src/l
 A Bazzulto filesystem developed as a git submodule in [`kernel/src/fs/bafs/`](../kernel/src/fs/bafs/README.md), with a kernel driver in [`kernel/src/fs/bafs_driver.rs`](../kernel/src/fs/bafs_driver.rs).
 It is not the root filesystem; the kernel mounts BAFS partitions under `/mnt`.
 
+**BAR (Base Address Register).**
+A register in a PCI Express function's configuration space that says where the function's registers or memory sit in the address space.
+Firmware assigns them; Bazzulto only reads them, and skips a function whose BAR is unassigned ([`kernel/src/drivers/pcie/config.rs`](../kernel/src/drivers/pcie/config.rs) `size_bars`).
+
 **Binary Permission Model (BPM).**
 Bazzulto's rule that a program gets access only to what it was granted: path patterns (such as `//user:/**`) and actions (such as `MountFilesystem`).
 A program outside `/system/bin` triggers a prompt answered by `permissiond`.
@@ -84,6 +88,10 @@ See "Display keys" in [`kernel/src/drivers/README.md`](../kernel/src/drivers/REA
 **DTB (device tree blob).**
 A binary description of the hardware (memory, interrupt controller, devices) that the firmware passes to the kernel.
 Parsed by `parse_dtb` in [`kernel/src/platform/dtb.rs`](../kernel/src/platform/dtb.rs).
+
+**ECAM (Enhanced Configuration Access Mechanism).**
+The memory-mapped window through which PCI Express configuration space is read: 4 KiB per function, 1 MiB per bus.
+The firmware describes it (ACPI MCFG or a devicetree `pci-host-ecam-generic` node); see [`kernel/src/drivers/pcie/README.md`](../kernel/src/drivers/pcie/README.md).
 
 **EL0 / EL1 (Exception Level 0 / 1).**
 AArch64 privilege levels: user programs run at EL0, the kernel at EL1.

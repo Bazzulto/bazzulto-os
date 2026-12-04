@@ -2,7 +2,7 @@
 
 The code that decides what machine the kernel runs on and brings its devices up in order.
 There is no board module and no board constant: the kernel reads the firmware's description of the machine at boot (the ACPI tables when Limine returns an RSDP, otherwise the devicetree Limine passes) and uses only what it names.
-`discover` reads that description and refuses a machine the [Arm platform baseline](../../../docs/specs/arm-platform-baseline.md) does not accept; `init` brings up the interrupt controller, the timer, the wall clock, the console's receive interrupt and the virtio-mmio devices.
+`discover` reads that description and refuses a machine the [Arm platform baseline](../../../docs/specs/arm-platform-baseline.md) does not accept; `init` brings up the interrupt controller, the timer, the wall clock, the console's receive interrupt, the virtio-mmio devices and the PCIe functions.
 The parsing itself is in [`../firmware/acpi/`](../firmware/acpi/README.md) and [`../firmware/devicetree/`](../firmware/devicetree/README.md), which both produce the values of `firmware/description.rs`; the drivers are in [`../arch/arm64/`](../arch/README.md) (GIC, Generic Timer, PSCI) and [`../drivers/`](../drivers/README.md) (UART, PL031, virtio).
 Only [`../hal/`](../hal/README.md) and `kernel_main` call into this folder.
 
@@ -33,6 +33,8 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 | PSCI conduit | FADT `ARM_BOOT_ARCH` `PSCI_COMPLIANT`, `PSCI_USE_HVC`; the version from `PSCI_VERSION` | `/psci` `method`; same | ACPI 6.6 §5.2.9.4; binding `arm/psci.yaml`; PSCI DEN0022 | `hal::power` |
 | Wall clock at boot | Limine "Date at Boot", else the epoch (an ACPI RTC is AML only) | Limine "Date at Boot", else `arm,pl031`, else the epoch | baseline §10 | `hal::clock::set_boot_time` |
 | Block and input devices | none: QEMU describes them only in AML (decision D4) | `virtio,mmio` `reg` and `interrupts` | binding `virtio/mmio.yaml` | `drivers::virtio` |
+| PCIe ECAM windows | MCFG entries (segment, base of bus 0, start and end bus) | `pci-host-ecam-generic` `reg`, `bus-range`, `linux,pci-domain` | PCI Firmware Specification 3.3 §4.1.2; binding `pci/host-generic-pci.yaml`; PCIe Base §7.2.2; BSA RPCI_IN_01 | `drivers::pcie::init`, `memory_init` (maps them) |
+| PCIe host bridge windows | none: AML (decision D4) | `pci-host-ecam-generic` `ranges` | PCI bus binding §2.2.1 | BAR check in `drivers::pcie` |
 | Exception level | `CurrentEL` | same | ARM ARM §C5.2.1 | timer choice, GICv3 `ICC_SRE_EL2`, PSCI |
 
 ## Bring-up order (`init`)
@@ -44,14 +46,15 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 5. The boot time to `hal::clock::set_boot_time` (for `clock_gettime` and the vDSO).
 6. When the console UART has an interrupt: register `uart_interrupt`, enable it, `uart::enable_receive_interrupt`; without one, `timer_tick` polls the UART on every tick.
 7. `drivers::virtio::register` for every `virtio,mmio` node with an interrupt (devicetree only; under ACPI the kernel says there are none).
-8. `exceptions_init`: install the vector table and unmask IRQs.
+8. `drivers::pcie::init`: every function behind the ECAM windows the firmware described (MCFG or `pci-host-ecam-generic`), logged with its BARs; a function with an unassigned BAR is refused (phase P4, [`../drivers/pcie/README.md`](../drivers/pcie/README.md)).
+9. `exceptions_init`: install the vector table and unmask IRQs.
 
 Disks and the keyboard come later: `kernel_main` calls `hal::disk::init` and `hal::keyboard::init` once the scheduler exists. Without a disk holding the Btrfs volume labelled `BAZZULTO`, `kernel_main` stops with `[storage] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller` (baseline §11); under ACPI on QEMU this is where the boot ends until virtio-pci (P6).
 
 ## Who calls it, and what it calls
 
 - Callers: `kernel_main` (`refuse`), `hal::platform` (`discover`, `for_each_device_region`, `init`), `hal::uart` (`console_uart`), `hal::power` (`psci_conduit`).
-- Callees: `firmware::acpi`, `firmware::devicetree`, `arch::arm64::{cpu, gic, timer, psci, exceptions}`, `drivers::{uart, pl031, virtio, console}`, `hal::irq`, `hal::clock`.
+- Callees: `firmware::acpi`, `firmware::devicetree`, `arch::arm64::{cpu, gic, timer, psci, exceptions}`, `drivers::{uart, pl031, virtio, pcie, console}`, `hal::irq`, `hal::clock`.
 
 ## Contracts
 

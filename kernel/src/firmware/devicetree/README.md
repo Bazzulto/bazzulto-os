@@ -29,6 +29,8 @@ Sources: the Devicetree Specification v0.4 (DTSpec) and the Linux devicetree bin
 | PSCI conduit | `arm,psci-0.2` or `arm,psci-1.0` node, `method` = `hvc` or `smc` | binding `arm/psci.yaml` |
 | Real-time clock | enabled `arm,pl031` | binding `rtc/arm,pl031.yaml` |
 | Block and input devices | enabled `virtio,mmio` nodes, `reg` and `interrupts` | binding `virtio/mmio.yaml` |
+| PCIe ECAM windows | enabled `pci-host-ecam-generic` nodes: `reg` (the ECAM region, starting at the first bus), `bus-range` (default 0-255), `linux,pci-domain` (the segment, else the node's index) | binding `pci/host-generic-pci.yaml`; PCIe Base §7.2.2 |
+| PCIe host bridge windows | the same node's `ranges`: three-cell PCI addresses (space in `phys.hi` bits 25:24) to the parent's CPU addresses | PCI bus binding §2.2.1; DTSpec §2.3.8 |
 | Device enabled | `status` absent, `"okay"` or `"ok"` | DTSpec §2.3.4 |
 | Register address | `reg` with the parent's `#address-cells` / `#size-cells` (default 2 / 1), translated by every ancestor's `ranges` | DTSpec §2.3.5, §2.3.6, §2.3.8 |
 | Interrupt | `interrupts-extended`, or `interrupts` read with the interrupt parent's `#interrupt-cells`; nexus `interrupt-map` / `interrupt-map-mask`; GIC cells `<type number flags>` | DTSpec §2.4; binding `arm,gic.yaml` |
@@ -54,9 +56,9 @@ Sources: the Devicetree Specification v0.4 (DTSpec) and the Linux devicetree bin
 |---|---|
 | `mod.rs` | Module list. |
 | `fdt.rs` | The blob: header checks (`FdtError`), `Node`, properties, paths, aliases, phandles, parents. |
-| `machine.rs` | `describe` and `MachineDescription`: CPUs, GIC, timer, console, PSCI, RTC, virtio-mmio; `translate`, `regions`, `interrupt`. Re-exports the shared values of `../description.rs` (`Region`, `Interrupt`, `Trigger`, `TimerInterrupts`, `UartKind`, `ConsoleUart`, `PsciConduit`). |
+| `machine.rs` | `describe` and `MachineDescription`: CPUs, GIC, timer, console, PSCI, RTC, virtio-mmio, PCIe ECAM windows and host bridge ranges (`ecam_windows`, `pci_ranges`); `translate`, `regions`, `interrupt`. Re-exports the shared values of `../description.rs` (`Region`, `Interrupt`, `Trigger`, `TimerInterrupts`, `UartKind`, `ConsoleUart`, `PsciConduit`, `EcamWindow`, `PciRange`, `PciSpace`). |
 
 ## Limitations
 
 - Limitation: `interrupt-map` child unit addresses of more than eight cells together with the specifier are not matched (no fixture or binding uses more than four).
-- Limitation: a `ranges` or `reg` cell count above 2 (PCI's three-cell addresses) is not translated; those nodes are skipped until PCIe discovery (P4) reads them itself.
+- Limitation: `translate` and `regions` handle cell counts up to 2; a node whose `ranges` use PCI's three-cell child addresses is read by `pci_ranges` (the PCIe host bridge reader) and by no other code, so a device below a PCI host in the tree is not found. No device Bazzulto uses sits there (PCIe functions come from enumeration, `drivers/pcie`).

@@ -13,14 +13,16 @@ firmware handoff (`DEVICE_TREE_BLOB_REQUEST`, `MEMMAP_REQUEST`,
 `FRAMEBUFFER_REQUEST`), and at `kernel/src/hal/README.md`, the layer every
 discovered value must go through. The rules marked "owner decision" were taken on
 2026-12-01 and are recorded in [release 1.1](../releases/1.1.md). Implemented
-so far (release 1.1 phases P2, bz-i35.2, and P3, bz-i35.3): both paths of
+so far (release 1.1 phases P2, bz-i35.2, P3, bz-i35.3, and P4, bz-i35.4): both paths of
 section 1, ACPI first (RSDP, XSDT, FADT, MADT, GTDT and SPCR, section 13)
 and the devicetree without ACPI; Limine base revision 6 with EL1 and EL2
 entry (section 2); the GIC (GICv2, GICv3 with redistributors from MADT GICR
 or GICC structures), timer, console UART, PSCI and wall clock from either
 description (sections 3, 5, 6, 7, 9, 10); virtio-mmio storage on a
-devicetree (section 11). Not implemented yet: PCIe and everything behind it
-(P4 to P9), so under ACPI QEMU boots to the storage refusal; [Current debt](#current-debt-against-this-baseline)
+devicetree (section 11); PCIe enumeration through ECAM from the MCFG or a
+`pci-host-ecam-generic` node (section 8). Not implemented yet: MSI, MSI-X and
+the drivers behind PCIe (P5 to P9), so under ACPI QEMU boots to the storage
+refusal; [Current debt](#current-debt-against-this-baseline)
 lists what still breaks a rule.
 
 ## Sources
@@ -433,8 +435,18 @@ only root, that the CPU address of a BAR equals its PCI bus address beyond
 what the description says. Specifically:
 
 - The kernel does not reassign BARs or bridge windows. A device whose BAR is
-  unassigned (0) or whose memory decode is off is skipped with
-  `[pcie] <bb:dd.f>: BAR <n> not assigned by firmware: device skipped (BBR DEN0044 §6.3.5)`.
+  unassigned (0) is skipped with
+  `[pcie] <ssss:bb:dd.f>: BAR <n> not assigned by firmware: device skipped (BBR DEN0044 §6.3.5)`;
+  a BAR outside every `ranges` window of its devicetree host bridge with
+  `[pcie] <ssss:bb:dd.f>: BAR <n> is outside the host bridge windows: device skipped (BBR DEN0044 §6.3.5)`.
+  A device whose BARs are placed but whose memory or I/O decode is off is
+  kept (UEFI enables decode only for the devices it used): the driver that
+  uses the device sets the Command bits itself. Phase P4 first wrote that such
+  a device is skipped; the decode check moved to the drivers because it
+  refused devices the firmware had placed correctly.
+- Enumeration reads every bus of every window, not only the buses behind the
+  root bus's bridges (several root buses may share a window, QEMU's
+  `pxb-pcie`), and follows ARI function chains (`drivers/pcie`).
 - The kernel never uses INTx: on ACPI the INTx routing is in AML (`_PRT`),
   which Bazzulto does not interpret.
 - Limitation: on ACPI the `_TRA` translation offset lives in AML, so a host
@@ -574,7 +586,7 @@ value it needs is in a static table:
 | GTDT | mandatory (BBR §7.3.1.6; ACPI §5.2.25) | required | timer interrupts and flags |
 | SPCR | when a serial console is enabled, revision 2 or later (BBR §7.3.1.8) | optional | console UART |
 | DBG2 | when serial debug is enabled (BBR §7.3.1.7) | ignored | debug UART (kept for the debugger) |
-| MCFG | when PCIe exists (BBR §7.3.1.9) | optional | ECAM regions |
+| MCFG | when PCIe exists (BBR §7.3.1.9) | optional; checksum, entry lengths, bus order and overlaps are checked, a broken one is refused | ECAM windows |
 | IORT | recommended (BBR Appendix E; IORT DEN0049) | required only to use an ITS | RequesterID to DeviceID, DMA coherency |
 | PPTT | mandatory in BBR 2.2 (§7.3.1.10) | ignored in 1.1 | topology (not needed while one PE runs) |
 | DSDT, SSDT | mandatory DSDT (BBR §7.3.1.4) | present but never interpreted | AML |
@@ -601,7 +613,7 @@ revision 6.3 FADT and a revision 2 SPCR.
 | `arm,armv8-timer` | Linux binding | required |
 | `/psci` | Linux binding | optional (power off, reboot) |
 | `/chosen/stdout-path` | required by EBBR Table 2.7 | optional (console); Limine says `/chosen` may be stale, so only `stdout-path` is read |
-| `pci-host-ecam-generic` | Linux binding | optional |
+| `pci-host-ecam-generic` | Linux binding | optional; `reg`, `bus-range` and `ranges` read, a contradictory node refused |
 | `memory@` | DTSpec §3.4 | never read (Limine removes them; RAM comes from the memory map) |
 
 Refusal: `[dt] refused: <what> missing or malformed (<citation>)`.

@@ -8,7 +8,13 @@ the parsers and compare the machine description they build with what this
 README says the machine is. The devicetree tests are
 `userspace/libraries/bsl/bsl-tests/tests/devicetree.rs` (run by `make test`);
 the ACPI tests are `userspace/libraries/bsl/bsl-tests/tests/acpi.rs` (also
-run by `make test`). No kernel code reads these files at run time.
+run by `make test`). Phase P4 reads the PCIe ECAM windows from them: the
+`MCFG` below, and the `pci-host-ecam-generic` node of every QEMU `virt` DTB
+and of the FVP DTB (`qemu_virt_pcie_window_and_ranges`,
+`fvp_pcie_has_one_memory_window_and_no_io`, and the MCFG cases of `acpi.rs`);
+the Raspberry Pi 4 DTB has a non-ECAM `brcm,bcm2711-pcie` node and so no
+window. The enumeration itself (`tests/pcie.rs`) runs on a fake configuration
+space, not on a fixture: no dump of a real PCIe configuration space is kept. No kernel code reads these files at run time.
 
 Start with [`docs/specs/arm-platform-baseline.md`](../../docs/specs/arm-platform-baseline.md):
 it says what Bazzulto requires from a machine, and its "Validation targets and
@@ -78,7 +84,8 @@ Non-secure EL1 timer GSIV 30, virtual timer GSIV 27, EL2 timer GSIV 26,
 virtual EL2 timer absent (0); SPCR revision 2, interface type 0x03 (PL011) at
 `0x09000000`, GSIV 33, configured baud rate code 3; FADT revision 6.3,
 `HW_REDUCED_ACPI` set, `ARM_BOOT_ARCH` = 0x3 (PSCI over HVC); MCFG one ECAM
-region at `0x4010000000`, segment 0, buses 0-255.
+region at `0x4010000000`, segment 0, buses 0-255 (the table the P4 reader and
+its refusal tests start from).
 
 ## qemu-virt/dtb
 

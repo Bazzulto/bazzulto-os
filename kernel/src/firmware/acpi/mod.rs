@@ -5,6 +5,7 @@ pub mod fadt;
 pub mod gtdt;
 pub mod machine;
 pub mod madt;
+pub mod mcfg;
 pub mod spcr;
 pub mod tables;
 

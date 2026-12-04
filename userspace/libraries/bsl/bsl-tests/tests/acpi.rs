@@ -28,12 +28,14 @@ mod gtdt;
 mod machine;
 #[path = "../../../../../kernel/src/firmware/acpi/madt.rs"]
 mod madt;
+#[path = "../../../../../kernel/src/firmware/acpi/mcfg.rs"]
+mod mcfg;
 #[path = "../../../../../kernel/src/firmware/acpi/spcr.rs"]
 mod spcr;
 #[path = "../../../../../kernel/src/firmware/acpi/tables.rs"]
 mod tables;
 
-use description::{ConsoleUart, Interrupt, PsciConduit, Region, TimerInterrupts, Trigger, UartKind};
+use description::{ConsoleUart, EcamWindow, Interrupt, PsciConduit, Region, TimerInterrupts, Trigger, UartKind};
 use machine::{describe, InterruptController, MachineDescription};
 use madt::{Gicc, Gicd, Madt, MsiFrame};
 use spcr::Console;
@@ -179,8 +181,20 @@ fn qemu_virt_default_gicv2_with_v2m() {
             Region { base: 0x0800_0000, size: 0x1000 },
             Region { base: 0x0801_0000, size: 0x2000 },
             Region { base: 0x0900_0000, size: 0x1000 },
+            // The MCFG's ECAM window: buses 0-255, 1 MiB each.
+            Region { base: 0x40_1000_0000, size: 0x1000_0000 },
         ]
     );
+    // README: one ECAM region at 0x4010000000, segment 0, buses 0-255.
+    let windows: Vec<_> = description.pcie.expect("an MCFG").windows().collect();
+    assert_eq!(windows, vec![EcamWindow { segment: 0, first_bus: 0, last_bus: 255, base: 0x40_1000_0000 }]);
+}
+
+#[test]
+fn qemu_virt_without_an_mcfg_has_no_pcie() {
+    let memory = Memory::new(&qemu(&["FACP", "APIC", "GTDT", "SPCR"]));
+    let description = memory.describe(0).expect("bootable ACPI tables");
+    assert!(description.pcie.is_none());
 }
 
 #[test]
@@ -579,4 +593,78 @@ fn spcr_variants_and_refusals() {
     // Interrupt Type 0, or not a GIC SPI: polled.
     assert!(matches!(parse(&|table| table[52] = 0), Console::Uart(ConsoleUart { interrupt: None, .. })));
     assert!(matches!(parse(&|table| table[54] = 20), Console::Uart(ConsoleUart { interrupt: None, .. })));
+}
+
+// ---------------------------------------------------------------------------
+// MCFG
+// ---------------------------------------------------------------------------
+
+/// The QEMU MCFG (one entry) with entries appended or edited, then fixed up.
+fn mcfg_with(entries: &[(u64, u16, u8, u8)]) -> Vec<u8> {
+    let mut table = fixture("qemu-virt/acpi/MCFG")[..44].to_vec();
+    for &(base, segment, first_bus, last_bus) in entries {
+        table.extend_from_slice(&base.to_le_bytes());
+        table.extend_from_slice(&segment.to_le_bytes());
+        table.extend_from_slice(&[first_bus, last_bus, 0, 0, 0, 0]);
+    }
+    rechecked(table)
+}
+
+fn mcfg_windows(table: &[u8]) -> Result<Vec<EcamWindow>, Refusal> {
+    let table = Table::new(table, "MCFG").unwrap();
+    mcfg::Mcfg::new(table).map(|mcfg| mcfg.windows().collect())
+}
+
+#[test]
+fn mcfg_entries_become_windows_that_start_at_their_first_bus() {
+    // The fixture itself.
+    let fixture = fixture("qemu-virt/acpi/MCFG");
+    assert_eq!(
+        mcfg_windows(&fixture).unwrap(),
+        vec![EcamWindow { segment: 0, first_bus: 0, last_bus: 255, base: 0x40_1000_0000 }]
+    );
+    // Two segments; the second starts at bus 16, so its window begins 16 MiB
+    // after the Base Address, which is the address of bus 0.
+    let table = mcfg_with(&[(0x40_1000_0000, 0, 0, 15), (0x50_0000_0000, 3, 16, 31)]);
+    assert_eq!(
+        mcfg_windows(&table).unwrap(),
+        vec![
+            EcamWindow { segment: 0, first_bus: 0, last_bus: 15, base: 0x40_1000_0000 },
+            EcamWindow { segment: 3, first_bus: 16, last_bus: 31, base: 0x50_0100_0000 },
+        ]
+    );
+    // No entries at all is a table with no PCIe.
+    assert!(mcfg_windows(&mcfg_with(&[])).unwrap().is_empty());
+}
+
+#[test]
+fn mcfg_refusals() {
+    let malformed = |table: Vec<u8>| assert!(matches!(mcfg_windows(&table), Err(Refusal::Malformed("MCFG", _))), "{table:?}");
+    // End below Start.
+    malformed(mcfg_with(&[(0x40_1000_0000, 0, 9, 8)]));
+    // The window would run past the 64-bit address space.
+    malformed(mcfg_with(&[(u64::MAX - 0xFFFF, 0, 0, 255)]));
+    malformed(mcfg_with(&[(u64::MAX, 0, 1, 1)]));
+    // The same buses of a segment twice, or the same memory twice.
+    malformed(mcfg_with(&[(0x40_1000_0000, 0, 0, 15), (0x50_0000_0000, 0, 15, 31)]));
+    malformed(mcfg_with(&[(0x40_1000_0000, 0, 0, 15), (0x40_1000_0000, 1, 0, 15)]));
+    // A length that is not the header, 8 reserved bytes and whole entries.
+    let mut short = mcfg_with(&[(0x40_1000_0000, 0, 0, 15)]);
+    short.truncate(short.len() - 4);
+    malformed(rechecked(short));
+    malformed(rechecked(fixture("qemu-virt/acpi/MCFG")[..40].to_vec()));
+}
+
+#[test]
+fn a_broken_mcfg_stops_describe() {
+    let tables = |mcfg: Vec<u8>| {
+        let mut tables = qemu(&["FACP", "APIC", "GTDT", "SPCR"]);
+        tables.push(mcfg);
+        Memory::new(&tables).describe(0).map(|_| ())
+    };
+    assert!(matches!(tables(mcfg_with(&[(0x40_1000_0000, 0, 9, 8)])).err(), Some(Refusal::Malformed("MCFG", _))));
+    // A checksum that does not add up. `Memory::new` fixes only the XSDT's.
+    let mut bad = fixture("qemu-virt/acpi/MCFG");
+    bad[9] = bad[9].wrapping_add(1);
+    assert_eq!(tables(bad).err(), Some(Refusal::Checksum("MCFG")));
 }

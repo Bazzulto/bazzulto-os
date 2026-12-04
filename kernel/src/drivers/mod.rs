@@ -1,4 +1,5 @@
 pub mod console;
+pub mod pcie;
 pub mod pl031;
 pub mod pty;
 pub mod tty;

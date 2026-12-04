@@ -16,7 +16,7 @@ Sources: ACPI 6.6 (section numbers below), the Microsoft SPCR and DBG2 specifica
 1. `tables.rs` header comment: the table tree and the 36-byte header; `xsdt_address` (the RSDP) and `Xsdt::find` / `require`, where every checksum is checked.
 2. `machine.rs` `describe`: the order of the tables and what each contributes.
 3. `madt.rs`: the interrupt controller structures, and `Redistributors`, which hides the two ways a GICv3's redistributors are described.
-4. `fadt.rs`, `gtdt.rs`, `spcr.rs`: one table each, each with its field layout in the header comment.
+4. `fadt.rs`, `gtdt.rs`, `spcr.rs`, `mcfg.rs`: one table each, each with its field layout in the header comment.
 
 ```mermaid
 flowchart LR
@@ -26,10 +26,12 @@ flowchart LR
     X --> M["APIC §5.2.12: GICC, GICD, GICR, ITS, MSI frame"]
     X --> G["GTDT §5.2.25: timer GSIVs and flags"]
     X --> S["SPCR (optional): console UART"]
+    X --> C["MCFG (optional): ECAM windows"]
     F --> D["MachineDescription"]
     M --> D
     G --> D
     S --> D
+    C --> D
 ```
 
 ## What is read, and from where
@@ -47,6 +49,7 @@ flowchart LR
 | GICv2m frames (for P5) | MADT GIC MSI Frame (type 0xD) `Physical Base Address`, `Flags` bit 0, `SPI Count`, `SPI Base` | ACPI 6.6 §5.2.12.16; BSA Appendix I |
 | Timer interrupts | GTDT `Virtual EL1 Timer GSIV` and flags (EL1), `EL2 Timer GSIV` and flags (EL2); flags bit 0 edge, bit 1 polarity | ACPI 6.6 §5.2.25; BBR §7.3.1.6; BSA RB_PPI_01 |
 | Console UART | SPCR `Interface Type`, `Base Address` (Generic Address Structure: address space, access size, address), `Interrupt Type` bit 3, `Global System Interrupt` | SPCR revision 2+; DBG2 Table 3; ACPI 6.6 §5.2.3.2; BBR §7.3.1.8 |
+| PCIe ECAM windows | MCFG entries: `Base Address`, `PCI Segment Group Number`, `Start Bus Number`, `End Bus Number` (the window starts at `Base Address + Start << 20`) | PCI Firmware Specification 3.3 §4.1.2; PCIe Base §7.2.2; BBR §7.3.1.9 |
 | Boot log | XSDT `OEMID`, FADT `Revision` and `FADT Minor Version` | ACPI 6.6 §5.2.6, §5.2.9 |
 
 Sizes the tables do not give are architectural: the GICv2 distributor frame is 4 KiB and the CPU interface 8 KiB (GIC IHI 0048B §4.1), the GICv3 distributor 64 KiB and a redistributor's RD_base and SGI_base frames 128 KiB (IHI 0069), the PL011 register map 4 KiB (DDI 0183), a 16550 eight registers.
@@ -57,7 +60,7 @@ Sizes the tables do not give are architectural: the GICv2 distributor frame is 4
 |---|---|
 | FADT, MADT or GTDT missing | `[acpi] refused: no <SIG> table (BBR DEN0044 §7.3.1)` |
 | Bad checksum (RSDP, XSDT, or a table read) | `[acpi] refused: <SIG> checksum invalid (ACPI 6.6 §5.2)` |
-| Wrong signature, `Length` outside the table, RSDP revision before 2, `XsdtAddress` 0, an address outside ACPI memory, FADT before 5.1, GTDT before revision 2, a MADT structure whose `Length` is too short or runs past the table, two GICDs, a GICv2 without a CPU interface address, a GICv3 without redistributors | `[acpi] refused: <SIG> <what> (<citation>)` |
+| Wrong signature, `Length` outside the table, an MCFG whose length is not whole entries, whose End Bus is below its Start Bus, whose window overflows the address space or that shares buses or memory with another entry, RSDP revision before 2, `XsdtAddress` 0, an address outside ACPI memory, FADT before 5.1, GTDT before revision 2, a MADT structure whose `Length` is too short or runs past the table, two GICDs, a GICv2 without a CPU interface address, a GICv3 without redistributors | `[acpi] refused: <SIG> <what> (<citation>)` |
 | No GICD | `[platform] refused: no GIC distributor described (BSA DEN0094 RB_GIC_01)` |
 | `GIC version` 1 or 5 and up | `[platform] refused: GIC version <n> not supported (BSA DEN0094 RB_GIC_01)` |
 | The boot CPU has no enabled GICC | `[platform] refused: boot CPU MPIDR <x> is not in the firmware CPU list (BBR DEN0044 §5)` |
@@ -74,7 +77,7 @@ A missing timer interrupt is refused by `platform::discover` for the timer the k
 
 - **ACPI first, never mixed.** When Limine returns an RSDP the devicetree is ignored, even if there is one (baseline §1 rule 1).
 - **Check once, then trust.** `Table::new` cuts each table to its `Length`; `Madt::new` checks every structure's `Length` before any iterator walks them.
-- **Every checksum of a table the kernel reads is checked.** Tables the kernel does not read (DSDT, MCFG until P4, IORT until P5) are not.
+- **Every checksum of a table the kernel reads is checked.** Tables the kernel does not read (DSDT, IORT until P5) are not.
 - **Older tables are accepted when every field read exists in their revision**: QEMU's FADT is 6.3 and its SPCR revision 2 (baseline §13).
 - **`GIC version` 0** ("not specified") is taken as a GICv3; the driver then checks `GICD_PIDR2.ArchRev` and refuses anything but 3 or 4 (baseline §5).
 - **Polarity is read, not used.** The GIC programs only edge or level (`Trigger`).
@@ -90,6 +93,7 @@ A missing timer interrupt is refused by `platform::discover` for the timer the k
 | `madt.rs` | GICC, GICD, GICR, GIC ITS and GIC MSI frame structures; `Redistributors`. |
 | `gtdt.rs` | The EL1 virtual and EL2 physical timer interrupts. |
 | `spcr.rs` | The console UART: PL011, Arm Generic UART or 16550. |
+| `mcfg.rs` | The ECAM windows (`Mcfg`, `EcamWindow`), each entry checked once. |
 | `machine.rs` | `describe` and `MachineDescription`; `for_each_device_region`. |
 
 ## Limitations

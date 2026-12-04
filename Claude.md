@@ -25,7 +25,8 @@ This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
   Permission Model), `hal` (the only door to hardware: timer, clock, irq,
   platform, power, uart), `arch/arm64` (Generic Timer, GIC, PSCI),
   `firmware/devicetree` (allocation-free DTB reader), `platform` (machine
-  discovery and bring-up), `drivers` (`virtio/`, `pl031.rs`, UART, TTY).
+  discovery and bring-up), `drivers` (`virtio/`, `pcie/` (ECAM enumeration),
+  `pl031.rs`, UART, TTY).
 - `userspace/system/` — `bzinit`, `bzdisplayd`, `permissiond`, `bzctl`,
   `bzpermctl`.
 - `userspace/programs/` — `sh`, `coreutils`, `edit` (text editor), `sh-tests`
@@ -110,6 +111,12 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
   `get_shared`, release the table, then read, write, stat or wait; drop
   what `close` returns after unlocking. A thread sleeping with the
   spinlock held stops the CPU when a sibling touches the table (bz-7fk).
+- **PCIe is read, never configured**: `drivers/pcie` enumerates every bus of
+  every ECAM window (MCFG or `pci-host-ecam-generic`, 32-bit accesses only),
+  sizes BARs with Command decode off and restores them, and refuses a function
+  whose BAR firmware left at 0 or outside the host bridge windows: there is no
+  BAR allocator. An ECAM window is 1 MiB per bus, mapped Device-nGnRE as 2 MiB
+  blocks.
 - **Readiness is announced**: whatever makes a file readable or writable
   or closes an end calls `Readiness::changed(POLLIN or POLLOUT)` on that
   file's own `fs::poll::Readiness` (every pipe, FIFO, socket, PTY side and
