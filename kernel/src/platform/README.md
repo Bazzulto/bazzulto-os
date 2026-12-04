@@ -34,6 +34,7 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 | Wall clock at boot | Limine "Date at Boot", else the epoch (an ACPI RTC is AML only) | Limine "Date at Boot", else `arm,pl031`, else the epoch | baseline §10 | `hal::clock::set_boot_time` |
 | Block and input devices | none: QEMU describes them only in AML (decision D4) | `virtio,mmio` `reg` and `interrupts` | binding `virtio/mmio.yaml` | `drivers::virtio` |
 | PCIe ECAM windows | MCFG entries (segment, base of bus 0, start and end bus) | `pci-host-ecam-generic` `reg`, `bus-range`, `linux,pci-domain` | PCI Firmware Specification 3.3 §4.1.2; binding `pci/host-generic-pci.yaml`; PCIe Base §7.2.2; BSA RPCI_IN_01 | `drivers::pcie::init`, `memory_init` (maps them) |
+| MSI controllers and routes | MADT GIC ITS and GIC MSI frame structures; IORT root complex ID mappings (to an ITS group, through an SMMU if there is one) | `arm,gic-v3-its` and `arm,gic-v2m-frame` nodes; host bridge `msi-map` or `msi-parent` | Arm IORT DEN0049; ACPI 6.6 §5.2.12.16, §5.2.12.18; Linux `msi-map` binding; BSA DEN0094 | `gic::msi`, `hal::pcie::enable_interrupts` |
 | PCIe host bridge windows | none: AML (decision D4) | `pci-host-ecam-generic` `ranges` | PCI bus binding §2.2.1 | BAR check in `drivers::pcie` |
 | Exception level | `CurrentEL` | same | ARM ARM §C5.2.1 | timer choice, GICv3 `ICC_SRE_EL2`, PSCI |
 
@@ -47,7 +48,8 @@ Background: [`ARCHITECTURE.md`](../../../ARCHITECTURE.md), [`docs/glossary.md`](
 6. When the console UART has an interrupt: register `uart_interrupt`, enable it, `uart::enable_receive_interrupt`; without one, `timer_tick` polls the UART on every tick.
 7. `drivers::virtio::register` for every `virtio,mmio` node with an interrupt (devicetree only; under ACPI the kernel says there are none).
 8. `drivers::pcie::init`: every function behind the ECAM windows the firmware described (MCFG or `pci-host-ecam-generic`), logged with its BARs; a function with an unassigned BAR is refused (phase P4, [`../drivers/pcie/README.md`](../drivers/pcie/README.md)).
-9. `exceptions_init`: install the vector table and unmask IRQs.
+9. `gic::msi::init`: bring up the ITS (LPI tables, device, collection and command tables) or read the GICv2m frames' SPI ranges, only for what some enumerated PCIe function routes to (`Machine::msi_route`: IORT or MADT under ACPI, `msi-map` or `msi-parent` under a devicetree). Phase P5.
+10. `exceptions_init`: install the vector table and unmask IRQs, then `drivers::pcie::run_selftests` (the MSI and MSI-X proof on QEMU's `edu` and virtio-rng, if present).
 
 Disks and the keyboard come later: `kernel_main` calls `hal::disk::init` and `hal::keyboard::init` once the scheduler exists. Without a disk holding the Btrfs volume labelled `BAZZULTO`, `kernel_main` stops with `[storage] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller` (baseline §11); under ACPI on QEMU this is where the boot ends until virtio-pci (P6).
 

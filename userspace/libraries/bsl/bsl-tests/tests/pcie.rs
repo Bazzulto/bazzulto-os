@@ -13,6 +13,8 @@
 mod description;
 #[path = "../../../../../kernel/src/drivers/pcie/config.rs"]
 mod config;
+#[path = "../../../../../kernel/src/drivers/pcie/msi.rs"]
+mod msi;
 
 use config::{enumerate, Bar, BridgeBuses, ConfigSpace, Function};
 use description::{EcamWindow, PciRange, PciSpace};
@@ -82,6 +84,11 @@ impl Fake {
 
     fn set(&self, bus: u8, devfn: u8, offset: usize, value: u32) {
         self.functions.borrow_mut().get_mut(&(bus, devfn)).unwrap().registers[offset / 4] = value;
+    }
+
+    /// Let writes change `mask` of the dword at `offset` (capability registers).
+    fn make_writable(&self, bus: u8, devfn: u8, offset: usize, mask: u32) {
+        self.functions.borrow_mut().get_mut(&(bus, devfn)).unwrap().writable.insert(offset / 4, mask);
     }
 
     fn get(&self, bus: u8, devfn: u8, offset: usize) -> u32 {
@@ -334,4 +341,151 @@ fn windows_conflict_when_they_share_buses_of_a_segment_or_memory() {
     assert!(!a.conflicts_with(&window(1, 0, 15, 0x2000_0000)), "another segment elsewhere");
     assert!(!a.conflicts_with(&window(0, 16, 31, 0x2000_0000)), "the next buses");
     assert_eq!(a.region().size, 16 << 20);
+}
+
+// ---------------------------------------------------------------------------
+// MSI and MSI-X capabilities (release 1.1 phase P5)
+// ---------------------------------------------------------------------------
+
+use msi::{MsiError, MsixTable};
+
+/// A function at 00:03.0 with a capability list holding `build`'s capabilities.
+fn function_with_capabilities(fake: &Fake) -> Function {
+    fake.add(0, 3 << 3, 0x1044, OTHER_CLASS, ENDPOINT, &[]);
+    fake.set(0, 3 << 3, 0x04, 0x0006 | 1 << 20);
+    fake.set(0, 3 << 3, 0x34, 0x40);
+    found(fake, &WINDOW, &[])[0]
+}
+
+const LOCATION: config::Location = config::Location { segment: 0, bus: 0, devfn: 3 << 3 };
+
+#[test]
+fn an_msi_capability_is_found_and_programmed_with_a_64_bit_address() {
+    let fake = Fake::default();
+    // MSI at 0x40, next 0: control 64-bit capable + per-vector masking + 8 vectors capable.
+    let function = function_with_capabilities(&fake);
+    fake.set(0, 3 << 3, 0x40, 0x05 | (1 << 7 | 1 << 8 | 3 << 1) << 16);
+    fake.make_writable(0, 3 << 3, 0x40, 0xFFFF_0000);
+    for offset in [0x44, 0x48, 0x4C, 0x50] {
+        fake.make_writable(0, 3 << 3, offset, u32::MAX);
+    }
+    let capability = msi::find_msi(&fake, &function).expect("an MSI capability");
+    assert!(capability.is_64bit && capability.per_vector_masking);
+    assert_eq!(capability.max_vectors, 8);
+    assert!(msi::find_msix(&fake, &function).is_none());
+
+    // Four vectors; data 0x20 has its low two bits clear.
+    capability.enable(&fake, LOCATION, 0x8_0802_0040, 0x20, 4).unwrap();
+    assert_eq!(fake.get(0, 3 << 3, 0x44), 0x0802_0040);
+    assert_eq!(fake.get(0, 3 << 3, 0x48), 0x8);
+    assert_eq!(fake.get(0, 3 << 3, 0x4C), 0x20);
+    // Mask bits cleared, Multiple Message Enable = 2, MSI Enable = 1, ID and next untouched.
+    assert_eq!(fake.get(0, 3 << 3, 0x50), 0);
+    assert_eq!(fake.get(0, 3 << 3, 0x40) >> 16, (1 << 7 | 1 << 8 | 3 << 1) | 2 << 4 | 1);
+    assert_eq!(fake.get(0, 3 << 3, 0x40) & 0xFFFF, 0x05);
+    // The capability was disabled before the message changed: the first control write has Enable clear.
+    let control_writes: Vec<u32> =
+        fake.writes.borrow().iter().filter(|write| write.2 == 0x40).map(|write| write.3 >> 16 & 1).collect();
+    assert_eq!(control_writes, [0, 1]);
+
+    capability.set_masked(&fake, LOCATION, 2, true).unwrap();
+    assert_eq!(fake.get(0, 3 << 3, 0x50), 0b100);
+    capability.set_masked(&fake, LOCATION, 2, false).unwrap();
+    assert_eq!(fake.get(0, 3 << 3, 0x50), 0);
+
+    // More vectors than offered, and a count that is not a power of two.
+    assert_eq!(capability.enable(&fake, LOCATION, 0x1000, 0, 16), Err(MsiError::TooManyVectors { available: 8 }));
+    assert_eq!(capability.enable(&fake, LOCATION, 0x1000, 0, 3), Err(MsiError::TooManyVectors { available: 8 }));
+}
+
+#[test]
+fn a_32_bit_msi_capability_takes_a_low_address_only_and_cannot_mask() {
+    let fake = Fake::default();
+    let function = function_with_capabilities(&fake);
+    // 32-bit address, no masking, one vector: data at +8.
+    fake.set(0, 3 << 3, 0x40, 0x05);
+    fake.make_writable(0, 3 << 3, 0x40, 0xFFFF_0000);
+    fake.make_writable(0, 3 << 3, 0x44, u32::MAX);
+    fake.make_writable(0, 3 << 3, 0x48, u32::MAX);
+    let capability = msi::find_msi(&fake, &function).unwrap();
+    assert!(!capability.is_64bit && !capability.per_vector_masking);
+    assert_eq!(capability.max_vectors, 1);
+    assert_eq!(capability.enable(&fake, LOCATION, 0x1_0000_0000, 0, 1), Err(MsiError::AddressTooWide));
+    capability.enable(&fake, LOCATION, 0x0900_0040, 0x51, 1).unwrap();
+    assert_eq!(fake.get(0, 3 << 3, 0x44), 0x0900_0040);
+    assert_eq!(fake.get(0, 3 << 3, 0x48), 0x51);
+    assert_eq!(fake.get(0, 3 << 3, 0x40) >> 16, 1);
+    assert_eq!(capability.set_masked(&fake, LOCATION, 0, true), Err(MsiError::CannotMask));
+}
+
+/// An MSI-X table in memory.
+struct FakeTable(RefCell<[u32; 64]>);
+
+impl MsixTable for FakeTable {
+    fn read32(&self, byte_offset: usize) -> u32 {
+        self.0.borrow()[byte_offset / 4]
+    }
+
+    fn write32(&self, byte_offset: usize, value: u32) {
+        self.0.borrow_mut()[byte_offset / 4] = value;
+    }
+}
+
+#[test]
+fn an_msix_table_is_programmed_masked_then_unmasked() {
+    let fake = Fake::default();
+    let function = function_with_capabilities(&fake);
+    // MSI-X: table of 4 entries, table in BAR 4 at 0x2000, PBA in BAR 4 at 0x3000.
+    fake.set(0, 3 << 3, 0x40, 0x11 | 3 << 16);
+    fake.set(0, 3 << 3, 0x44, 0x2000 | 4);
+    fake.set(0, 3 << 3, 0x48, 0x3000 | 4);
+    fake.make_writable(0, 3 << 3, 0x40, 0xFFFF_0000);
+    let capability = msi::find_msix(&fake, &function).expect("an MSI-X capability");
+    assert_eq!(capability.table_size, 4);
+    assert_eq!((capability.table_bar, capability.table_offset), (4, 0x2000));
+    assert_eq!((capability.pba_bar, capability.pba_offset), (4, 0x3000));
+    assert!(msi::find_msi(&fake, &function).is_none());
+
+    let table = FakeTable(RefCell::new([0xDEAD_BEEF; 64]));
+    capability.enable(&fake, &table, LOCATION, &[(0x0808_0000_0040, 0), (0x0808_0000_0040, 1)]).unwrap();
+    {
+        let entries = table.0.borrow();
+        assert_eq!(&entries[0..4], &[0x0000_0040, 0x0808, 0, 0], "entry 0: address low, high, data, unmasked");
+        assert_eq!(&entries[4..8], &[0x0000_0040, 0x0808, 1, 0], "entry 1");
+        // Entries past the ones programmed are not touched.
+        assert_eq!(entries[8], 0xDEAD_BEEF);
+    }
+    // MSI-X enabled, function mask cleared at the end; the control wrote Enable and
+    // Function Mask together first so nothing fired mid-table.
+    assert_eq!(fake.get(0, 3 << 3, 0x40) >> 16, 3 | 1 << 15);
+    let control_writes: Vec<u32> = fake.writes.borrow().iter().filter(|write| write.2 == 0x40).map(|write| write.3 >> 16).collect();
+    assert_eq!(control_writes, [3 | 1 << 15 | 1 << 14, 3 | 1 << 15]);
+
+    capability.set_masked(&table, 1, true);
+    assert_eq!(table.0.borrow()[7], 1);
+    capability.set_masked(&table, 1, false);
+    assert_eq!(table.0.borrow()[7], 0);
+
+    assert_eq!(capability.enable(&fake, &table, LOCATION, &[(0, 0); 5]), Err(MsiError::TooManyVectors { available: 4 }));
+    assert_eq!(capability.enable(&fake, &table, LOCATION, &[]), Err(MsiError::TooManyVectors { available: 4 }));
+}
+
+#[test]
+fn preparing_a_function_enables_memory_and_bus_master_and_disables_intx_without_touching_status() {
+    let fake = Fake::default();
+    function_with_capabilities(&fake);
+    // Status bits (upper half) are write-1-to-clear: they must be written as 0.
+    fake.set(0, 3 << 3, 0x04, 0x0000 | 1 << 20 | 1 << 31);
+    msi::prepare_function(&fake, LOCATION);
+    let command_write = fake.writes.borrow().iter().rev().find(|write| write.2 == 4).unwrap().3;
+    assert_eq!(command_write, 0x0006 | 1 << 10);
+}
+
+#[test]
+fn a_function_with_neither_capability_has_none() {
+    let fake = Fake::default();
+    fake.add(0, 3 << 3, 0x1044, OTHER_CLASS, ENDPOINT, &[]);
+    let function = found(&fake, &WINDOW, &[])[0];
+    assert!(msi::find_msi(&fake, &function).is_none());
+    assert!(msi::find_msix(&fake, &function).is_none());
 }

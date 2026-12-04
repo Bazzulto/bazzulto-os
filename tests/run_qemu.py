@@ -667,6 +667,21 @@ def pcie_enumeration_case(guest):
     return None
 
 
+def msi_selftest_case(guest):
+    """The kernel's own MSI and MSI-X self-tests passed (release 1.1 phase P5):
+    an edu device raised an MSI and a virtio-rng raised an MSI-X vector, each
+    reaching the CPU as an interrupt through the interrupt controller of this
+    configuration. `MSI_VIA` names it as the kernel logs it: `ITS` (GICv3 with
+    an ITS) or `GICv2m`, the default (GICv2 and GICv3 with v2m frames)."""
+    via = os.environ.get("MSI_VIA", "GICv2m")
+    log = guest.log()
+    for kind, device in (("MSI", "edu"), ("MSI-X", "virtio-rng")):
+        pattern = rf"\[msi\] self-test: {kind} vector of {device} \S+ fired \(INTID \d+ via {via}\)"
+        if not re.search(pattern, log):
+            return f"no {pattern!r} in the kernel log"
+    return None
+
+
 CASES = [
     ("sh: sequence",          "echo alpha; echo beta", 0, ["alpha", "beta"], ()),
     ("sh: command subst",     "echo al$(echo pha)", 0, ["alpha"], ()),
@@ -1154,6 +1169,7 @@ CASES = [
     # written and read back, Ctrl-C, the firmware's clock, a reboot and a
     # power-off through PSCI. Power-off ends the machine, so it is last.
     ("boot: PCIe functions are enumerated with their BARs", pcie_enumeration_case, 0, [], ()),
+    ("boot: MSI and MSI-X vectors reach the CPU", msi_selftest_case, 0, [], ()),
     ("boot: a file written is read back", "echo boot-subset > /home/user/boot-check; cat /home/user/boot-check; rm /home/user/boot-check", 0, ["boot-subset"], ()),
     ("boot: Ctrl-C stops a foreground command", "sleep 30", 130, [], ("interrupt",)),
     ("boot: the clock starts from the firmware's boot time", "date +%Y | grep -v '^1970$' > /dev/null && echo clock-set", 0, ["clock-set"], ()),

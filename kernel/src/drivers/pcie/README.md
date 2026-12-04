@@ -1,7 +1,7 @@
 # PCIe enumeration
 
 The code that finds every PCI Express function the firmware described and reads what firmware left in its configuration space: identity, class, Base Address Registers (BARs), bridge bus numbers and the capability list.
-It does not assign addresses, enable a device, route an interrupt or drive anything: MSI and MSI-X (phase P5) and the drivers that use the functions (virtio-pci in P6, then NVMe, AHCI and xHCI) start from the list this folder keeps.
+It does not assign addresses or drive anything: the drivers that use the functions (virtio-pci in P6, then NVMe, AHCI and xHCI) start from the list this folder keeps. It also gives a driver message-signalled interrupts (MSI and MSI-X, phase P5): see [MSI and MSI-X](#msi-and-msi-x) below and the walkthrough [what happens when a PCIe device raises a message-signalled interrupt](../../../../docs/explanation/walkthroughs/message-signalled-interrupt.md).
 
 Where the configuration space is comes from the firmware, never from the kernel: ACPI's MCFG table ([`../../firmware/acpi/mcfg.rs`](../../firmware/acpi/mcfg.rs)) or a devicetree `pci-host-ecam-generic` node ([`../../firmware/devicetree/machine.rs`](../../firmware/devicetree/machine.rs)), both reduced to the same `EcamWindow` in [`../../firmware/description.rs`](../../firmware/description.rs).
 `platform::init` hands the windows to `init` here; the HAL door for later drivers is [`../../hal/pcie.rs`](../../hal/pcie.rs).
@@ -15,6 +15,27 @@ Sources: PCI Express Base Specification (section numbers as recalled from revisi
 2. `config.rs` `size_bars`: how a BAR is sized and why firmware's assignment survives it.
 3. `config.rs` `enumerate`: buses, devices, multi-function and ARI.
 4. `mod.rs` `init`: the windows are walked, each function is logged, one with an unassigned BAR is refused.
+
+## MSI and MSI-X
+
+A driver asks `hal::pcie::enable_interrupts(device, &[(handler, argument); n])` and gets `n` vectors without knowing the interrupt controller. `interrupt.rs` `enable` does four things in order: find the function's MSI-X capability (preferred) or MSI capability, ask the firmware where its message goes (`hal::platform::msi_route`: ACPI IORT or devicetree `msi-map`), ask the interrupt controller for vectors (`arch::arm64::gic::msi::allocate`: a GICv3 ITS or a GICv2m frame), register the handlers and enable the vectors, then program the function (`msi.rs`). Why MSI replaces INTx, the ITS tables and how a DeviceID and an EventID become an LPI are in the walkthrough linked above.
+
+1. `interrupt.rs` header comment: the sequence from driver to function.
+2. `msi.rs` header comment: the two capability layouts as tables, and the enable order (function masked while the table is written, bus mastering on).
+3. `selftest.rs`: the proof. An `edu` device (QEMU's test device: a register write makes it send its MSI) proves MSI; a modern virtio-rng, driven through the smallest possible virtio-pci transport, proves MSI-X including the table in a BAR. The kernel logs `[msi] self-test: MSI vector of edu <addr> fired (INTID n via ITS|GICv2m)` and the MSI-X line, and `make test` and `make test-matrix` assert them on GICv3 + ITS, GICv3 + GICv2m and GICv2 + GICv2m, from the devicetree and from ACPI. Why these two devices: they are the simplest QEMU devices that can raise each kind of vector without a full driver (edu has no queue and no DMA; virtio-rng needs one queue and one buffer); P6's real virtio-pci driver replaces the virtio part.
+
+Every refusal prints `[msi] <ssss:bb:dd.f>: <reason>: device refused`: no capability, no controller named by the firmware, no vectors left, a doorbell above 4 GiB for a 32-bit MSI address.
+
+Contracts:
+
+- **No INTx.** A function with neither capability gets no interrupts.
+- **The function does the writing**, so Bus Master Enable must be on: `msi::prepare_function` sets it (and Memory Space Enable, and Interrupt Disable) writing only the Command half of the dword, because the Status half is write-1-to-clear.
+- **Handlers before enable, enable before the function.** `interrupt::enable` registers each handler, enables each vector at the controller and only then writes the message into the function, so the first interrupt finds its handler.
+- **Multi-message MSI needs consecutive, aligned vectors**: the function picks vector `i` by changing the low bits of the data. The allocators hand out a power-of-two block aligned to its size (a v2m run, or consecutive EventIDs from 0 with data 0).
+- **Vectors are never given back** and a function is enabled once: there is no hot-unplug.
+- **BARs are mapped at enumeration.** `init` maps every memory BAR of a usable function Device-nGnRE at the HHDM address of its CPU address (`Device::bar_virtual_address`), translating through the host bridge window (`translate_bar`); the MSI-X table is reached that way.
+- **MSI-X masking is per vector in the table; MSI masks only with Per-Vector Masking** (`DeviceInterrupts::set_masked` says so).
+- **DMA addresses** (the virtio-rng queue) are CPU physical addresses: no IOMMU is programmed ("Not in 1.1").
 
 ## What the boot log shows
 
@@ -67,13 +88,16 @@ sequenceDiagram
 | File | Role |
 |---|---|
 | `config.rs` | Pure (`core` only, host-tested): `ConfigSpace` trait, `Function`, `Bar`, `Capability` walk, BAR sizing and placement, ARI, `enumerate`. |
+| `msi.rs` | Pure (`core` only, host-tested): the MSI and MSI-X capability layouts, `prepare_function`, `Msi::enable`, `Msix::enable`, masking. |
+| `interrupt.rs` | `enable`: route, vectors, handlers, programming; `DeviceInterrupts`. |
+| `selftest.rs` | The edu (MSI) and virtio-rng (MSI-X) self-tests behind the `[msi] self-test:` lines. |
 | `mod.rs` | The kernel side: `Ecam` (volatile access through the HHDM), the list of usable `Device`s, the boot log, `init`. |
 
 ## Who calls it, and what it calls
 
-- Called by: `platform::init` (`init`, after the virtio devices, before IRQs are unmasked); later drivers through `hal::pcie::devices`.
+- Called by: `platform::init` (`init`, after the virtio devices, before IRQs are unmasked; `run_selftests` after they are unmasked); later drivers through `hal::pcie::devices` and `hal::pcie::enable_interrupts`.
 - Calls: the `firmware::description` values only; `drivers::uart` for the log.
-- Host tests: `userspace/libraries/bsl/bsl-tests/tests/pcie.rs` runs `enumerate` on a fake configuration space (BAR sizing, restores, unassigned and out-of-window BARs, bridges, multi-function, ARI, capability loops); `tests/acpi.rs` and `tests/devicetree.rs` read the MCFG and the `pci-host-ecam-generic` nodes of the fixtures.
+- Host tests: `userspace/libraries/bsl/bsl-tests/tests/pcie.rs` runs `enumerate` on a fake configuration space (BAR sizing, restores, unassigned and out-of-window BARs, bridges, multi-function, ARI, capability loops); the MSI and MSI-X cases of the same file run `msi.rs` on it; `tests/its.rs` checks the ITS command encodings; `tests/acpi.rs` and `tests/devicetree.rs` read the IORT, the ITS and MSI frames, `msi-map`, and the MCFG and the `pci-host-ecam-generic` nodes of the fixtures.
 
 ## Limitations
 
@@ -81,4 +105,6 @@ sequenceDiagram
 - Limitation: expansion ROM BARs and the bridge memory windows are not read.
 - Limitation: a header type 2 (CardBus) function is listed without BARs; Arm machines have none.
 - Limitation: `pci-host-cam-generic` (256 bytes per function) and controllers with their own layout (Raspberry Pi 4's `brcm,bcm2711-pcie`) are not read: such a machine has no PCIe here.
-- Limitation: devicetree `ranges` are checked but not yet used to translate BARs to CPU addresses; P6 maps BARs through `PciRange::cpu_address` once it needs it.
+- Limitation: under ACPI the host bridge windows are AML, so a BAR value is taken as a CPU address; under a devicetree `ranges` translate it (`Device::bar_cpu_address`).
+- Limitation: vectors are never released and an ITS keeps one collection (the boot PE): there is no hot-unplug and one CPU runs in 1.1. The ITS device table is flat, sized for the largest DeviceID of the enumerated functions; a two-level (indirect) table is not used, so an ITS that offers only indirect tables is refused.
+- Limitation: an ITS or redistributor that does not snoop its tables (Inner Shareable refused) is refused: cache maintenance is not implemented.

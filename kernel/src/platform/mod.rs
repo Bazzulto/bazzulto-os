@@ -43,7 +43,7 @@ use core::fmt::Write;
 use crate::arch::arm64::{cpu, gic, psci, timer};
 use crate::drivers::{pl031, uart};
 use crate::firmware::acpi;
-use crate::firmware::description::{ConsoleUart, EcamWindow, Interrupt, PciRange, PsciConduit, Region, TimerInterrupts, UartKind};
+use crate::firmware::description::{ConsoleUart, EcamWindow, Interrupt, MsiFrame, MsiRoute, PciRange, PsciConduit, Region, TimerInterrupts, UartKind};
 use crate::firmware::devicetree::fdt::Fdt;
 use crate::firmware::devicetree::machine as devicetree;
 use crate::limine::{MemmapResponse, MEMMAP_ACPI_NVS, MEMMAP_ACPI_RECLAIMABLE, MEMMAP_RESERVED_MAPPED};
@@ -105,6 +105,29 @@ impl Machine {
         match self {
             Machine::Acpi(_) => Vec::new(),
             Machine::Devicetree(machine) => machine.pci_ranges().collect(),
+        }
+    }
+
+    /// Where the MSIs of requester ID `requester_id` on PCI segment
+    /// `segment` go (ACPI IORT or MADT, devicetree `msi-map` or `msi-parent`).
+    fn msi_route(&self, segment: u16, requester_id: u32) -> Option<MsiRoute> {
+        match self {
+            Machine::Acpi(machine) => machine.msi_route(segment, requester_id),
+            Machine::Devicetree(machine) => machine.msi_route(segment, requester_id),
+        }
+    }
+
+    fn its_frames(&self) -> Vec<Region> {
+        match self {
+            Machine::Acpi(machine) => machine.its_frames().collect(),
+            Machine::Devicetree(machine) => machine.its_frames().collect(),
+        }
+    }
+
+    fn msi_frames(&self) -> Vec<MsiFrame> {
+        match self {
+            Machine::Acpi(machine) => machine.msi_frames().collect(),
+            Machine::Devicetree(machine) => machine.msi_frames().collect(),
         }
     }
 
@@ -310,6 +333,12 @@ pub fn for_each_device_region(visit: impl FnMut(Region)) {
     machine().for_each_device_region(visit);
 }
 
+/// Where the MSIs of requester ID `requester_id` on PCI segment `segment`
+/// go, or `None` when the firmware names no controller for it.
+pub fn msi_route(segment: u16, requester_id: u32) -> Option<MsiRoute> {
+    machine().msi_route(segment, requester_id)
+}
+
 /// The console UART the firmware names (ACPI SPCR, devicetree `/chosen`
 /// `stdout-path`), if the kernel has a driver for it.
 pub fn console_uart() -> Option<ConsoleUart> {
@@ -424,12 +453,21 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
         }
     }
 
-    // PCIe: every function behind the described ECAM windows (P4). Their
-    // MSI targets and drivers come in later phases.
+    // PCIe: every function behind the described ECAM windows (P4), then the
+    // message-signalled interrupt targets they route to (P5). Their drivers
+    // come in later phases.
     crate::drivers::pcie::init(hhdm_offset, &machine.ecam_windows(), &machine.pci_ranges());
+    let routes: Vec<MsiRoute> = crate::drivers::pcie::devices()
+        .iter()
+        .filter_map(|device| machine.msi_route(device.function.location.segment, device.requester_id()))
+        .collect();
+    gic::msi::init(hhdm_offset, &machine.its_frames(), &machine.msi_frames(), &routes);
 
     crate::arch::arm64::exceptions::exceptions_init();
     uart::puts("Exceptions: vectors set, IRQs unmasked\r\n");
+
+    // The MSI and MSI-X self-tests need IRQs on.
+    crate::drivers::pcie::run_selftests();
 }
 
 /// Log what the firmware described: the lines a reader checks first when

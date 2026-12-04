@@ -383,20 +383,7 @@ pub unsafe fn memory_init(
     // page as Device memory, except the 2 MiB-aligned parts of a large
     // range (a PCIe ECAM window), which take one block each.
     crate::hal::platform::for_each_device_region(|region| {
-        let mut pa = address::align_down(region.base, page_size);
-        while pa < region.base + region.size {
-            let phys_addr = PhysicalAddress::new(pa);
-            let virt_addr = phys_addr.to_virtual(hhdm_offset);
-            if pa & (BLOCK_SIZE_2MIB - 1) == 0 && pa + BLOCK_SIZE_2MIB <= region.base + region.size {
-                page_table.map_block(virt_addr, phys_addr, PAGE_FLAGS_KERNEL_DEVICE_BLOCK, &mut phys).ok();
-                pa += BLOCK_SIZE_2MIB;
-                continue;
-            }
-            page_table
-                .map(virt_addr, phys_addr, PAGE_FLAGS_KERNEL_DEVICE, &mut phys)
-                .ok();
-            pa += page_size;
-        }
+        map_device_range(&mut page_table, &mut phys, hhdm_offset, region.base, region.size);
     });
 
     // --- Step 3: activate ---
@@ -420,6 +407,37 @@ pub unsafe fn memory_init(
     });
 
     Ok(())
+}
+
+/// Map the physical range `base..base + size` as Device-nGnRE at its HHDM
+/// address, page by page except for the 2 MiB-aligned parts of a large
+/// range, which take one block each.
+fn map_device_range(page_table: &mut PageTable, phys: &mut PhysicalAllocator, hhdm_offset: u64, base: u64, size: u64) {
+    use virtual_memory::{BLOCK_SIZE_2MIB, PAGE_FLAGS_KERNEL_DEVICE, PAGE_FLAGS_KERNEL_DEVICE_BLOCK};
+    let page_size = physical::read_page_size();
+    let mut pa = address::align_down(base, page_size);
+    while pa < base + size {
+        let phys_addr = PhysicalAddress::new(pa);
+        let virt_addr = phys_addr.to_virtual(hhdm_offset);
+        if pa & (BLOCK_SIZE_2MIB - 1) == 0 && pa + BLOCK_SIZE_2MIB <= base + size {
+            page_table.map_block(virt_addr, phys_addr, PAGE_FLAGS_KERNEL_DEVICE_BLOCK, phys).ok();
+            pa += BLOCK_SIZE_2MIB;
+            continue;
+        }
+        page_table.map(virt_addr, phys_addr, PAGE_FLAGS_KERNEL_DEVICE, phys).ok();
+        pa += page_size;
+    }
+}
+
+/// Map a device register range that was not known to `memory_init`: a PCIe
+/// BAR, whose address is found by enumeration, after the page table is up.
+///
+/// # Safety
+/// Boot context: no other code may be using the kernel page table (same
+/// rule as `with_kernel_page_table`). The range must be device memory the
+/// kernel is allowed to touch.
+pub unsafe fn map_device_region(hhdm_offset: u64, base: u64, size: u64) {
+    with_kernel_page_table(|page_table, phys| map_device_range(page_table, phys, hhdm_offset, base, size));
 }
 
 /// Provide exclusive access to the heap, page table, and physical allocator.

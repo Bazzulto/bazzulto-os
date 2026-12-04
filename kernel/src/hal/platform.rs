@@ -7,7 +7,7 @@
 // on the boot CPU (the only CPU that runs in release 1.1). All three
 // forward to `platform`.
 
-use crate::firmware::description::Region;
+use crate::firmware::description::{MsiRoute, Region};
 
 /// See `platform::discover`.
 ///
@@ -37,4 +37,12 @@ pub fn for_each_device_region(visit: impl FnMut(Region)) {
 /// and after the boot CPU's per-CPU block is set.
 pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
     crate::platform::init(hhdm_offset, boot_time);
+}
+
+/// Where the message-signalled interrupts of the PCIe function with
+/// requester ID `requester_id` on PCI segment `segment` go: an ITS and the
+/// DeviceID it knows the function by, or a GICv2m frame. `None`: the
+/// firmware names no controller for it (the function gets no interrupts).
+pub fn msi_route(segment: u16, requester_id: u32) -> Option<MsiRoute> {
+    crate::platform::msi_route(segment, requester_id)
 }

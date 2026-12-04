@@ -119,14 +119,18 @@ debt"; aquí, lo que queda de la fase P3 (ACPI, bz-i35.3):
   en el host; ninguna configuración de QEMU la tiene, y el driver solo
   admite registros de 1 o 4 bytes (un SPCR con acceso de 2 bytes deja la
   consola muda).
-- IORT y PPTT no se leen todavía (P5; la PPTT no hace falta con una sola
-  CPU). Las estructuras ITS y marco MSI del MADT se leen y se
-  muestran, pero nada las usa hasta P5.
+- La PPTT no se lee (no hace falta con una sola CPU).
+- MSI (P5): los vectores nunca se liberan (no hay hot-unplug); el ITS usa una
+  tabla de dispositivos plana (sin tabla indirecta) y una sola colección (la
+  CPU de arranque); un ITS o redistribuidor que no admite Inner Shareable se
+  rechaza porque no hay mantenimiento de caché. El self-test de
+  `drivers/pcie/selftest.rs` lleva un transporte virtio-pci mínimo que P6
+  sustituye por el driver real.
 - PCIe (P4): la enumeración recorre todos los buses de cada ventana ECAM
   asumiendo que leer una función ausente devuelve todo unos; un controlador
-  que lanza SError no está soportado. Las direcciones PCI de los BAR no se
-  traducen a direcciones de CPU (los `ranges` del devicetree se usan solo
-  para comprobar; lo necesita P6 al mapear un BAR). Las capacidades
+  que lanza SError no está soportado. Bajo ACPI las direcciones PCI de los BAR se
+  toman como direcciones de CPU (los `ranges` solo existen en devicetree, que
+  sí los usa desde P5 para mapear los BAR). Las capacidades
   extendidas solo se leen para ARI.
 - No hay volcado de tablas ACPI de una máquina real (las de la Raspberry Pi 4
   son plantillas del firmware): ver `tests/firmware/README.md`, "Wanted".

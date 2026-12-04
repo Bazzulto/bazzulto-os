@@ -125,6 +125,26 @@ The floating-point and vector registers `v0`-`v31` plus FPCR and FPSR.
 A syscall that lets a thread sleep until a word in user memory changes (`FUTEX_WAIT`) and wake sleepers (`FUTEX_WAKE`); locks are taken in user space without a syscall when uncontended.
 Implemented by `sys_futex` in [`kernel/src/systemcalls/threads.rs`](../kernel/src/systemcalls/threads.rs).
 
+**DeviceID.**
+The number a GICv3 ITS knows a message-signalled interrupt source by. The platform derives it from the PCIe requester ID: ACPI's IORT or a devicetree `msi-map` give the mapping, so a device cannot pick another's.
+See [`kernel/src/firmware/acpi/iort.rs`](../kernel/src/firmware/acpi/iort.rs) `Iort::its_route` and the [walkthrough](explanation/walkthroughs/message-signalled-interrupt.md).
+
+**IORT (IO Remapping Table).**
+The ACPI table (Arm DEN0049) that maps device identifiers to the interrupt controller (ITS DeviceIDs) and to IOMMUs. Bazzulto reads it only to find a PCIe function's ITS and DeviceID.
+See [`kernel/src/firmware/acpi/iort.rs`](../kernel/src/firmware/acpi/iort.rs).
+
+**ITS (Interrupt Translation Service) and LPI.**
+The GICv3 block that turns "device d wrote EventID e" into a Locality-specific Peripheral Interrupt (an INTID from 8192) through tables in memory (device table, per-device ITT, collection table) that software fills with commands.
+See [`kernel/src/arch/arm64/gic/its.rs`](../kernel/src/arch/arm64/gic/its.rs) and the [walkthrough](explanation/walkthroughs/message-signalled-interrupt.md).
+
+**GICv2m.**
+A frame (4 KiB) for GICv2, or a GICv3 without an ITS, whose `MSI_SETSPI_NS` register makes a written SPI number pending: the simple way to receive MSIs.
+See [`kernel/src/arch/arm64/gic/v2m.rs`](../kernel/src/arch/arm64/gic/v2m.rs).
+
+**MSI / MSI-X (message-signalled interrupts).**
+A PCIe function raises an interrupt by writing a value to an address instead of using a shared INTx wire; MSI-X has a table in a BAR with one entry per vector, MSI keeps one message in the capability.
+See [`kernel/src/drivers/pcie/msi.rs`](../kernel/src/drivers/pcie/msi.rs) and the [walkthrough](explanation/walkthroughs/message-signalled-interrupt.md).
+
 **GIC (Generic Interrupt Controller).**
 ARM's interrupt controller: the distributor routes interrupts, and the CPU interface (GICv2) or redistributor (GICv3) delivers them to a core.
 See [`kernel/src/arch/arm64/gic/gicv2.rs`](../kernel/src/arch/arm64/gic/gicv2.rs) and [`gicv3.rs`](../kernel/src/arch/arm64/gic/gicv3.rs); spec IHI 0048.

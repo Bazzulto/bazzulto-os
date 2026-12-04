@@ -131,3 +131,28 @@ pub struct PciRange {
     pub cpu_address: u64,
     pub size: u64,
 }
+
+/// A GICv2m MSI frame (the register block of the GICv2m extension, BSA
+/// DEN0094 Appendix I): a 4 KiB frame whose `MSI_SETSPI_NS` register turns
+/// a write into a Shared Peripheral Interrupt. `spis` is the `(first INTID,
+/// count)` of the SPIs the frame owns when the firmware states them (MADT
+/// `SPI Base`/`SPI Count` with flag bit 0, devicetree `arm,msi-base-spi` and
+/// `arm,msi-num-spis`); `None` means "read `MSI_TYPER`".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsiFrame {
+    pub registers: Region,
+    pub spis: Option<(u32, u32)>,
+}
+
+/// Where a PCIe function's message-signalled interrupts go, and how the
+/// controller names the function. The firmware gives this per requester ID
+/// (`bus << 8 | device << 3 | function`, PCIe Base §2.2.6.2): ACPI through
+/// the IORT, a devicetree through `msi-map` or `msi-parent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsiRoute {
+    /// A GICv3 ITS (its control frame at `registers`); `device_id` is the
+    /// DeviceID the ITS sees for this function.
+    Its { registers: u64, device_id: u32 },
+    /// A GICv2m frame at `registers`; it needs no DeviceID.
+    Frame { registers: u64 },
+}

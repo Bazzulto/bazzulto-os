@@ -24,6 +24,8 @@ mod description;
 mod fadt;
 #[path = "../../../../../kernel/src/firmware/acpi/gtdt.rs"]
 mod gtdt;
+#[path = "../../../../../kernel/src/firmware/acpi/iort.rs"]
+mod iort;
 #[path = "../../../../../kernel/src/firmware/acpi/machine.rs"]
 mod machine;
 #[path = "../../../../../kernel/src/firmware/acpi/madt.rs"]
@@ -35,7 +37,7 @@ mod spcr;
 #[path = "../../../../../kernel/src/firmware/acpi/tables.rs"]
 mod tables;
 
-use description::{ConsoleUart, EcamWindow, Interrupt, PsciConduit, Region, TimerInterrupts, Trigger, UartKind};
+use description::{ConsoleUart, EcamWindow, Interrupt, MsiRoute, PsciConduit, Region, TimerInterrupts, Trigger, UartKind};
 use machine::{describe, InterruptController, MachineDescription};
 use madt::{Gicc, Gicd, Madt, MsiFrame};
 use spcr::Console;
@@ -181,6 +183,8 @@ fn qemu_virt_default_gicv2_with_v2m() {
             Region { base: 0x0800_0000, size: 0x1000 },
             Region { base: 0x0801_0000, size: 0x2000 },
             Region { base: 0x0900_0000, size: 0x1000 },
+            // The GICv2m frame.
+            Region { base: 0x0802_0000, size: 0x1000 },
             // The MCFG's ECAM window: buses 0-255, 1 MiB each.
             Region { base: 0x40_1000_0000, size: 0x1000_0000 },
         ]
@@ -667,4 +671,192 @@ fn a_broken_mcfg_stops_describe() {
     let mut bad = fixture("qemu-virt/acpi/MCFG");
     bad[9] = bad[9].wrapping_add(1);
     assert_eq!(tables(bad).err(), Some(Refusal::Checksum("MCFG")));
+}
+
+// ---------------------------------------------------------------------------
+// MSI targets (release 1.1 phase P5): MADT ITS and MSI frames, the IORT
+// ---------------------------------------------------------------------------
+
+/// The tables edk2 installed on QEMU `virt` (tests/firmware/README.md,
+/// "qemu-virt/acpi-edk2").
+fn edk2(names: &[&str]) -> Vec<Vec<u8>> {
+    names.iter().map(|name| fixture(&format!("qemu-virt/acpi-edk2/{name}"))).collect()
+}
+
+#[test]
+fn qemu_virt_gicv3_its_gets_its_and_the_requester_id_as_device_id() {
+    let mut tables = qemu(&["FACP", "GTDT", "SPCR", "MCFG"]);
+    tables.extend(edk2(&["APIC.gicv3-its", "IORT.gicv3-its"]));
+    let memory = Memory::new(&tables);
+    let description = memory.describe(0).expect("bootable ACPI tables");
+    assert_eq!(description.its_frames().collect::<Vec<_>>(), vec![Region { base: 0x0808_0000, size: 0x2_0000 }]);
+    assert_eq!(description.msi_frames().count(), 0);
+    // Requester ID 0x0108 is 00:21.0; the IORT maps 0..0xFFFF to DeviceIDs 0.. unchanged.
+    assert_eq!(description.msi_route(0, 0x0108), Some(MsiRoute::Its { registers: 0x0808_0000, device_id: 0x0108 }));
+    assert_eq!(description.msi_route(0, 0x4100), Some(MsiRoute::Its { registers: 0x0808_0000, device_id: 0x4100 }));
+    // The IORT describes segment 0 only.
+    assert_eq!(description.msi_route(1, 0x0108), None);
+    // The ITS control and translation frames are mapped like any device.
+    assert!(regions(&description).contains(&Region { base: 0x0808_0000, size: 0x2_0000 }));
+}
+
+#[test]
+fn qemu_virt_v2m_machines_route_to_the_frame_without_a_device_id() {
+    let mut tables = qemu(&["FACP", "GTDT", "SPCR", "MCFG"]);
+    tables.extend(edk2(&["APIC.gicv3-v2m", "IORT.gicv3-v2m"]));
+    let memory = Memory::new(&tables);
+    let description = memory.describe(0).expect("bootable ACPI tables");
+    assert_eq!(description.its_frames().count(), 0);
+    assert_eq!(
+        description.msi_frames().collect::<Vec<_>>(),
+        vec![description::MsiFrame { registers: Region { base: 0x0802_0000, size: 0x1000 }, spis: Some((80, 64)) }]
+    );
+    // This IORT has a root complex and no ID mappings: no ITS route, so the frame.
+    assert_eq!(description.msi_route(0, 0x0108), Some(MsiRoute::Frame { registers: 0x0802_0000 }));
+
+    // The default GICv2 machine: QEMU's own APIC and IORT.
+    let memory = Memory::new(&qemu(&["FACP", "APIC", "GTDT", "SPCR", "MCFG", "IORT"]));
+    let description = memory.describe(0).expect("bootable ACPI tables");
+    assert_eq!(description.msi_route(0, 0x0008), Some(MsiRoute::Frame { registers: 0x0802_0000 }));
+}
+
+#[test]
+fn a_machine_without_its_or_frame_has_no_msi_route() {
+    // GICv3 with its=off and no MSI frame (QEMU's APIC.its_off).
+    let memory = Memory::new(&qemu(&["FACP", "APIC.its_off", "GTDT", "SPCR", "IORT.its_off"]));
+    let description = memory.describe(0).expect("bootable ACPI tables");
+    assert_eq!(description.msi_route(0, 0x0008), None);
+}
+
+/// Append an IORT node: type, revision, mapping count, node-specific bytes
+/// from offset 16, then the mappings `(input base, id count - 1, output
+/// base, output reference, flags)`. Returns the node's offset in the table.
+fn iort_node(table: &mut Vec<u8>, node_type: u8, specific: &[u8], mappings: &[(u32, u32, u32, u32, u32)]) -> usize {
+    let offset = table.len();
+    let mapping_array = 16 + specific.len();
+    let length = mapping_array + mappings.len() * 20;
+    table.push(node_type);
+    table.extend_from_slice(&(length as u16).to_le_bytes());
+    table.push(0);
+    table.extend_from_slice(&0u32.to_le_bytes());
+    table.extend_from_slice(&(mappings.len() as u32).to_le_bytes());
+    table.extend_from_slice(&(if mappings.is_empty() { 0 } else { mapping_array as u32 }).to_le_bytes());
+    table.extend_from_slice(specific);
+    for (input, count, output, reference, flags) in mappings {
+        for value in [input, count, output, reference, flags] {
+            table.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    offset
+}
+
+fn iort_table(build: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut table = vec![0u8; 48];
+    table[0..4].copy_from_slice(b"IORT");
+    table[8] = 5;
+    table[10..16].copy_from_slice(b"BZTEST");
+    table[40..44].copy_from_slice(&48u32.to_le_bytes());
+    build(&mut table);
+    let nodes = {
+        let mut count = 0u32;
+        let mut at = 48;
+        while at < table.len() {
+            at += u16::from_le_bytes([table[at + 1], table[at + 2]]) as usize;
+            count += 1;
+        }
+        count
+    };
+    table[36..40].copy_from_slice(&nodes.to_le_bytes());
+    rechecked(table)
+}
+
+fn iort_of(bytes: &[u8]) -> Result<iort::Iort<'_>, Refusal> {
+    iort::Iort::new(Table::new(bytes, "IORT").unwrap())
+}
+
+/// A root complex node's fixed fields: memory access properties, ATS
+/// attribute, segment number, address size limit and padding to 36 bytes
+/// less the 16-byte header.
+fn root_complex(segment: u32) -> Vec<u8> {
+    let mut specific = vec![0u8; 20];
+    specific[12..16].copy_from_slice(&segment.to_le_bytes());
+    specific
+}
+
+#[test]
+fn iort_follows_an_smmu_and_skips_single_mappings_where_they_are_not_allowed() {
+    // Layout: ITS group at 48 (24 bytes, ITS 7), SMMUv3 at 72 mapping IDs
+    // 0x100..=0x1FF to 0x2000.. at the ITS group, root complex of segment 3
+    // mapping 0..=0xFFF to 0x100.. at the SMMU. The SMMU also carries a
+    // single mapping, which is a firmware bug on that node type and is ignored.
+    let table = iort_table(|table| {
+        let mut group = Vec::new();
+        group.extend_from_slice(&1u32.to_le_bytes());
+        group.extend_from_slice(&7u32.to_le_bytes());
+        let its = iort_node(table, 0, &group, &[]);
+        assert_eq!(its, 48);
+        let smmu = iort_node(table, 4, &[0u8; 40], &[(0, 0, 0x9999, its as u32, 1), (0x100, 0xFF, 0x2000, its as u32, 0)]);
+        iort_node(table, 2, &root_complex(3), &[(0, 0xFFF, 0x100, smmu as u32, 0)]);
+    });
+    let iort = iort_of(&table).expect("well-formed IORT");
+    // ID 0x10 -> 0x110 at the SMMU -> 0x2010 at the ITS.
+    assert_eq!(iort.its_route(3, 0x10), Some(iort::ItsRoute { its_identifier: 7, device_id: 0x2010 }));
+    assert_eq!(iort.its_route(3, 0xFF), Some(iort::ItsRoute { its_identifier: 7, device_id: 0x20FF }));
+    // ID 0x100 becomes 0x200 at the SMMU, past its mapping's range (0x100..=0x1FF).
+    assert_eq!(iort.its_route(3, 0x100), None);
+    // ID 0x1000 is outside the root complex range.
+    assert_eq!(iort.its_route(3, 0x1000), None);
+    // Wrong segment.
+    assert_eq!(iort.its_route(0, 0x10), None);
+}
+
+#[test]
+fn iort_single_mapping_on_a_root_complex_ignores_the_input_id() {
+    let table = iort_table(|table| {
+        let mut group = Vec::new();
+        group.extend_from_slice(&2u32.to_le_bytes());
+        group.extend_from_slice(&4u32.to_le_bytes());
+        group.extend_from_slice(&5u32.to_le_bytes());
+        let its = iort_node(table, 0, &group, &[]);
+        iort_node(table, 2, &root_complex(0), &[(0, 0, 0x42, its as u32, 1)]);
+    });
+    let iort = iort_of(&table).unwrap();
+    // The first ITS of the group serves the device.
+    assert_eq!(iort.its_route(0, 0xABCD), Some(iort::ItsRoute { its_identifier: 4, device_id: 0x42 }));
+}
+
+#[test]
+fn iort_refusals() {
+    let well_formed = iort_table(|table| {
+        let its = iort_node(table, 0, &[1, 0, 0, 0, 0, 0, 0, 0], &[]);
+        iort_node(table, 2, &root_complex(0), &[(0, 0xFFFF, 0, its as u32, 0)]);
+    });
+    assert!(iort_of(&well_formed).is_ok());
+
+    // A node Length past the end of the table.
+    let mut broken = well_formed.clone();
+    broken[48 + 1] = 0xFF;
+    assert!(matches!(iort_of(&rechecked(broken)), Err(Refusal::Malformed("IORT", _))));
+    // A mapping array outside its node.
+    let mut broken = well_formed.clone();
+    let root_complex_at = 48 + 24;
+    broken[root_complex_at + 8..root_complex_at + 12].copy_from_slice(&9u32.to_le_bytes());
+    assert!(matches!(iort_of(&rechecked(broken)), Err(Refusal::Malformed("IORT", _))));
+    // An ITS group that claims more ITSs than it holds.
+    let mut broken = well_formed.clone();
+    broken[48 + 16..48 + 20].copy_from_slice(&9u32.to_le_bytes());
+    assert!(matches!(iort_of(&rechecked(broken)), Err(Refusal::Malformed("IORT", _))));
+    // A table shorter than its fixed fields.
+    let mut short = well_formed[..40].to_vec();
+    short = rechecked(short);
+    assert!(matches!(iort_of(&short), Err(Refusal::Malformed("IORT", _))));
+    // A mapping loop (two SMMUs pointing at each other) ends, finding nothing.
+    let looping = iort_table(|table| {
+        let first = table.len();
+        let second = first + 16 + 40 + 20;
+        iort_node(table, 4, &[0u8; 40], &[(0, 0xFFFF, 0, second as u32, 0)]);
+        iort_node(table, 4, &[0u8; 40], &[(0, 0xFFFF, 0, first as u32, 0)]);
+        iort_node(table, 2, &root_complex(0), &[(0, 0xFFFF, 0, first as u32, 0)]);
+    });
+    assert_eq!(iort_of(&looping).unwrap().its_route(0, 1), None);
 }

@@ -19,7 +19,8 @@
 //     D --> U["/chosen stdout-path: PL011 or 16550"]
 //     D --> P["/psci: hvc or smc"]
 //     D --> R["arm,pl031 (optional)"]
-//     D --> E["pci-host-ecam-generic (optional): reg, bus-range, ranges"]
+//     D --> E["pci-host-ecam-generic (optional): reg, bus-range, ranges, msi-map"]
+//     D --> M["arm,gic-v3-its and arm,gic-v2m-frame (optional): MSI controllers"]
 //     G --> I["interrupts: interrupt-parent, interrupt-map"]
 //     U --> I
 //     T --> I
@@ -45,7 +46,8 @@ use super::fdt::{cell, read_cells, Fdt, Node};
 // The values ACPI and the devicetree both produce (`firmware/description.rs`),
 // re-exported so callers of this reader find them here too.
 pub use super::description::{
-    ConsoleUart, EcamWindow, Interrupt, PciRange, PciSpace, PsciConduit, Region, TimerInterrupts, Trigger, UartKind,
+    ConsoleUart, EcamWindow, Interrupt, MsiFrame, MsiRoute, PciRange, PciSpace, PsciConduit, Region, TimerInterrupts,
+    Trigger, UartKind,
 };
 
 /// The interrupt controller the devicetree describes.
@@ -557,7 +559,88 @@ fn describe_console<'a>(gic: Node<'a>, node: Node<'a>) -> Console<'a> {
     }
 }
 
+/// An ITS has two 64 KiB frames: the control frame, then the translation
+/// frame holding `GITS_TRANSLATER` (GIC IHI 0069, "The ITS register map");
+/// the node's `reg` names the control frame and spans both (binding
+/// `interrupt-controller/arm,gic-v3.yaml`, ITS child node).
+const ITS_COMPATIBLE: &str = "arm,gic-v3-its";
+const V2M_COMPATIBLE: &str = "arm,gic-v2m-frame";
+
+/// The MSI controller `phandle` names (binding `msi-controller.yaml`), as
+/// the route its function's MSIs take. An ITS gives `device_id`; a GICv2m
+/// frame needs none.
+fn msi_controller(tree: Fdt, phandle: u32, device_id: u32) -> Option<MsiRoute> {
+    let node = tree.find_phandle(phandle)?;
+    let registers = first_region(node)?.base;
+    if node.is_compatible(ITS_COMPATIBLE) {
+        Some(MsiRoute::Its { registers, device_id })
+    } else if node.is_compatible(V2M_COMPATIBLE) {
+        Some(MsiRoute::Frame { registers })
+    } else {
+        None
+    }
+}
+
+/// The MSI route of requester ID `requester_id` behind host bridge `node`.
+///
+/// `msi-map` (the Linux binding `pci/pci-msi.txt`, whose text moved to the
+/// devicetree-schema `pci-host-bridge.yaml`; the exact file name is not
+/// verified here) is a list of `<rid-base msi-controller msi-base
+/// length>`: a requester ID `r` with `r & msi-map-mask` (default all ones)
+/// in `rid-base .. rid-base + length` becomes `msi-base + (r - rid-base)`
+/// at the controller, which is the ITS DeviceID. `msi-base` takes the
+/// controller's `#msi-cells` cells (1 for an ITS); a GICv2m frame has no
+/// such property, the entry is still four cells and `msi-base` is unused.
+/// Without `msi-map`, `msi-parent = <&controller>` names one controller for
+/// every function, and the DeviceID is the requester ID itself.
+fn host_msi_route(tree: Fdt, node: Node, requester_id: u32) -> Option<MsiRoute> {
+    if let Some(map) = node.property("msi-map") {
+        let mask = node.property_u32("msi-map-mask").unwrap_or(u32::MAX);
+        let masked = requester_id & mask;
+        let mut entries = map;
+        while entries.len() >= 16 {
+            let (rid_base, phandle, msi_base, length) = (cell(entries, 0)?, cell(entries, 1)?, cell(entries, 2)?, cell(entries, 3)?);
+            entries = &entries[16..];
+            if masked >= rid_base && (masked - rid_base) < length {
+                return msi_controller(tree, phandle, msi_base + (masked - rid_base));
+            }
+        }
+        return None;
+    }
+    let phandle = cell(node.property("msi-parent")?, 0)?;
+    msi_controller(tree, phandle, requester_id)
+}
+
 impl<'a> MachineDescription<'a> {
+    /// The MSI route of requester ID `requester_id` on PCI segment
+    /// `segment`, or `None` when its host bridge names no controller for it.
+    pub fn msi_route(&self, segment: u16, requester_id: u32) -> Option<MsiRoute> {
+        let (_, node) = ecam_hosts(self.tree)
+            .enumerate()
+            .find(|(index, node)| ecam_window(*node, *index).is_ok_and(|window| window.segment == segment))?;
+        host_msi_route(self.tree, node, requester_id)
+    }
+
+    /// The control frame of every enabled ITS node.
+    pub fn its_frames(&self) -> impl Iterator<Item = Region> + 'a {
+        self.tree
+            .nodes()
+            .filter(|node| node.is_enabled() && node.is_compatible(ITS_COMPATIBLE))
+            .filter_map(first_region)
+    }
+
+    /// Every enabled GICv2m frame; `arm,msi-base-spi` and `arm,msi-num-spis`
+    /// (binding `arm,gic.yaml`, v2m child node) override `MSI_TYPER`.
+    pub fn msi_frames(&self) -> impl Iterator<Item = MsiFrame> + 'a {
+        self.tree.nodes().filter(|node| node.is_enabled() && node.is_compatible(V2M_COMPATIBLE)).filter_map(|node| {
+            let spis = match (node.property_u32("arm,msi-base-spi"), node.property_u32("arm,msi-num-spis")) {
+                (Some(base), Some(count)) => Some((base, count)),
+                _ => None,
+            };
+            Some(MsiFrame { registers: first_region(node)?, spis })
+        })
+    }
+
     /// Every ECAM window, in devicetree order; `describe` checked them.
     pub fn ecam_windows(&self) -> impl Iterator<Item = EcamWindow> + 'a {
         ecam_hosts(self.tree).enumerate().filter_map(|(index, node)| ecam_window(node, index).ok())
@@ -602,6 +685,8 @@ impl<'a> MachineDescription<'a> {
             visit(rtc);
         }
         self.virtio_mmio_nodes().for_each(|node| visit(node.registers));
+        self.its_frames().for_each(&mut visit);
+        self.msi_frames().for_each(|frame| visit(frame.registers));
         self.ecam_windows().for_each(|window| visit(window.region()));
     }
 }

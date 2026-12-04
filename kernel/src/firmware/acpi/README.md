@@ -27,6 +27,7 @@ flowchart LR
     X --> G["GTDT §5.2.25: timer GSIVs and flags"]
     X --> S["SPCR (optional): console UART"]
     X --> C["MCFG (optional): ECAM windows"]
+    X --> O["IORT (optional): requester ID to ITS and DeviceID"]
     F --> D["MachineDescription"]
     M --> D
     G --> D
@@ -77,7 +78,7 @@ A missing timer interrupt is refused by `platform::discover` for the timer the k
 
 - **ACPI first, never mixed.** When Limine returns an RSDP the devicetree is ignored, even if there is one (baseline §1 rule 1).
 - **Check once, then trust.** `Table::new` cuts each table to its `Length`; `Madt::new` checks every structure's `Length` before any iterator walks them.
-- **Every checksum of a table the kernel reads is checked.** Tables the kernel does not read (DSDT, IORT until P5) are not.
+- **Every checksum of a table the kernel reads is checked.** Tables the kernel does not read (DSDT) are not.
 - **Older tables are accepted when every field read exists in their revision**: QEMU's FADT is 6.3 and its SPCR revision 2 (baseline §13).
 - **`GIC version` 0** ("not specified") is taken as a GICv3; the driver then checks `GICD_PIDR2.ArchRev` and refuses anything but 3 or 4 (baseline §5).
 - **Polarity is read, not used.** The GIC programs only edge or level (`Trigger`).
@@ -90,6 +91,7 @@ A missing timer interrupt is refused by `platform::discover` for the timer the k
 | `mod.rs` | Module list. |
 | `tables.rs` | Little-endian field reads, checksums, `Table`, the RSDP (`xsdt_address`), `Xsdt` (`find`, `require`), `Refusal`. |
 | `fadt.rs` | `ARM_BOOT_ARCH`: PSCI and its conduit. |
+| `iort.rs` | The IORT: nodes, ID mappings, `Iort::its_route` (root complex to ITS group, through SMMUs, to a DeviceID). Layout as a table in the header comment. |
 | `madt.rs` | GICC, GICD, GICR, GIC ITS and GIC MSI frame structures; `Redistributors`. |
 | `gtdt.rs` | The EL1 virtual and EL2 physical timer interrupts. |
 | `spcr.rs` | The console UART: PL011, Arm Generic UART or 16550. |
@@ -99,6 +101,6 @@ A missing timer interrupt is refused by `platform::discover` for the timer the k
 ## Limitations
 
 - Limitation: no AML, so nothing described only in the DSDT or an SSDT is found: virtio-mmio devices, an ACPI RTC, PCIe `_TRA` offsets and `_CCA` (decision D4; baseline "Risks").
-- Limitation: MCFG and IORT are not read yet (phases P4 and P5), nor the PPTT (topology, not needed while one CPU runs).
+- Limitation: the PPTT is not read (topology, not needed while one CPU runs).
 - Limitation: the GTDT's memory-mapped timers and watchdogs (platform timer structures) are not read; the kernel uses the PE timers only.
 - Limitation: the Raspberry Pi 4 tables are firmware templates; no `acpidump` of a machine other than QEMU is in `tests/firmware/` yet (README "Wanted").

@@ -32,3 +32,8 @@ path = "tests/acpi.rs"
 [[test]]
 name = "pcie"
 path = "tests/pcie.rs"
+
+# The ITS command encoders (kernel/src/arch/arm64/gic/its_command.rs).
+[[test]]
+name = "its"
+path = "tests/its.rs"

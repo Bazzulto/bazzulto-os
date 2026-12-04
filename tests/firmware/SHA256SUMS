@@ -1,4 +1,8 @@
 5bee4d1abff193c3d03ccecea05b4e3c820e2567fe079f72cf926c3e004e98e8  ./arm-fvp-base-revc/dtb/fvp-base-revc.dtb
+f3d5216863aad4f6f25c793c6afdacc88ca9a4d20d8c55516e242889fa31d023  ./qemu-virt/acpi-edk2/APIC.gicv3-its
+f690a334e41f171c1c3c1117d9c593fbd8ba3390a47db64958b9057c0fdc4a11  ./qemu-virt/acpi-edk2/APIC.gicv3-v2m
+c7b08f2b3dac53ff13fce6b42ae31341bbdd12c2c319b05e0058a624d005a53f  ./qemu-virt/acpi-edk2/IORT.gicv3-its
+642d93dbf580442cf4f9fc0fc61ff04a1070fd533040c0ce1428f3bf3512e939  ./qemu-virt/acpi-edk2/IORT.gicv3-v2m
 3b83ed1c78359a696cea08a71ff88dc49c6b615670867c963abdaff57c7d8294  ./qemu-virt/acpi/APIC
 20f308bb34044b9ef3191281006931c0971ebcf624688373f3eb02f5a9b6f094  ./qemu-virt/acpi/APIC.acpihmatvirt
 681e6b660c9e49997bc33ca5f525194b29fd7d30348d88f74f9550392f0a04f8  ./qemu-virt/acpi/APIC.its_off
@@ -42,6 +46,7 @@ bf9f644fc4da590c6c8abdf9eddb823a6eef33cab38a2a56e2576316178302c8  ./qemu-virt/ac
 bd01cccc606af6fff09d801a6b4df35d8db5b8d9137256e2de248e3ed175e578  ./qemu-virt/dtb/virt-gicv2.dtb
 e472329c650b08b3941a2c7eea611589e04496db286811e7da3cba58b245974b  ./qemu-virt/dtb/virt-gicv3-its-smp4.dtb
 4e7799e6041905142a42638c10f212ad7bffbfd1832e6bec52594642ff6d6507  ./qemu-virt/dtb/virt-gicv3-its.dtb
+a974690643da87916b5a84241823c2349dabaeb4fc517abd1493e7173d3f3880  ./qemu-virt/dtb/virt-gicv3-v2m.dtb
 0ea798612253e75741c6e7be7e0f34b45be0d0617eff070ff6b5d9813cc0282d  ./qemu-virt/dtb/virt-gicv3.dtb
 fefabc7bbd6dc76903eeeaed1f0fa913624e924eb7158a47fe8455429a5e27c8  ./raspberry-pi-4/acpi-templates/APIC
 01854f6cb863e38ea4e5bdb44df43692ddf1a14f546bef47aacd46a29b9a92f8  ./raspberry-pi-4/acpi-templates/DBG2.miniuart
