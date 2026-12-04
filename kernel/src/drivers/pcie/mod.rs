@@ -6,7 +6,11 @@
 // `pci-host-ecam-generic`, read by `firmware::{acpi,devicetree}`) are
 // mapped Device-nGnRE by `memory_init`, `init` reads every function through
 // them once at boot and keeps the list for the drivers of later phases
-// (MSI and MSI-X in P5, virtio-pci in P6, NVMe, AHCI and xHCI after).
+// (virtio-pci in P6, NVMe, AHCI and xHCI after). It also maps every memory
+// BAR of a usable function Device-nGnRE (baseline §4), translated from PCI
+// to CPU addresses through the host bridge windows, and `interrupt.rs` gives
+// a driver MSI or MSI-X interrupts for a function (`msi.rs` programs the
+// capability, `arch::arm64::gic::msi` is the controller side).
 // Nothing here assigns addresses or enables a device.
 //
 // ```mermaid
@@ -30,6 +34,9 @@
 // guessing an address could land on another device (baseline §8).
 
 pub mod config;
+pub mod interrupt;
+pub mod msi;
+mod selftest;
 
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -37,7 +44,7 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::drivers::uart;
 use crate::firmware::description;
-use crate::firmware::description::{EcamWindow, PciRange};
+use crate::firmware::description::{EcamWindow, PciRange, PciSpace};
 use config::{Bar, ConfigSpace, Function};
 
 /// One ECAM window, reachable through the HHDM once `memory_init` has
@@ -45,7 +52,7 @@ use config::{Bar, ConfigSpace, Function};
 #[derive(Clone, Copy)]
 pub struct Ecam {
     window: EcamWindow,
-    hhdm_offset: u64,
+    pub(crate) hhdm_offset: u64,
 }
 
 impl Ecam {
@@ -85,6 +92,54 @@ pub struct Device {
     pub ecam: Ecam,
 }
 
+impl Device {
+    /// The requester ID the host bridge attaches to this function's
+    /// transactions: `bus << 8 | device << 3 | function` (PCIe Base
+    /// §2.2.6.2). The IORT and `msi-map` take it as input.
+    pub fn requester_id(&self) -> u32 {
+        (self.function.location.bus as u32) << 8 | self.function.location.devfn as u32
+    }
+
+    /// The CPU physical address of memory BAR `index`: the BAR holds a PCI
+    /// bus address, and the host bridge window it falls in says where the CPU
+    /// sees it. Without windows (ACPI keeps them in AML) the two are taken
+    /// to be the same (baseline §8). `None` for a BAR that is not memory.
+    pub fn bar_cpu_address(&self, index: usize) -> Option<u64> {
+        match self.function.bars.get(index)? {
+            Bar::Memory { address, size, .. } => translate_bar(self.function.location.segment, *address, *size),
+            _ => None,
+        }
+    }
+
+    /// Where the kernel reads and writes memory BAR `index` (the HHDM
+    /// address of its CPU address, mapped Device-nGnRE at boot).
+    pub fn bar_virtual_address(&self, index: usize) -> Option<usize> {
+        Some((self.bar_cpu_address(index)? + self.ecam.hhdm_offset) as usize)
+    }
+}
+
+/// The host bridge windows of every segment (empty under ACPI).
+static RANGES: SyncCell<Vec<PciRange>> = SyncCell(core::cell::UnsafeCell::new(Vec::new()));
+
+/// PCI bus address `address..address + size` as the CPU physical address
+/// the window it lies in maps it to.
+fn translate_bar(segment: u16, address: u64, size: u64) -> Option<u64> {
+    // SAFETY: written once in `init`, read-only after.
+    let ranges = unsafe { &*RANGES.0.get() };
+    if ranges.is_empty() {
+        return Some(address);
+    }
+    ranges
+        .iter()
+        .find(|range| {
+            range.segment == segment
+                && matches!(range.space, PciSpace::Memory32 | PciSpace::Memory64)
+                && address >= range.pci_address
+                && address + size <= range.pci_address + range.size
+        })
+        .map(|range| range.cpu_address + (address - range.pci_address))
+}
+
 struct SyncCell<T>(core::cell::UnsafeCell<T>);
 // SAFETY: written only during single-threaded boot (`init`), then read.
 unsafe impl<T> Sync for SyncCell<T> {}
@@ -113,6 +168,7 @@ pub unsafe fn init(hhdm_offset: u64, windows: &[EcamWindow], ranges: &[PciRange]
         return;
     }
     let devices = &mut *DEVICES.0.get();
+    (*RANGES.0.get()).extend_from_slice(ranges);
     for window in windows {
         let ecam = Ecam { window: *window, hhdm_offset };
         let _ = write!(out, "PCIe: segment {} buses {}-{}, ECAM {:#x}+{:#x}\r\n", window.segment, window.first_bus,
@@ -120,7 +176,11 @@ pub unsafe fn init(hhdm_offset: u64, windows: &[EcamWindow], ranges: &[PciRange]
         config::enumerate(&ecam, window, ranges, |function| {
             log_function(&ecam, &function);
             match function.first_unusable_bar() {
-                None => devices.push(Device { function, ecam }),
+                None => {
+                    let device = Device { function, ecam };
+                    map_bars(&device);
+                    devices.push(device);
+                }
                 Some((index, bar)) => log_refusal(&function, index, bar),
             }
         });
@@ -128,9 +188,28 @@ pub unsafe fn init(hhdm_offset: u64, windows: &[EcamWindow], ranges: &[PciRange]
     let _ = write!(out, "PCIe: {} function(s) usable\r\n", devices.len());
 }
 
+/// Run the MSI and MSI-X self-tests on the QEMU test devices, if the
+/// machine has them (`selftest.rs`).
+///
+/// # Safety
+/// After IRQs are unmasked and `msi::init` ran, single-threaded boot.
+pub unsafe fn run_selftests() {
+    selftest::run();
+}
+
+/// Map every memory BAR of `device` Device-nGnRE at its HHDM address, so a
+/// driver (the MSI-X table, virtio-pci's registers) can reach it.
+unsafe fn map_bars(device: &Device) {
+    for (index, bar) in device.function.bars.iter().enumerate() {
+        if let (Bar::Memory { size, .. }, Some(base)) = (bar, device.bar_cpu_address(index)) {
+            crate::memory::map_device_region(device.ecam.hhdm_offset, base, *size);
+        }
+    }
+}
+
 /// `ssss:bb:dd.f`, the notation of PCI Firmware Specification 3.3 and
 /// `lspci -D`.
-struct Address(config::Location);
+pub(crate) struct Address(config::Location);
 
 impl core::fmt::Display for Address {
     fn fmt(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
