@@ -28,7 +28,9 @@
 //   identifiers (4 bytes each) at 20. An identifier is the `GIC ITS ID`
 //   of a MADT GIC ITS structure (`madt.rs`).
 // - PCI root complex (type 2): an 8-byte memory access properties field at
-//   16, `ATS Attribute` at 24 and `PCI Segment Number` at 28.
+//   16 (its first dword is the `Cache Coherent Attribute`: 1 when the
+//   devices behind the root complex do cache-coherent DMA, 0 when not),
+//   `ATS Attribute` at 24 and `PCI Segment Number` at 28.
 //
 // An ID mapping is 20 bytes: `Input base`, `Number of IDs` (the range size
 // minus one), `Output base`, `Output reference` (the offset, from the start
@@ -69,6 +71,12 @@ const MAPPING_LENGTH: usize = 20;
 pub const NODE_ITS_GROUP: u8 = 0;
 pub const NODE_NAMED_COMPONENT: u8 = 1;
 pub const NODE_ROOT_COMPLEX: u8 = 2;
+
+/// Root complex node: the `Cache Coherent Attribute`, the first dword of the
+/// memory access properties (DEN0049 Table 6; the field offset is from the
+/// node layout above, not checked against the PDF).
+const ROOT_COMPLEX_COHERENT_FIELD: usize = 16;
+const COHERENT_ATTRIBUTE_COHERENT: u32 = 1;
 
 /// Mapping `Flags` bit 0: every input ID maps to `Output base`.
 const MAPPING_SINGLE: u32 = 1;
@@ -176,6 +184,17 @@ impl<'a> Iort<'a> {
         self.nodes()
             .filter(|node| node.node_type() == NODE_ROOT_COMPLEX && read_u32(node.bytes, 28) == Some(segment as u32))
             .find_map(|root_complex| self.follow(root_complex, requester_id, 0))
+    }
+
+    /// Whether the root complex of PCI segment `segment` says its devices do
+    /// cache-coherent DMA (`Cache Coherent Attribute` = 1). `None` when the
+    /// IORT has no root complex for the segment; the caller then treats DMA
+    /// as non-coherent (baseline section 4, decision D14).
+    pub fn root_complex_coherent(&self, segment: u16) -> Option<bool> {
+        let root_complex = self
+            .nodes()
+            .find(|node| node.node_type() == NODE_ROOT_COMPLEX && read_u32(node.bytes, 28) == Some(segment as u32))?;
+        Some(read_u32(root_complex.bytes, ROOT_COMPLEX_COHERENT_FIELD)? == COHERENT_ATTRIBUTE_COHERENT)
     }
 
     fn follow(&self, node: Node<'a>, id: u32, depth: usize) -> Option<ItsRoute> {

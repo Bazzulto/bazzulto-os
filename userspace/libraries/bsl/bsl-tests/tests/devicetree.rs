@@ -428,3 +428,14 @@ fn fvp_routes_to_its_through_msi_map() {
     assert_eq!(description.its_frames().collect::<Vec<_>>(), vec![Region { base: 0x2f02_0000, size: 0x2_0000 }]);
     assert_eq!(description.msi_route(0, 0x0010), Some(MsiRoute::Its { registers: 0x2f02_0000, device_id: 0x0010 }));
 }
+
+#[test]
+fn dma_coherence_comes_from_dma_coherent_properties() {
+    // QEMU `virt` marks its PCIe host bridge and every virtio-mmio node.
+    let blob = fixture("qemu-virt/dtb/virt-gicv2.dtb");
+    let description = machine(&blob);
+    assert!(description.pci_dma_coherent(0));
+    assert!(description.virtio_mmio_nodes().all(|node| node.dma_coherent));
+    // No host bridge for that segment: not coherent (decision D14).
+    assert!(!description.pci_dma_coherent(9));
+}

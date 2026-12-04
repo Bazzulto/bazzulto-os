@@ -860,3 +860,26 @@ fn iort_refusals() {
     });
     assert_eq!(iort_of(&looping).unwrap().its_route(0, 1), None);
 }
+
+#[test]
+fn iort_root_complex_says_whether_dma_is_coherent() {
+    // QEMU's IORT marks its root complex coherent (Cache Coherent Attribute 1).
+    let memory = Memory::new(&qemu(&["FACP", "APIC", "GTDT", "SPCR", "MCFG", "IORT"]));
+    let description = memory.describe(0).expect("bootable ACPI tables");
+    assert!(description.pci_dma_coherent(0));
+    // A segment the IORT does not describe is not coherent (decision D14).
+    assert!(!description.pci_dma_coherent(5));
+
+    let table_with = |attribute: u32| {
+        iort_table(|table| {
+            let mut specific = root_complex(2);
+            specific[0..4].copy_from_slice(&attribute.to_le_bytes());
+            iort_node(table, 2, &specific, &[]);
+        })
+    };
+    let coherent = table_with(1);
+    let non_coherent = table_with(0);
+    assert_eq!(iort_of(&coherent).unwrap().root_complex_coherent(2), Some(true));
+    assert_eq!(iort_of(&non_coherent).unwrap().root_complex_coherent(2), Some(false));
+    assert_eq!(iort_of(&coherent).unwrap().root_complex_coherent(3), None);
+}

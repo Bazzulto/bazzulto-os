@@ -191,6 +191,14 @@ impl<'a> MachineDescription<'a> {
         self.madt.msi_frames().next().map(|frame| MsiRoute::Frame { registers: frame.base })
     }
 
+    /// Whether the PCIe functions of `segment` do cache-coherent DMA: the
+    /// IORT root complex says so (`Cache Coherent Attribute` = 1). No IORT,
+    /// or no root complex for the segment, means non-coherent (baseline
+    /// section 4, decision D14).
+    pub fn pci_dma_coherent(&self, segment: u16) -> bool {
+        self.iort.and_then(|iort| iort.root_complex_coherent(segment)).unwrap_or(false)
+    }
+
     /// Call `visit` with every device register range the kernel uses, so
     /// the kernel page table can map them. The tables themselves are in
     /// ACPI memory, which the HHDM already maps.
