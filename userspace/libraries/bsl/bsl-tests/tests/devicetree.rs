@@ -15,7 +15,7 @@ mod fdt;
 #[path = "../../../../../kernel/src/firmware/devicetree/machine.rs"]
 mod machine;
 
-use description::{EcamWindow, PciRange, PciSpace};
+use description::{EcamWindow, MsiFrame, MsiRoute, PciRange, PciSpace};
 use fdt::{Fdt, FdtError};
 use machine::{
     describe, Console, ConsoleUart, Interrupt, InterruptController, MachineDescription, PsciConduit, Refusal,
@@ -176,8 +176,9 @@ fn device_regions_cover_every_device() {
     let description = machine(&blob);
     let mut regions = Vec::new();
     description.for_each_device_region(|region| regions.push(region));
-    // Distributor, CPU interface, UART, RTC, 32 virtio-mmio slots, the ECAM window.
-    assert_eq!(regions.len(), 37);
+    // Distributor, CPU interface, UART, RTC, 32 virtio-mmio slots, the
+    // GICv2m frame, the ECAM window.
+    assert_eq!(regions.len(), 38);
     assert!(regions.contains(&Region { base: 0x0900_0000, size: 0x1000 }));
 }
 
@@ -208,7 +209,7 @@ fn every_fixture_parses() {
             count += 1;
         }
     }
-    assert_eq!(count, 7);
+    assert_eq!(count, 8);
 }
 
 #[test]
@@ -363,4 +364,67 @@ fn a_contradictory_pcie_node_is_refused() {
     patch_property(&mut blob, "pcie@", "bus-range", &[0, 15]);
     let description = machine(&blob);
     assert_eq!(description.ecam_windows().next().unwrap().last_bus, 15);
+}
+
+// ---------------------------------------------------------------------------
+// MSI targets (release 1.1 phase P5): msi-map, msi-parent, ITS and v2m nodes
+// ---------------------------------------------------------------------------
+
+fn regions_of(description: &MachineDescription) -> Vec<Region> {
+    let mut regions = Vec::new();
+    description.for_each_device_region(|region| regions.push(region));
+    regions
+}
+
+#[test]
+fn qemu_virt_its_dtbs_route_to_the_its_with_the_requester_id() {
+    for name in ["virt-gicv3-its", "virt-gicv3-its-smp4", "virt-el2-gicv3-smp2"] {
+        let blob = fixture(&format!("qemu-virt/dtb/{name}.dtb"));
+        let description = machine(&blob);
+        assert_eq!(description.its_frames().collect::<Vec<_>>(), vec![Region { base: 0x0808_0000, size: 0x2_0000 }], "{name}");
+        assert_eq!(description.msi_frames().count(), 0, "{name}");
+        // `msi-map = <0 &its 0 0x10000>`: the DeviceID is the requester ID.
+        assert_eq!(description.msi_route(0, 0x0108), Some(MsiRoute::Its { registers: 0x0808_0000, device_id: 0x0108 }), "{name}");
+        assert_eq!(description.msi_route(0, 0xFFFF), Some(MsiRoute::Its { registers: 0x0808_0000, device_id: 0xFFFF }), "{name}");
+        // Past the map's 0x10000 IDs, and a segment the tree does not have.
+        assert_eq!(description.msi_route(0, 0x1_0000), None, "{name}");
+        assert_eq!(description.msi_route(1, 0x0108), None, "{name}");
+        assert!(regions_of(&description).contains(&Region { base: 0x0808_0000, size: 0x2_0000 }), "{name}");
+    }
+}
+
+#[test]
+fn qemu_virt_v2m_dtbs_route_to_the_frame() {
+    // GICv2 + v2m, and GICv3 + v2m (`msi=gicv2m`): `msi-map` names the v2m node.
+    for name in ["virt-gicv2", "virt-gicv3-v2m"] {
+        let blob = fixture(&format!("qemu-virt/dtb/{name}.dtb"));
+        let description = machine(&blob);
+        assert_eq!(description.its_frames().count(), 0, "{name}");
+        // QEMU states no SPI range in the node: the driver reads `MSI_TYPER`.
+        assert_eq!(
+            description.msi_frames().collect::<Vec<_>>(),
+            vec![MsiFrame { registers: Region { base: 0x0802_0000, size: 0x1000 }, spis: None }],
+            "{name}"
+        );
+        assert_eq!(description.msi_route(0, 0x0108), Some(MsiRoute::Frame { registers: 0x0802_0000 }), "{name}");
+        assert!(regions_of(&description).contains(&Region { base: 0x0802_0000, size: 0x1000 }), "{name}");
+    }
+}
+
+#[test]
+fn a_gicv3_without_its_or_frame_has_no_msi_target() {
+    let blob = fixture("qemu-virt/dtb/virt-gicv3.dtb");
+    let description = machine(&blob);
+    assert_eq!(description.its_frames().count(), 0);
+    assert_eq!(description.msi_frames().count(), 0);
+    // `msi-map` is absent: no controller is named.
+    assert_eq!(description.msi_route(0, 0x0108), None);
+}
+
+#[test]
+fn fvp_routes_to_its_through_msi_map() {
+    let blob = fixture("arm-fvp-base-revc/dtb/fvp-base-revc.dtb");
+    let description = machine(&blob);
+    assert_eq!(description.its_frames().collect::<Vec<_>>(), vec![Region { base: 0x2f02_0000, size: 0x2_0000 }]);
+    assert_eq!(description.msi_route(0, 0x0010), Some(MsiRoute::Its { registers: 0x2f02_0000, device_id: 0x0010 }));
 }

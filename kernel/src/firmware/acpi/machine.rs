@@ -13,17 +13,21 @@
 //     X --> G["GTDT: Virtual EL1 and EL2 timer GSIVs and flags"]
 //     X --> S["SPCR (optional): console UART"]
 //     X --> P["MCFG (optional): ECAM windows"]
+//     X --> I["IORT (optional): requester ID -> ITS and DeviceID"]
 // ```
 //
 // FADT, MADT and GTDT are mandatory (BBR DEN0044 §7.3.1.3, §7.3.1.5,
 // §7.3.1.6) and checked against their checksums; SPCR is optional (BBR
 // §7.3.1.8); MCFG is required only when the machine has PCIe (BBR §7.3.1.9),
-// so its absence means no PCIe. No AML is read (decision D4): the DSDT's
+// so its absence means no PCIe; IORT (Arm DEN0049) is read when present: a
+// machine with an ITS needs it for DeviceIDs, a GICv2m machine does not.
+// No AML is read (decision D4): the DSDT's
 // devices, among them QEMU's virtio-mmio disks, are invisible on this path.
 
-use super::description::{PsciConduit, Region, TimerInterrupts};
+use super::description::{MsiFrame, MsiRoute, PsciConduit, Region, TimerInterrupts};
 use super::fadt;
 use super::gtdt;
+use super::iort::Iort;
 use super::madt::{Madt, Redistributors};
 use super::mcfg::Mcfg;
 use super::spcr::{self, Console};
@@ -38,6 +42,13 @@ const GICV3_DISTRIBUTOR_SIZE: u64 = 0x10000;
 /// The GICv2 CPU interface frame: 8 KiB, `GICC_DIR` at 0x1000 being its
 /// last register (IHI 0048B §4.1.3, "CPU interface register map").
 const GICV2_CPU_INTERFACE_SIZE: u64 = 0x2000;
+
+/// An ITS has two 64 KiB frames: the control frame, then the translation
+/// frame holding `GITS_TRANSLATER` (GIC IHI 0069, "The ITS register map").
+const ITS_FRAMES_SIZE: u64 = 0x20000;
+/// A GICv2m frame is one 4 KiB page: `MSI_TYPER` at 0x008, `MSI_SETSPI_NS`
+/// at 0x040, `MSI_IIDR` at 0xFCC (BSA DEN0094 Appendix I).
+const MSI_FRAME_SIZE: u64 = 0x1000;
 
 /// The interrupt controller the MADT describes.
 #[derive(Clone, Copy)]
@@ -64,6 +75,9 @@ pub struct MachineDescription<'a> {
     pub gic_version: u8,
     /// The MADT, for the ITS and MSI frame structures (phase P5).
     pub madt: Madt<'a>,
+    /// The IORT, which says which ITS a PCIe function's MSIs reach and
+    /// under which DeviceID; `None` without one (a GICv2m machine needs none).
+    pub iort: Option<Iort<'a>>,
     pub timer: TimerInterrupts,
     pub console: Console,
     /// The ECAM windows; `None` without an MCFG (no PCIe).
@@ -89,6 +103,11 @@ pub fn describe<'a>(
     let console = match xsdt.find(&map, "SPCR")? {
         Some(table) => spcr::parse(table),
         None => Console::None,
+    };
+
+    let iort = match xsdt.find(&map, "IORT")? {
+        Some(table) => Some(Iort::new(table)?),
+        None => None,
     };
 
     let pcie = match xsdt.find(&map, "MCFG")? {
@@ -136,6 +155,7 @@ pub fn describe<'a>(
         interrupt_controller,
         gic_version: gicd.version,
         madt,
+        iort,
         timer,
         console,
         pcie,
@@ -144,6 +164,33 @@ pub fn describe<'a>(
 }
 
 impl<'a> MachineDescription<'a> {
+    /// The MADT's GIC ITS structures: the control frame of each ITS.
+    pub fn its_frames(&self) -> impl Iterator<Item = Region> + 'a {
+        self.madt.its().map(|its| Region { base: its.base, size: ITS_FRAMES_SIZE })
+    }
+
+    /// The MADT's GIC MSI frame structures (GICv2m).
+    pub fn msi_frames(&self) -> impl Iterator<Item = MsiFrame> + 'a {
+        self.madt.msi_frames().map(|frame| MsiFrame {
+            registers: Region { base: frame.base, size: MSI_FRAME_SIZE },
+            spis: frame.spis.map(|(base, count)| (base as u32, count as u32)),
+        })
+    }
+
+    /// Where the MSIs of requester ID `requester_id` on PCI segment
+    /// `segment` go. With an IORT that reaches an ITS group, the ITS whose
+    /// MADT `GIC ITS ID` the group names and the DeviceID the IORT
+    /// computes. Without one, a GICv2m frame the MADT lists: a frame needs
+    /// no DeviceID, and ACPI has no way to tie a function to one frame, so
+    /// the first is used (its SPIs serve every function). `None`: no target.
+    pub fn msi_route(&self, segment: u16, requester_id: u32) -> Option<MsiRoute> {
+        if let Some(route) = self.iort.and_then(|iort| iort.its_route(segment, requester_id)) {
+            let its = self.madt.its().find(|its| its.id == route.its_identifier)?;
+            return Some(MsiRoute::Its { registers: its.base, device_id: route.device_id });
+        }
+        self.madt.msi_frames().next().map(|frame| MsiRoute::Frame { registers: frame.base })
+    }
+
     /// Call `visit` with every device register range the kernel uses, so
     /// the kernel page table can map them. The tables themselves are in
     /// ACPI memory, which the HHDM already maps.
@@ -161,6 +208,8 @@ impl<'a> MachineDescription<'a> {
         if let Console::Uart(uart) = self.console {
             visit(uart.registers);
         }
+        self.its_frames().for_each(&mut visit);
+        self.msi_frames().for_each(|frame| visit(frame.registers));
         if let Some(mcfg) = self.pcie {
             mcfg.windows().for_each(|window| visit(window.region()));
         }

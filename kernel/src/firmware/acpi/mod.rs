@@ -3,6 +3,7 @@
 
 pub mod fadt;
 pub mod gtdt;
+pub mod iort;
 pub mod machine;
 pub mod madt;
 pub mod mcfg;
