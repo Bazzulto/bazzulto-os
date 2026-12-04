@@ -10,7 +10,8 @@ Read [ARCHITECTURE.md](../../../ARCHITECTURE.md) first. The [glossary](../../../
 2. `virtual_memory.rs` `PageTable`: a 4-level AArch64 translation table. Read `PageTable::map`, then `PageTable::activate` for the `MAIR_EL1` and `TCR_EL1` values.
 3. `mod.rs` `handle_page_fault`: what happens when a user access faults.
 4. `virtual_memory.rs` `PageTable::cow_copy_user`: how `fork` shares pages instead of copying them.
-5. `physical.rs` `PhysicalAllocator::free_page`: frames are reference counted; read "Frame lifecycle" below.
+5. `physical.rs` `PhysicalAllocator::alloc_contiguous`: a run of physically contiguous, aligned pages for hardware tables (the GICv3 ITS tables); it scans the reference counts and unlinks the run from the free list in one pass, so use it at boot only.
+6. `physical.rs` `PhysicalAllocator::free_page`: frames are reference counted; read "Frame lifecycle" below.
 
 ## Address space layout
 
@@ -129,6 +130,7 @@ These repeat the invariants in [CLAUDE.md, "Contracts that are easy to break"](.
 - **Every frame removed from a page table goes through `free_page`**, never back onto the free list directly, so frames shared with another address space survive.
 - **Write order for translation registers.** `PageTable::activate` writes `MAIR_EL1`, then `TCR_EL1`, `isb`, then `TTBR1_EL1`, `isb`, then invalidates the TLB (ARM ARM §D8.11). TTBR0 walks stay disabled (`TCR_EL1.EPD0 = 1`) until `PageTable::enable_user_space`.
 - **Memory types follow Limine base revision 6.** `PageTable::activate` sets `MAIR_EL1` Attr0 = `0xFF` (Normal write-back), Attr1 = the value Limine left in Attr1, the framebuffer's memory type for this platform (Limine PROTOCOL.md "Caching"), and Attr2 = `0x04` (Device-nGnRE). `memory_init` maps the memory map's usable, bootloader-reclaimable, executable, ACPI reclaimable, ACPI NVS and reserved-mapped regions write-back, the framebuffer with Attr1 (`PAGE_FLAGS_KERNEL_FRAMEBUFFER`; bzdisplayd's mapping uses the same type, `PAGE_FLAGS_USER_FRAMEBUFFER`, so the two views never disagree), and does not map reserved or bad memory, exactly as Limine's HHDM did.
+- **PCIe BARs are mapped after enumeration** (`map_device_region`, boot context only): `drivers::pcie::init` maps every memory BAR of a usable function Device-nGnRE through the same helper `memory_init` uses for firmware-described registers.
 - **Device registers come from the firmware.** `memory_init` maps, as Device-nGnRE, every range `hal::platform::for_each_device_region` names: the GIC, the console UART, the RTC and the virtio-mmio windows the devicetree describes. No address is written here.
 
 ## Files

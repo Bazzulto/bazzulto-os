@@ -28,6 +28,8 @@ Sources: the Devicetree Specification v0.4 (DTSpec) and the Linux devicetree bin
 | Console UART | `/chosen` `stdout-path` (a path or an alias, `:options` ignored); `arm,pl011`, `arm,sbsa-uart`, `ns16550a`, `ns16550` with `reg-shift`, `reg-io-width` | EBBR Table 2.7; DTSpec §3.6; bindings `serial/pl011.yaml`, `serial/arm,sbsa-uart.yaml`, `serial/8250.yaml` |
 | PSCI conduit | `arm,psci-0.2` or `arm,psci-1.0` node, `method` = `hvc` or `smc` | binding `arm/psci.yaml` |
 | Real-time clock | enabled `arm,pl031` | binding `rtc/arm,pl031.yaml` |
+| MSI controllers | enabled `arm,gic-v3-its` nodes (`reg` is the 128 KiB control and translation frames) and `arm,gic-v2m-frame` nodes (`reg`, optional `arm,msi-base-spi` and `arm,msi-num-spis`) | bindings `arm,gic-v3.yaml`, `arm,gic.yaml` |
+| MSI route of a PCIe function | host bridge `msi-map` (`<rid-base &controller msi-base length>`, with `msi-map-mask`) or else `msi-parent`; the DeviceID is `msi-base + (requester ID - rid-base)`, or the requester ID with `msi-parent` | Linux `msi-map` binding (file name not verified) |
 | Block and input devices | enabled `virtio,mmio` nodes, `reg` and `interrupts` | binding `virtio/mmio.yaml` |
 | PCIe ECAM windows | enabled `pci-host-ecam-generic` nodes: `reg` (the ECAM region, starting at the first bus), `bus-range` (default 0-255), `linux,pci-domain` (the segment, else the node's index) | binding `pci/host-generic-pci.yaml`; PCIe Base §7.2.2 |
 | PCIe host bridge windows | the same node's `ranges`: three-cell PCI addresses (space in `phys.hi` bits 25:24) to the parent's CPU addresses | PCI bus binding §2.2.1; DTSpec §2.3.8 |

@@ -59,7 +59,7 @@ Each folder below has its own README with a "Start reading here" list.
 | [`sync`](kernel/src/sync/README.md) | Ticket spinlock; sleeping mutex for state held across disk I/O. |
 | [`smp`](kernel/src/smp/README.md) | Per-CPU data (`PerCpuData` through `TPIDR_EL1`); only the boot CPU runs in 1.1. |
 | [`fs`](kernel/src/fs/README.md) | VFS and mount table, open file descriptions, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, poll readiness, epoll. |
-| [`drivers`](kernel/src/drivers/README.md) | Serial console (PL011 / Generic UART, 16550), framebuffer console, TTY, PTY, PL031 clock, virtio-mmio disks and keyboard, [PCIe enumeration](kernel/src/drivers/pcie/README.md) (ECAM, BARs as firmware assigned them). |
+| [`drivers`](kernel/src/drivers/README.md) | Serial console (PL011 / Generic UART, 16550), framebuffer console, TTY, PTY, PL031 clock, virtio-mmio disks and keyboard, [PCIe enumeration and MSI/MSI-X](kernel/src/drivers/pcie/README.md) (ECAM, BARs as firmware assigned them, message-signalled interrupts through a GICv3 ITS or GICv2m frame; [walkthrough](docs/explanation/walkthroughs/message-signalled-interrupt.md)). |
 | [`hal`](kernel/src/hal/README.md) | The only way the rest of the kernel reaches hardware: tick, wall clock, interrupt handler table, discovery and bring-up, power, disks, keyboard, serial console. |
 | [`firmware`](kernel/src/firmware/acpi/README.md) | The firmware's description of the machine: the ACPI reader (static tables, no AML) and the [devicetree reader](kernel/src/firmware/devicetree/README.md), both producing the values of `firmware/description.rs`, host-tested on `tests/firmware/`. |
 | [`platform`](kernel/src/platform/README.md) | Discovery (which machine, refused or accepted) and bring-up order, from the firmware description; no board constants (`tools/check_hardware_boundary.py`). The Arm-architected GIC, Generic Timer and PSCI drivers are in [`arch`](kernel/src/arch/README.md). |
@@ -93,7 +93,7 @@ The kernel starts exactly one program, [`bzinit`](userspace/system/bzinit/README
 
 ## Layer 6: build and test tooling
 
-The root [`Makefile`](Makefile) builds the kernel, userspace, musl and the disk images; `make test` runs the hardware boundary check, the host unit tests (the ACPI and devicetree readers included) and the QEMU regression suite, then the boot subset on the other QEMU configurations (`make test-matrix`: EL2, four CPUs, GICv3, no framebuffer) and the boot log under ACPI (GICv2, GICv3, EL2), which ends at the storage refusal until virtio-pci (P6).
+The root [`Makefile`](Makefile) builds the kernel, userspace, musl and the disk images; `make test` runs the hardware boundary check, the host unit tests (the ACPI and devicetree readers included) and the QEMU regression suite, then the boot subset on the other QEMU configurations (`make test-matrix`: EL2, four CPUs, GICv3 with an ITS, GICv3 with GICv2m, no framebuffer; each proves an MSI and an MSI-X reach the CPU) and the boot log under ACPI (GICv2, GICv3, EL2), which ends at the storage refusal until virtio-pci (P6).
 [`tests/`](tests/README.md) holds C test programs (`libc/`, `dynlink/`) and `run_qemu.py`, which boots QEMU headless, types commands and reads the serial log.
 [`tools/`](tools/README.md) holds the host tools that build the disk images: `mkfs_btrfs` (root and home disks) and `mkfatimg` (FAT32 images, ISO EFI image).
 

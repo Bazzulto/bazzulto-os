@@ -20,8 +20,9 @@ entry (section 2); the GIC (GICv2, GICv3 with redistributors from MADT GICR
 or GICC structures), timer, console UART, PSCI and wall clock from either
 description (sections 3, 5, 6, 7, 9, 10); virtio-mmio storage on a
 devicetree (section 11); PCIe enumeration through ECAM from the MCFG or a
-`pci-host-ecam-generic` node (section 8). Not implemented yet: MSI, MSI-X and
-the drivers behind PCIe (P5 to P9), so under ACPI QEMU boots to the storage
+`pci-host-ecam-generic` node (section 8); MSI and MSI-X through a GICv3 ITS (DeviceID
+from the IORT or `msi-map`) or a GICv2m frame (section 5, release 1.1 phase P5, bz-i35.5). Not implemented yet: the
+drivers behind PCIe (P6 to P9), so under ACPI QEMU boots to the storage
 refusal; [Current debt](#current-debt-against-this-baseline)
 lists what still breaks a rule.
 
@@ -307,8 +308,23 @@ RequesterID equals DeviceID; any PPI or SPI number (every one comes from a
 table); edge or level for an SPI (from the describing table or interrupt
 cells). The GIC has no polarity control, so the polarity bits of GTDT and
 devicetree flags are read and checked but not programmed. Without an MSI
-target the kernel does not use PCIe devices that need interrupts and says
-`[pcie] no MSI controller (GICv3 without ITS or v2m): PCIe devices disabled (BSA DEN0094 Table 2)`.
+target for a function the kernel gives that function no interrupts and says
+`[msi] <ssss:bb:dd.f>: <reason>: device refused`, for example `the firmware names
+no MSI controller for this function (IORT or msi-map; ADR 0011)`. (The earlier
+wording, one `[pcie] no MSI controller ...: PCIe devices disabled` line for the
+whole machine, became per function because the route depends on the function's
+requester ID.)
+
+As implemented (P5): an ITS is brought up only if some enumerated function
+routes to it, with a flat device table sized for the largest DeviceID in use,
+one collection (the boot PE), `GITS_BASER` page size negotiated 64 KiB, 16 KiB,
+then 4 KiB, and the redistributor's LPI tables for 14 INTID bits
+(`GICD_TYPER.IDbits` must offer them). Tables and queue are programmed Inner
+Shareable write-back; hardware that reads back non-shareable is refused
+(cache maintenance is not implemented). A GICv2m frame hands out SPIs in
+aligned runs. Multiple-message MSI, MSI-X and per-vector masking are supported;
+INTx never. ITS fields and bit positions follow GIC IHI 0069 (section numbers
+not cited: not verified) and match Linux `irq-gic-v3-its.c`.
 
 ## 6. Generic Timer
 
@@ -628,7 +644,8 @@ part of this baseline:
 | Fixture | Exercises |
 |---|---|
 | `qemu-virt/acpi/` (QEMU v11.1.3) | GICv2 + v2m (default), GICv3 without ITS (`.its_off`), GICv3 + v2m (`.msi_gicv2m`), 4 and 8 PEs, PSCI over HVC, PL011 SPCR revision 2, MCFG above 4 GiB, IORT with and without SMMUv3 |
-| `qemu-virt/dtb/` | the same machine described as a devicetree: GICv2 + v2m, GICv3, GICv3 + ITS, 4 PEs, PSCI over SMC at EL2 |
+| `qemu-virt/acpi-edk2/` | MADT and IORT of GICv3 + ITS (root complex mapping `0..0xFFFF` to an ITS group) and of GICv3 + v2m, as edk2 installs them: the ITS and DeviceID path of P5 |
+| `qemu-virt/dtb/` | the same machine described as a devicetree: GICv2 + v2m, GICv3, GICv3 + ITS, GICv3 + v2m, 4 PEs, PSCI over SMC at EL2 |
 | `arm-fvp-base-revc/dtb/` | Arm's reference model: 8 PEs with non-contiguous MPIDRs, GICv3 + ITS, PSCI over SMC, ECAM host |
 | `raspberry-pi-4/dtb/` | a board outside the baseline: `spin-table` CPUs, no PSCI node, non-ECAM PCIe, GIC-400 |
 | `raspberry-pi-4/acpi-templates/` | the board's EDK2 UEFI firmware in ACPI mode: GICv2 without v2m (no PCIe MSI), PSCI over SMC, timer flags active-low, SPCR type 0x10 (unsupported) and 0x03 |
