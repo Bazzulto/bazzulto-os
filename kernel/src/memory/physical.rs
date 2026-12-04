@@ -202,6 +202,63 @@ impl PhysicalAllocator {
         Some(head)
     }
 
+    /// Allocate `count` physically contiguous pages whose first one is
+    /// `alignment` pages aligned (a power of two), each with one owner.
+    /// `None` when no such run is free.
+    ///
+    /// Most devices take any page, but some tables must be one block in
+    /// physical memory: the GICv3 ITS device table and the LPI pending
+    /// table (IHI 0069, GITS_BASER, GICR_PENDBASER) are walked by hardware
+    /// that has no page table. The free list is in address order only by
+    /// accident, so this scans the reference counts (0 means free) for an
+    /// aligned run, then unlinks those pages from the free list in one pass.
+    /// It is linear in the number of free pages: call it at boot, not in a
+    /// hot path.
+    pub fn alloc_contiguous(&mut self, count: usize, alignment: usize) -> Option<PhysicalAddress> {
+        let page_size = read_page_size();
+        assert!(count > 0 && alignment.is_power_of_two(), "alloc_contiguous: bad request");
+        let alignment = alignment as u64;
+        // The first frame index whose address is aligned, then every
+        // `alignment` frames.
+        let mut start = (alignment - self.first_frame % alignment) % alignment;
+        let start = loop {
+            if start + count as u64 > self.frame_count {
+                return None;
+            }
+            // SAFETY: the indexes are below `frame_count`.
+            if (start..start + count as u64).all(|frame| unsafe { *self.reference_counts.add(frame as usize) } == 0) {
+                break start;
+            }
+            start += alignment;
+        };
+        let low = (self.first_frame + start) * page_size;
+        let high = low + count as u64 * page_size;
+        let mut previous: Option<PhysicalAddress> = None;
+        let mut current = self.free_list_head;
+        let mut unlinked = 0usize;
+        while let Some(node) = current {
+            // SAFETY: free pages are HHDM-mapped and hold their `FreePage`.
+            let next = unsafe { (*node.to_virtual(self.hhdm_offset).as_ptr::<FreePage>()).next };
+            if node.as_u64() >= low && node.as_u64() < high {
+                match previous {
+                    None => self.free_list_head = next,
+                    Some(before) => unsafe { (*before.to_virtual(self.hhdm_offset).as_ptr::<FreePage>()).next = next },
+                }
+                unlinked += 1;
+            } else {
+                previous = Some(node);
+            }
+            current = next;
+        }
+        assert_eq!(unlinked, count, "free pages with count 0 are not all on the free list");
+        self.free_page_count -= count;
+        for frame in start..start + count as u64 {
+            // SAFETY: as above.
+            unsafe { *self.reference_counts.add(frame as usize) = 1 };
+        }
+        Some(PhysicalAddress::new(low))
+    }
+
     /// Drop one owner of `page`; the last owner returns it to the free list.
     ///
     /// Frames the allocator does not own (kernel image, framebuffer, MMIO)
