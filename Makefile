@@ -441,6 +441,11 @@ QEMU_SCREEN          ?= -device ramfb
 # window, so its I/O BAR stays unassigned and the kernel must skip it); and a
 # PCIe expander bridge, a second root bus (64) in the same ECAM window, with
 # a root port and a virtio-rng. QEMU adds a virtio-net at 00:01.0 itself.
+# Phase P5 adds the two devices that prove a message-signalled interrupt
+# reaches the CPU: an edu device (MSI, on its own root port; the kernel
+# raises its interrupt on demand) and the virtio-rng above (MSI-X: the kernel
+# queues one request and the device fires its vector when it is filled), see
+# kernel/src/drivers/pcie/selftest.rs.
 QEMU_PCIE := \
 	    -device pcie-root-port,id=rp0,bus=pcie.0,chassis=1 \
 	    -device virtio-rng-pci,bus=rp0 \
@@ -449,7 +454,9 @@ QEMU_PCIE := \
 	    -device virtio-rng-pci,bus=pcibr0,addr=1 \
 	    -device pxb-pcie,id=pxb0,bus_nr=64,bus=pcie.0 \
 	    -device pcie-root-port,id=rp2,bus=pxb0,chassis=3 \
-	    -device virtio-rng-pci,bus=rp2
+	    -device virtio-rng-pci,bus=rp2 \
+	    -device pcie-root-port,id=rp3,bus=pcie.0,chassis=4 \
+	    -device edu,bus=rp3
 
 QEMU_MACHINE := \
 	    -machine $(QEMU_MACHINE_OPTIONS) \
@@ -527,9 +534,18 @@ test: check-hardware-boundary kernel disk disk2
 # disk; the full suite moves to ACPI with virtio-pci in phase P6:
 #   acpi-gicv2           QEMU's default: GICv2 + v2m, PSCI over HVC
 #   acpi-gicv3           GICv3 + ITS, redistributors from MADT GICR structures
+#   acpi-gicv3-v2m       GICv3 with a GICv2m frame instead of the ITS
 #   acpi-el2-gicv3-smp4  kernel at EL2: EL2 timer from the GTDT, PSCI over SMC, four GICCs
+# Release 1.1 phase P5 (MSI and MSI-X) is checked on all three interrupt
+# paths, from both firmware languages: each configuration above says in its
+# comment which controller delivers the test devices' interrupts, and the
+# kernel's self-test (kernel/src/drivers/pcie/selftest.rs) logs the vector
+# that fired and the controller it came through:
+#   GICv3 + ITS      gicv3, el2-gicv3-smp4 (devicetree), acpi-gicv3, acpi-el2-gicv3-smp4
+#   GICv3 + GICv2m   gicv3-v2m (devicetree), acpi-gicv3-v2m
+#   GICv2 + GICv2m   the reference configuration (devicetree), acpi-gicv2
 # One configuration alone: `make test-matrix-el2` (and so on).
-TEST_MATRIX := el2 smp4 gicv3 el2-gicv3-smp4 uart-only acpi-gicv2 acpi-gicv3 acpi-el2-gicv3-smp4
+TEST_MATRIX := el2 smp4 gicv3 gicv3-v2m el2-gicv3-smp4 uart-only acpi-gicv2 acpi-gicv3 acpi-gicv3-v2m acpi-el2-gicv3-smp4
 
 .PHONY: test-matrix $(addprefix test-matrix-,$(TEST_MATRIX))
 test-matrix: $(addprefix test-matrix-,$(TEST_MATRIX))
@@ -539,19 +555,24 @@ test-matrix-el2:
 test-matrix-smp4:
 	$(MAKE) test-boot-subset QEMU_SMP=4
 test-matrix-gicv3:
-	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3 MSI_VIA=ITS
+test-matrix-gicv3-v2m:
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3,msi=gicv2m MSI_VIA=GICv2m
 test-matrix-el2-gicv3-smp4:
-	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4 MSI_VIA=ITS
 test-matrix-uart-only:
 	$(MAKE) test-boot-subset QEMU_SCREEN=
 test-matrix-acpi-gicv2:
-	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt \
+	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt MSI_VIA=GICv2m \
 	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*: 1 CPU' 'GICv2: GICD .*1 MSI frame' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: hvc'"
 test-matrix-acpi-gicv3:
-	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,gic-version=3 \
+	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,gic-version=3 MSI_VIA=ITS \
 	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*kernel at EL1' 'GICv3: GICD .*from GICR structures.*1 ITS' 'using CNTV' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: hvc'"
+test-matrix-acpi-gicv3-v2m:
+	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,gic-version=3,msi=gicv2m MSI_VIA=GICv2m \
+	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*kernel at EL1' 'GICv3: GICD .*0 ITS, 1 MSI frame' 'using CNTV' 'PSCI: hvc'"
 test-matrix-acpi-el2-gicv3-smp4:
-	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4 \
+	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4 MSI_VIA=ITS \
 	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*: 4 CPU.*kernel at EL2' 'GICv3: GICD' 'using CNTHP' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: smc'"
 
 # The boot subset on the configuration the QEMU_* variables select.
@@ -573,15 +594,24 @@ PCIE_LOG_PATTERNS := \
 	    '0000:41:00\.0 1af4:1044' \
 	    'PCIe: [0-9]+ function\(s\) usable'
 
+# What the MSI self-test prints once IRQs are on: an MSI from the edu device
+# and an MSI-X from the virtio-rng, through the controller MSI_VIA names
+# (`ITS` or `GICv2m`, default GICv2m), after the ITS tables line when there
+# is an ITS.
+MSI_VIA ?= GICv2m
+MSI_LOG_PATTERNS := \
+	    '\[msi\] self-test: MSI vector of edu [0-9a-f:.]+ fired \(INTID [0-9]+ via $(MSI_VIA)\)' \
+	    '\[msi\] self-test: MSI-X vector of virtio-rng [0-9a-f:.]+ fired \(INTID [0-9]+ via $(MSI_VIA)\)'
+
 # The serial log of one boot on the configuration the QEMU_* variables
 # select: the configuration's BOOT_LOG_PATTERNS (the discovered machine),
 # then what every ACPI boot must show (the GIC up, PSCI answering, PCIe
-# enumeration, IRQs on, the storage refusal), in that order.
+# enumeration, IRQs on, the MSI self-test, the storage refusal), in that order.
 .PHONY: test-boot-log
 test-boot-log: kernel disk disk2
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	python3 tests/run_qemu_boot_log.py $(BOOT_LOG_PATTERNS) \
-	    'GIC: GICv' 'PSCI: version' $(PCIE_LOG_PATTERNS) 'Exceptions: vectors set, IRQs unmasked' \
+	    'GIC: GICv' 'PSCI: version' $(PCIE_LOG_PATTERNS) 'Exceptions: vectors set, IRQs unmasked' $(MSI_LOG_PATTERNS) \
 	    '\[storage\] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller' \
 	    -- $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 
