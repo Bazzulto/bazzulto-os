@@ -355,9 +355,13 @@ disk2: $(MKBTRFS_BIN)
 	$(MKBTRFS_BIN) disk2.img 2048 --label BZZUTHOME --owner 1000
 
 # Legacy FAT32 disk targets — retained for ESP and backwards compatibility.
+# Bytes per sector of the FAT32 root image: 4096 for a disk with 4096-byte
+# logical blocks (`make disk-fat32 FAT_SECTOR_SIZE=4096`).
+FAT_SECTOR_SIZE ?= 512
+
 .PHONY: disk-fat32
 disk-fat32: bsl zoneinfo $(MKFATIMG_BIN)
-	$(MKFATIMG_BIN) disk.img 1024 --volume-id BA270001 $(DISK_FILES) $(BSL_DIRS) \
+	$(MKFATIMG_BIN) disk.img 1024 --volume-id BA270001 --sector-size $(FAT_SECTOR_SIZE) $(DISK_FILES) $(BSL_DIRS) \
 	  TREE:$(BSL_SVC_DIR):/system/config/services \
 	  TREE:$(ZONEINFO_OUTDIR):/system/share/zoneinfo
 
@@ -487,11 +491,17 @@ QEMU_MACHINE := \
 	    -serial stdio \
 	    -parallel none
 
+# The device the two data disks (root and home) sit on. virtio-blk by
+# default; the nvme configurations of `make test-matrix` put them on
+# `-device nvme` with the logical block size in NVME_BLOCK_SIZE. Both accept
+# `serial` (NVMe requires one per controller).
+QEMU_DATA_DEVICE ?= $(QEMU_BLK)
+
 QEMU_COMMON := $(QEMU_MACHINE) \
 	    -drive file=disk.img,format=raw,if=none,id=disk0,snapshot=on \
-	    -device $(QEMU_BLK),drive=disk0 \
+	    -device $(QEMU_DATA_DEVICE),drive=disk0,serial=bzdisk0 \
 	    -drive file=disk2.img,format=raw,if=none,id=disk1,snapshot=on \
-	    -device $(QEMU_BLK),drive=disk1
+	    -device $(QEMU_DATA_DEVICE),drive=disk1,serial=bzdisk1
 
 # The ESP drive is attached after the data disks so it gets a higher virtio-mmio
 # slot (or PCI device number) and does not shift disk.img / disk2.img away from
@@ -549,6 +559,15 @@ test: check-hardware-boundary kernel disk disk2
 #   noncoherent  the kernel is told `dma=noncoherent` (a second ESP, built by
 #            esp-noncoherent): every virtio device gets cache maintenance
 #            (hal::dma) as if its firmware had not said it is coherent
+#   nvme-512, nvme-4096  root and home on `-device nvme` (release 1.1 phase
+#            P7) with a 512 or 4096-byte logical block; the ESP the machine
+#            boots from stays virtio-blk. Exports NVME_BLOCK_SIZE, which the
+#            "boot: root and home are on the configured disks" case checks
+#            in the kernel log
+#   nvme-noncoherent  nvme-4096 with `dma=noncoherent`: the NVMe queues, PRP
+#            list and data get cache maintenance (hal::dma)
+#   virtio-4096  root and home on virtio-blk with a 4096-byte logical block
+#            (VIRTIO_BLK_F_BLK_SIZE)
 # Booted from a devicetree (`acpi=off`, release 1.1 phase P2):
 #   dt-mmio  legacy virtio-mmio disks and keyboard: the path of a machine
 #            whose firmware is a devicetree (QEMU_BUS=mmio)
@@ -571,7 +590,7 @@ test: check-hardware-boundary kernel disk disk2
 #   GICv3 + GICv2m   gicv3-v2m, dt-gicv3-v2m, nodisk-gicv3-v2m
 #   GICv2 + GICv2m   the reference configuration, dt-mmio, nodisk-gicv2
 # One configuration alone: `make test-matrix-el2` (and so on).
-TEST_MATRIX := el2 smp4 gicv3 gicv3-v2m el2-gicv3-smp4 uart-only noncoherent dt-mmio dt-gicv3 dt-gicv3-v2m \
+TEST_MATRIX := el2 smp4 gicv3 gicv3-v2m el2-gicv3-smp4 uart-only noncoherent nvme-512 nvme-4096 nvme-noncoherent virtio-4096 dt-mmio dt-gicv3 dt-gicv3-v2m \
 	nodisk-gicv2 nodisk-gicv3 nodisk-gicv3-v2m nodisk-el2-gicv3-smp4
 
 .PHONY: test-matrix $(addprefix test-matrix-,$(TEST_MATRIX))
@@ -591,6 +610,17 @@ test-matrix-uart-only:
 	$(MAKE) test-boot-subset QEMU_SCREEN=
 test-matrix-noncoherent: esp-noncoherent
 	$(MAKE) test-boot-subset ESP_DIR=$(ESP_NONCOHERENT)
+# NVMe, the two block sizes. QEMU maps the namespace's logical blocks onto
+# the bytes of the image file, so the same Btrfs images serve both sizes
+# (they hold no partition table and no sector counts).
+test-matrix-nvme-512:
+	$(MAKE) test-boot-subset QEMU_DATA_DEVICE=nvme,bus=pcie.0,logical_block_size=512,physical_block_size=512 NVME_BLOCK_SIZE=512
+test-matrix-nvme-4096:
+	$(MAKE) test-boot-subset QEMU_DATA_DEVICE=nvme,bus=pcie.0,logical_block_size=4096,physical_block_size=4096 NVME_BLOCK_SIZE=4096
+test-matrix-nvme-noncoherent: esp-noncoherent
+	$(MAKE) test-boot-subset ESP_DIR=$(ESP_NONCOHERENT) QEMU_DATA_DEVICE=nvme,bus=pcie.0,logical_block_size=4096,physical_block_size=4096 NVME_BLOCK_SIZE=4096
+test-matrix-virtio-4096:
+	$(MAKE) test-boot-subset QEMU_DATA_DEVICE=$(QEMU_BLK),logical_block_size=4096,physical_block_size=4096 VIRTIO_BLOCK_SIZE=4096
 test-matrix-dt-mmio:
 	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off QEMU_BUS=mmio
 test-matrix-dt-gicv3:
