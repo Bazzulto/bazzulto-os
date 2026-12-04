@@ -8,6 +8,7 @@
 // discovery and bring-up in `platform/`. Static dispatch: no trait objects on these
 // paths, so the forwarding costs nothing.
 
+pub mod block_translate;
 pub mod clock;
 pub mod dma;
 pub mod disk;
