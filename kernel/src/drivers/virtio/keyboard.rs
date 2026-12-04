@@ -1,47 +1,29 @@
 // drivers/virtio/keyboard.rs - VirtIO input keyboard driver.
 //
-// Protocol: virtio spec 1.1, §5.8 (Input Device) and §2.7 (Virtqueues).
-// The keyboard presents one virtqueue (eventq, index 0). We pre-populate it
-// with KEYBOARD_VIRTQUEUE_SIZE write-only descriptors. When the user presses
+// Protocol: virtio spec 1.2, §5.8 (Input Device) and §2.7 (Split
+// virtqueues), over either transport (`transport.rs`). The keyboard
+// presents one virtqueue we use (eventq, index 0). We pre-populate it with
+// KEYBOARD_VIRTQUEUE_SIZE write-only descriptors. When the user presses
 // a key, the device fills one event buffer and moves the descriptor to the
 // used ring. The IRQ handler drains the used ring, translates the event to
 // a character, and feeds it to the TTY layer via tty_receive_char().
 //
-// The device's registers and interrupt come from the firmware
-// (`drivers::virtio`, filled from the devicetree `virtio,mmio` nodes).
+// The device and its interrupt come from the firmware (`drivers::virtio`:
+// a devicetree `virtio,mmio` node or a virtio-pci function). For a device
+// that is not cache-coherent (decision D14) the driver invalidates the used
+// ring and the event it is about to read, and cleans the available ring it
+// wrote before the doorbell (`hal::dma`).
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
+use super::queue::{
+    VirtqAvailableRing, VirtqDescriptor, VirtqUsedRing, AVAILABLE_OFFSET, DESCRIPTORS_OFFSET, DESCRIPTOR_FLAG_WRITE,
+    DEVICE_AREA_ALIGN, PADDING_BYTES, QUEUE_SIZE as KEYBOARD_VIRTQUEUE_SIZE, USED_OFFSET,
+};
+use super::transport::{Queue, Transport};
+use crate::hal::dma;
 
-// ---------------------------------------------------------------------------
-// VirtIO MMIO register offsets (legacy v1)
-// ---------------------------------------------------------------------------
-
-const REG_STATUS:               u32 = 0x070;
-const REG_QUEUE_SEL:            u32 = 0x030;
-const REG_QUEUE_NUM_MAX:        u32 = 0x034;
-const REG_QUEUE_NUM:            u32 = 0x038;
-const REG_QUEUE_NOTIFY:         u32 = 0x050;
-const REG_INTERRUPT_STATUS:     u32 = 0x060;
-const REG_INTERRUPT_ACK:        u32 = 0x064;
-const REG_LEGACY_HOST_FEATURES:   u32 = 0x010;
-const REG_LEGACY_GUEST_FEATURES:  u32 = 0x020;
-const REG_LEGACY_GUEST_PAGE_SIZE: u32 = 0x028;
-const REG_LEGACY_QUEUE_ALIGN:   u32 = 0x03C;
-const REG_LEGACY_QUEUE_PFN:     u32 = 0x040;
-
-const STATUS_ACKNOWLEDGE: u32 = 1 << 0;
-const STATUS_DRIVER:      u32 = 1 << 1;
-const STATUS_DRIVER_OK:   u32 = 1 << 2;
-const STATUS_FAILED:      u32 = 1 << 7;
-
-const VIRTQ_DESC_FLAG_WRITE: u16 = 1 << 1;
-
-const VIRTIO_MMIO_INT_VRING: u32 = 1 << 0;
-
-const KEYBOARD_VIRTQUEUE_SIZE: usize = 16;
-const KEYBOARD_VIRTQUEUE_ALIGN: u32 = 256;
 const PAGE_SIZE: u64 = 4096;
 
 // virtio-input EV_KEY event type
@@ -62,38 +44,8 @@ const KEYCODE_LEFT_ALT:    u16 = 56;
 const KEYCODE_RIGHT_ALT:   u16 = 100; // AltGr
 
 // ---------------------------------------------------------------------------
-// Virtqueue structures
+// The queue page (shared pieces in `queue.rs`)
 // ---------------------------------------------------------------------------
-
-#[repr(C)]
-struct VirtqDescriptor {
-    address: u64,
-    length:  u32,
-    flags:   u16,
-    next:    u16,
-}
-
-#[repr(C)]
-struct VirtqAvailableRing {
-    flags:      u16,
-    idx:        u16,
-    ring:       [u16; KEYBOARD_VIRTQUEUE_SIZE],
-    used_event: u16,
-}
-
-#[repr(C)]
-struct VirtqUsedElement {
-    identifier: u32,
-    length:     u32,
-}
-
-#[repr(C)]
-struct VirtqUsedRing {
-    flags:       u16,
-    idx:         u16,
-    ring:        [VirtqUsedElement; KEYBOARD_VIRTQUEUE_SIZE],
-    avail_event: u16,
-}
 
 #[repr(C)]
 struct VirtioInputEvent {
@@ -102,17 +54,27 @@ struct VirtioInputEvent {
     value:      u32,
 }
 
-// Layout: descriptors(256) + avail(38) + pad(218) + used(134) + events(128) = 774 bytes
-const KEYBOARD_PADDING_SIZE: usize = 218;
+/// The event buffers the device fills, on cache lines of their own so that
+/// invalidating one never discards bytes the driver wrote.
+#[repr(C, align(128))]
+struct EventBuffers([VirtioInputEvent; KEYBOARD_VIRTQUEUE_SIZE]);
 
 #[repr(C)]
 struct KeyboardVirtqueue {
     descriptor_table: [VirtqDescriptor; KEYBOARD_VIRTQUEUE_SIZE],   // offset 0
     available_ring:   VirtqAvailableRing,                             // offset 256
-    alignment_pad:    [u8; KEYBOARD_PADDING_SIZE],                   // offset 294
+    alignment_pad:    [u8; PADDING_BYTES],                           // up to 512
     used_ring:        VirtqUsedRing,                                  // offset 512
-    event_buffers:    [VirtioInputEvent; KEYBOARD_VIRTQUEUE_SIZE],    // offset 646
+    event_buffers:    EventBuffers,                                   // next DEVICE_AREA_ALIGN boundary
 }
+
+const _: () = {
+    assert!(core::mem::offset_of!(KeyboardVirtqueue, descriptor_table) == DESCRIPTORS_OFFSET);
+    assert!(core::mem::offset_of!(KeyboardVirtqueue, available_ring) == AVAILABLE_OFFSET);
+    assert!(core::mem::offset_of!(KeyboardVirtqueue, used_ring) == USED_OFFSET);
+    assert!(core::mem::offset_of!(KeyboardVirtqueue, event_buffers) % DEVICE_AREA_ALIGN == 0);
+    assert!(core::mem::size_of::<KeyboardVirtqueue>() <= PAGE_SIZE as usize);
+};
 
 // ---------------------------------------------------------------------------
 // US QWERTY keymap (minimal; 128 entries indexed by Linux evdev keycode)
@@ -200,13 +162,15 @@ const KEYMAP_US: [(u8, u8); 128] = {
 struct KeyboardState {
     virtqueue_virt:  u64,
     virtqueue_phys:  u64,
-    mmio_virt_base:  u64,
+    transport:       Option<Transport>,
+    queue:           Option<Queue>,
     last_used_index: u16,
-    irq_intid:       u32,
     shift_held:      bool,
     ctrl_held:       bool,
     capslock_active: bool,
     initialized:     bool,
+    /// The device's DMA is cache-coherent: no `hal::dma` maintenance.
+    coherent:        bool,
 }
 
 impl KeyboardState {
@@ -214,13 +178,14 @@ impl KeyboardState {
         Self {
             virtqueue_virt: 0,
             virtqueue_phys: 0,
-            mmio_virt_base: 0,
+            transport: None,
+            queue: None,
             last_used_index: 0,
-            irq_intid: 0,
             shift_held: false,
             ctrl_held: false,
             capslock_active: false,
             initialized: false,
+            coherent: true,
         }
     }
 }
@@ -229,20 +194,6 @@ struct SyncCell<T>(core::cell::UnsafeCell<T>);
 unsafe impl<T> Sync for SyncCell<T> {}
 
 static KEYBOARD_STATE: SyncCell<KeyboardState> = SyncCell(core::cell::UnsafeCell::new(KeyboardState::uninit()));
-
-// ---------------------------------------------------------------------------
-// MMIO helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-unsafe fn mmio_read(base: u64, offset: u32) -> u32 {
-    read_volatile((base + offset as u64) as *const u32)
-}
-
-#[inline]
-unsafe fn mmio_write(base: u64, offset: u32, value: u32) {
-    write_volatile((base + offset as u64) as *mut u32, value);
-}
 
 // ---------------------------------------------------------------------------
 // Key event handling
@@ -360,21 +311,23 @@ unsafe fn keyboard_irq_handler() {
     if !state.initialized {
         return;
     }
+    let (Some(transport), Some(queue)) = (state.transport, state.queue) else { return };
 
-    // Acknowledge the interrupt.
-    let base = state.mmio_virt_base;
-    let interrupt_status = mmio_read(base, REG_INTERRUPT_STATUS);
-    mmio_write(base, REG_INTERRUPT_ACK, interrupt_status);
-
-    if interrupt_status & VIRTIO_MMIO_INT_VRING == 0 {
+    // Acknowledge the interrupt (virtio-mmio) and learn whether a used
+    // buffer is why it was raised.
+    if !transport.acknowledge_interrupt() {
         return;
     }
 
     fence(Ordering::Acquire);
 
     let vq = state.virtqueue_virt as *mut KeyboardVirtqueue;
+    let events_offset = core::mem::offset_of!(KeyboardVirtqueue, event_buffers);
+    let event_size = core::mem::size_of::<VirtioInputEvent>();
 
     loop {
+        // The device wrote the used ring: drop the CPU's copy first.
+        dma::sync_for_cpu(state.virtqueue_virt as usize + USED_OFFSET, core::mem::size_of::<VirtqUsedRing>(), state.coherent);
         let used_idx = read_volatile(&(*vq).used_ring.idx);
         if state.last_used_index == used_idx {
             break;
@@ -382,8 +335,20 @@ unsafe fn keyboard_irq_handler() {
 
         let position = (state.last_used_index as usize) % KEYBOARD_VIRTQUEUE_SIZE;
         let descriptor_index = read_volatile(&(*vq).used_ring.ring[position].identifier) as usize;
+        if descriptor_index >= KEYBOARD_VIRTQUEUE_SIZE {
+            // A device that returns a descriptor we never offered is
+            // broken; skip the entry rather than index outside the page.
+            state.last_used_index = state.last_used_index.wrapping_add(1);
+            continue;
+        }
 
-        let event = &(*vq).event_buffers[descriptor_index] as *const VirtioInputEvent;
+        // ... and the event it filled.
+        dma::sync_for_cpu(
+            state.virtqueue_virt as usize + events_offset + descriptor_index * event_size,
+            event_size,
+            state.coherent,
+        );
+        let event = &(*vq).event_buffers.0[descriptor_index] as *const VirtioInputEvent;
         let event_type = read_volatile(&(*event).event_type);
         let code       = read_volatile(&(*event).code);
         let value      = read_volatile(&(*event).value);
@@ -404,9 +369,11 @@ unsafe fn keyboard_irq_handler() {
         state.last_used_index = state.last_used_index.wrapping_add(1);
     }
 
-    // Notify the device that the available ring has new entries.
+    // Notify the device that the available ring has new entries: clean it
+    // first (it is read by a device that may not snoop our caches).
+    dma::sync_for_device(state.virtqueue_virt as usize + AVAILABLE_OFFSET, core::mem::size_of::<VirtqAvailableRing>(), state.coherent);
     fence(Ordering::Release);
-    mmio_write(base, REG_QUEUE_NOTIFY, 0);
+    transport.notify(queue);
 }
 
 /// Interrupt handler registered with `hal::irq::set_handler`.
@@ -424,65 +391,46 @@ pub unsafe fn keyboard_init(hhdm_offset: u64) {
     *state = KeyboardState::uninit();
 
     // The first virtio-input device (DeviceID 18).
-    let device = match super::find_device_by_index(super::DEVICE_ID_INPUT, 0) {
-        Some(device) => device,
+    let transport = match super::find_device_by_index(super::DEVICE_ID_INPUT, 0) {
+        Some(transport) => transport,
         None => {
             crate::drivers::uart::puts("[keyboard] no virtio-input device found\r\n");
             return;
         }
     };
+    state.coherent = transport.dma_coherent();
 
-    state.mmio_virt_base = hhdm_offset + device.physical_base;
-    let base = state.mmio_virt_base;
+    let fail = |reason: &str| {
+        crate::drivers::uart::puts("[keyboard] ");
+        crate::drivers::uart::puts(&alloc::format!("{}", transport));
+        crate::drivers::uart::puts(": ");
+        crate::drivers::uart::puts(reason);
+        crate::drivers::uart::puts(": skipped\r\n");
+        transport.fail();
+    };
 
-    // Step 1: Reset
-    mmio_write(base, REG_STATUS, 0);
+    // Interrupt first (on PCI it also enables the function), then reset and
+    // feature negotiation: the keyboard wants no optional feature.
+    if let Err(reason) = transport.attach_interrupt(keyboard_interrupt, 0) {
+        return fail(reason);
+    }
+    if let Err(reason) = transport.negotiate(0) {
+        return fail(reason);
+    }
 
-    // Step 2: ACKNOWLEDGE
-    mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE);
-
-    // Step 3: DRIVER
-    mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-
-    // Step 4: Feature negotiation
-    let _ = mmio_read(base, REG_LEGACY_HOST_FEATURES);
-    mmio_write(base, REG_LEGACY_GUEST_FEATURES, 0);
-
-    // Step 5: Guest page size
-    mmio_write(base, REG_LEGACY_GUEST_PAGE_SIZE, PAGE_SIZE as u32);
-
-    // Step 6: Allocate virtqueue page.
+    // Allocate the virtqueue page.
     let queue_phys = crate::memory::with_physical_allocator(|phys| {
         phys.alloc().map(|pa| pa.as_u64())
     });
-
-    let queue_phys = match queue_phys {
-        Some(p) => p,
-        None => {
-            crate::drivers::uart::puts("[keyboard] failed to alloc virtqueue page\r\n");
-            mmio_write(base, REG_STATUS, STATUS_FAILED);
-            return;
-        }
-    };
-
+    let Some(queue_phys) = queue_phys else { return fail("failed to allocate the virtqueue page") };
     let queue_virt = hhdm_offset + queue_phys;
     core::ptr::write_bytes(queue_virt as *mut u8, 0, PAGE_SIZE as usize);
+    let free_queue = || {
+        crate::memory::with_physical_allocator(|phys| phys.free_page(crate::memory::PhysicalAddress::new(queue_phys)))
+    };
 
     state.virtqueue_phys = queue_phys;
     state.virtqueue_virt = queue_virt;
-
-    mmio_write(base, REG_QUEUE_SEL, 0);
-
-    let queue_num_max = mmio_read(base, REG_QUEUE_NUM_MAX);
-    if queue_num_max < KEYBOARD_VIRTQUEUE_SIZE as u32 {
-        crate::drivers::uart::puts("[keyboard] device queue too small\r\n");
-        mmio_write(base, REG_STATUS, STATUS_FAILED);
-        return;
-    }
-
-    mmio_write(base, REG_QUEUE_NUM, KEYBOARD_VIRTQUEUE_SIZE as u32);
-    mmio_write(base, REG_LEGACY_QUEUE_ALIGN, KEYBOARD_VIRTQUEUE_ALIGN);
-    mmio_write(base, REG_LEGACY_QUEUE_PFN, (queue_phys / PAGE_SIZE) as u32);
 
     // Pre-populate all descriptors. Each points to one event buffer, device-writable.
     let vq = queue_virt as *mut KeyboardVirtqueue;
@@ -494,7 +442,7 @@ pub unsafe fn keyboard_init(hhdm_offset: u64) {
         let desc = &mut (*vq).descriptor_table[i] as *mut VirtqDescriptor;
         write_volatile(&mut (*desc).address, event_phys);
         write_volatile(&mut (*desc).length, core::mem::size_of::<VirtioInputEvent>() as u32);
-        write_volatile(&mut (*desc).flags, VIRTQ_DESC_FLAG_WRITE);
+        write_volatile(&mut (*desc).flags, DESCRIPTOR_FLAG_WRITE);
         write_volatile(&mut (*desc).next, 0);
 
         let avail_ring = &mut (*vq).available_ring as *mut VirtqAvailableRing;
@@ -505,18 +453,33 @@ pub unsafe fn keyboard_init(hhdm_offset: u64) {
     let avail_ring = &mut (*vq).available_ring as *mut VirtqAvailableRing;
     write_volatile(&mut (*avail_ring).idx, KEYBOARD_VIRTQUEUE_SIZE as u16);
 
-    // Step 7: register the handler for the device's interrupt, then
-    // enable it in the interrupt controller.
-    state.irq_intid = device.interrupt.intid;
-    crate::hal::irq::set_handler(state.irq_intid, keyboard_interrupt, 0);
-    crate::hal::irq::enable(device.interrupt);
+    // The device will read all of it: make the page visible to it, then
+    // give the device the queue.
+    dma::sync_for_device(queue_virt as usize, PAGE_SIZE as usize, state.coherent);
+    match transport.setup_queue(
+        0,
+        KEYBOARD_VIRTQUEUE_SIZE as u16,
+        queue_phys + DESCRIPTORS_OFFSET as u64,
+        queue_phys + AVAILABLE_OFFSET as u64,
+        queue_phys + USED_OFFSET as u64,
+    ) {
+        Ok(queue) => state.queue = Some(queue),
+        Err(reason) => {
+            free_queue();
+            return fail(reason);
+        }
+    }
+    state.transport = Some(transport);
+    transport.start();
 
-    // Step 8: DRIVER_OK
-    mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
+    // The event buffers were offered before DRIVER_OK; tell the device so
+    // it knows the available ring has entries (virtio-mmio devices look at
+    // it on a notification).
+    transport.notify(state.queue.unwrap());
 
     state.initialized = true;
 
-    crate::drivers::uart::puts("[keyboard] virtio-input initialized, INTID ");
-    crate::drivers::uart::put_dec(state.irq_intid as u64);
-    crate::drivers::uart::puts("\r\n");
+    crate::drivers::uart::puts("[keyboard] virtio-input initialized (");
+    crate::drivers::uart::puts(&alloc::format!("{}", transport));
+    crate::drivers::uart::puts(")\r\n");
 }

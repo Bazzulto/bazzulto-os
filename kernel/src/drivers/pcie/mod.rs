@@ -209,7 +209,7 @@ unsafe fn map_bars(device: &Device) {
 
 /// `ssss:bb:dd.f`, the notation of PCI Firmware Specification 3.3 and
 /// `lspci -D`.
-pub(crate) struct Address(config::Location);
+pub(crate) struct Address(pub(crate) config::Location);
 
 impl core::fmt::Display for Address {
     fn fmt(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
