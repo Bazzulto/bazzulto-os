@@ -556,6 +556,15 @@ pub extern "C" fn kernel_main() -> ! {
         } else {
             Some((*DATE_AT_BOOT_REQUEST.response).timestamp)
         };
+        // `dma=noncoherent` on the command line: cache maintenance for every
+        // device, read before the drivers decide (`platform::init` registers
+        // the virtio devices with their coherence).
+        let file_response = KERNEL_FILE_REQUEST.response;
+        if !file_response.is_null() && !(*file_response).kernel_file.is_null() {
+            if cmdline_get_value((*(*file_response).kernel_file).cmdline, b"dma") == Some(b"noncoherent") {
+                hal::platform::assume_non_coherent_dma();
+            }
+        }
         hal::platform::init(hhdm_offset, boot_time);
     }
 

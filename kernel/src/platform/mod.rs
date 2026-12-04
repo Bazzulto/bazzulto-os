@@ -117,6 +117,16 @@ impl Machine {
         }
     }
 
+    /// Whether the firmware says the PCIe functions of `segment` do
+    /// cache-coherent DMA (ACPI IORT root complex, devicetree host bridge
+    /// `dma-coherent`); silence means no.
+    fn pci_dma_coherent(&self, segment: u16) -> bool {
+        match self {
+            Machine::Acpi(machine) => machine.pci_dma_coherent(segment),
+            Machine::Devicetree(machine) => machine.pci_dma_coherent(segment),
+        }
+    }
+
     fn its_frames(&self) -> Vec<Region> {
         match self {
             Machine::Acpi(machine) => machine.its_frames().collect(),
@@ -339,6 +349,30 @@ pub fn msi_route(segment: u16, requester_id: u32) -> Option<MsiRoute> {
     machine().msi_route(segment, requester_id)
 }
 
+/// Set by `main` when the kernel command line says `dma=noncoherent`: every
+/// device is then given cache maintenance whatever the firmware says. A
+/// test knob (QEMU's devices are all coherent, so the maintenance code
+/// would otherwise never run) and an escape hatch for firmware that claims
+/// coherence it does not have.
+static ASSUME_NON_COHERENT_DMA: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn assume_non_coherent_dma() {
+    ASSUME_NON_COHERENT_DMA.store(true, core::sync::atomic::Ordering::Relaxed);
+    uart::puts("DMA: dma=noncoherent on the command line: every device gets cache maintenance\r\n");
+}
+
+/// Whether DMA of a device the firmware described as `described_coherent`
+/// is coherent for the kernel's purposes (decision D14).
+pub fn dma_is_coherent(described_coherent: bool) -> bool {
+    described_coherent && !ASSUME_NON_COHERENT_DMA.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the PCIe functions of `segment` do cache-coherent DMA, as the
+/// firmware says (decision D14: silence means non-coherent).
+pub fn pci_dma_coherent(segment: u16) -> bool {
+    dma_is_coherent(machine().pci_dma_coherent(segment))
+}
+
 /// The console UART the firmware names (ACPI SPCR, devicetree `/chosen`
 /// `stdout-path`), if the kernel has a driver for it.
 pub fn console_uart() -> Option<ConsoleUart> {
@@ -434,12 +468,15 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
     // The virtio-mmio devices; their drivers start later (`hal::disk`,
     // `hal::keyboard`). Only a devicetree lists them: QEMU describes them
     // to ACPI only in the DSDT's AML, which Bazzulto does not interpret
-    // (decision D4), so under ACPI there are none until virtio-pci (P6).
+    // (decision D4), so under ACPI the virtio devices are the PCIe ones
+    // (`register_pci` below).
     match machine {
         Machine::Devicetree(description) => {
             for node in description.virtio_mmio_nodes() {
                 match node.interrupt {
-                    Some(interrupt) => crate::drivers::virtio::register(hhdm_offset, node.registers.base, interrupt),
+                    Some(interrupt) => {
+                        crate::drivers::virtio::register_mmio(hhdm_offset, node.registers.base, interrupt, dma_is_coherent(node.dma_coherent))
+                    }
                     None => {
                         uart::puts("[virtio] node without a usable interrupt skipped at ");
                         uart::put_hex(node.registers.base);
@@ -449,7 +486,7 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
             }
         }
         Machine::Acpi(_) => {
-            uart::puts("[virtio] no virtio-mmio devices: ACPI describes them only in AML (decision D4)\r\n");
+            uart::puts("[virtio] no virtio-mmio devices: ACPI describes them only in AML (decision D4); virtio-pci only\r\n");
         }
     }
 
@@ -462,6 +499,9 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
         .filter_map(|device| machine.msi_route(device.function.location.segment, device.requester_id()))
         .collect();
     gic::msi::init(hhdm_offset, &machine.its_frames(), &machine.msi_frames(), &routes);
+    // The virtio functions among them (P6); the drivers start later, with
+    // the disk and keyboard (`hal::disk`, `hal::keyboard`).
+    crate::drivers::virtio::register_pci();
 
     crate::arch::arm64::exceptions::exceptions_init();
     uart::puts("Exceptions: vectors set, IRQs unmasked\r\n");

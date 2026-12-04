@@ -6,13 +6,15 @@ Kernel and native userspace are Rust; C programs run on a patched musl libc.
 
 ## Boot path
 
-QEMU `virt,acpi=off` → UEFI (`edk2-aarch64-code.fd`) → Limine (base
+QEMU `virt` → UEFI (`edk2-aarch64-code.fd`) → Limine (base
 revision 6) → `bazzulto.elf` (Rust kernel, entered at EL1, or EL2 with VHE)
 → `bzinit` (PID 1) → `bzdisplayd`, `permissiond`, `sh`. The kernel learns
 the machine from the ACPI tables when Limine hands over an RSDP, otherwise
-from the devicetree (`firmware/acpi`, `firmware/devicetree`). The suite runs
-`acpi=off`: under ACPI QEMU describes its virtio-mmio disks only in AML, so
-the ACPI boot cases stop at the storage refusal until virtio-pci (1.1 P6).
+from the devicetree (`firmware/acpi`, `firmware/devicetree`). The suite's
+reference configuration is ACPI with PCIe-only devices (virtio-blk-pci,
+virtio-keyboard-pci): under ACPI QEMU describes its virtio-mmio devices only
+in AML, which is not read. `acpi=off` (a devicetree, with `QEMU_BUS=mmio` for
+virtio-mmio devices) is a test-matrix subset (`dt-*`).
 
 This is not a raw `-kernel` boot. The root filesystem is a Btrfs image
 (`disk.img`, label `BAZZULTO`); `disk2.img` is mounted at `/home/user`.
@@ -52,7 +54,7 @@ from `PATH` (override with `make CARGO=...`).
 ```bash
 make            # kernel + userspace + musl (first time) + disk images
 make test       # host unit tests (sh, coreutils, BSL, devicetree), the QEMU suite, then make test-matrix
-make test-matrix # boot subsets: el2, smp4, gicv3, el2-gicv3-smp4, uart-only
+make test-matrix # boot subsets: el2, smp4, gicv3, gicv3-v2m, el2-gicv3-smp4, uart-only, noncoherent, dt-mmio, dt-gicv3, dt-gicv3-v2m; boot logs: nodisk-*
 make test-bsl   # BSL host tests, then only the "bsl:" QEMU cases
 make run        # QEMU with a window
 make debug-run  # QEMU headless, serial on stdio
@@ -228,6 +230,24 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
 - **Tier 1 is the canonical path**: `exec` and `spawn` classify the file
   that runs by its path after `vfs_resolve_with_path` (links, `.` and `..`
   resolved), never by the text the caller passed.
+- **virtio-pci is modern only and MSI-X only**: `drivers/virtio/pci.rs` drives
+  virtio 1.x functions (vendor 0x1AF4, ID 0x1040-0x107F, or a transitional ID
+  that also has the 1.x capabilities) and refuses, with `[virtio-pci] <function>:
+  <reason>: device refused`, a legacy-only device, one without
+  `VIRTIO_F_VERSION_1`, one whose capabilities do not fit its BARs
+  (`capability.rs` checks every offset and length) and one without MSI-X
+  (INTx is not in 1.1). Every driver calls `Transport::attach_interrupt`
+  first (it also enables memory decode and bus mastering), then `negotiate`,
+  `setup_queue`, `start`. Fields of the common configuration are accessed at
+  their natural width, 64-bit ones as two 32-bit writes, low half first.
+- **DMA is non-coherent unless the firmware says so** (decision D14): the
+  IORT root complex's Cache Coherent Attribute or a devicetree
+  `dma-coherent` (`hal::platform::pci_dma_coherent`, the `virtio,mmio` node)
+  makes a device coherent; otherwise, or with `dma=noncoherent` on the kernel
+  command line, a driver cleans (`hal::dma::sync_for_device`) what the device
+  reads and invalidates (`sync_for_cpu`) what it writes. Memory the device
+  writes shares no cache line with memory the CPU writes (`virtio/queue.rs`
+  `DEVICE_AREA_ALIGN`).
 - **MSI and MSI-X come through `hal::pcie::enable_interrupts`**: a driver
   never programs an ITS, a GICv2m frame or a capability. The firmware gives the
   route (IORT or `msi-map`), `gic::msi` the vectors (a GICv3 ITS or a GICv2m
@@ -276,7 +296,8 @@ userspace/Cargo.toml -p bazzulto-system -p bazzulto-io -p bazzulto-display
 ## Verified machine facts for QEMU `virt`
 
 From the QEMU-generated DTB (`-machine virt,dumpdtb=...`); the kernel reads
-all of them from the devicetree at boot and the suite runs `acpi=off`:
+all of them from the devicetree when the kernel is booted with `acpi=off`
+(the `dt-*` matrix configurations; the reference suite reads ACPI):
 
 - RAM base `0x40000000`
 - GIC distributor `0x08000000`, CPU interface `0x08010000`, GICv2M `0x08020000`

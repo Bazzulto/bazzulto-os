@@ -1,6 +1,7 @@
 // drivers/virtio/block.rs - VirtIO block device driver.
 //
-// Uses virtio-mmio legacy (v1) transport with a single requestq (queue 0).
+// One driver for virtio-blk on either transport (`transport.rs`: legacy
+// virtio-mmio or virtio 1.x over PCI), with a single requestq (queue 0).
 // Each read or write is a 3-descriptor chain: header → data → status; a
 // cache flush is header → status. One request is in flight per disk at a
 // time: the disk's `Disk::request_slot` mutex is held from submission to
@@ -17,13 +18,20 @@
 //     holding the scheduler lock cannot sleep: they poll the used ring,
 //     with `WFI` between checks.
 //
-// Reference: virtio spec 1.1 §5.2, §4.2.3, §4.2.4 (legacy MMIO), §2.6
-// (split virtqueues; §2.7 in the 1.0 numbering).
+// DMA: a device that is not cache-coherent (`Transport::dma_coherent`,
+// decision D14) reads RAM, not the CPU's caches, so the driver cleans what
+// the device reads (the rings and header it just wrote, the bounce page of a
+// write) before the doorbell, and invalidates what the device wrote (the
+// used ring, the status byte, the bounce page of a read) before looking at
+// it (`hal::dma`). With a coherent device those calls do nothing.
 //
-// Which devices exist, where their registers are and which interrupt each
-// raises come from the firmware (`drivers::virtio`, filled from the
-// devicetree `virtio,mmio` nodes); this driver assumes none of it. There
-// is no limit on the number of disks: each is a heap-allocated `Disk`.
+// Reference: virtio spec 1.2 §5.2 (block device) and §2.7 (split
+// virtqueues; §2.6 in the 1.1 numbering).
+//
+// Which devices exist, how to reach them and which interrupt each raises
+// come from the firmware (`drivers::virtio`: devicetree `virtio,mmio` nodes
+// or PCIe functions); this driver assumes none of it. There is no limit on
+// the number of disks: each is a heap-allocated `Disk`.
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
@@ -31,39 +39,14 @@ use core::sync::atomic::{fence, Ordering};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use super::queue::{
+    VirtqAvailableRing, VirtqDescriptor, VirtqUsedRing, AVAILABLE_OFFSET, DESCRIPTORS_OFFSET, DESCRIPTOR_FLAG_NEXT,
+    DESCRIPTOR_FLAG_WRITE, DEVICE_AREA_ALIGN, PADDING_BYTES, QUEUE_SIZE, USED_OFFSET,
+};
+use super::transport::{Queue, Transport};
+use crate::hal::dma;
 use crate::process::Pid;
 use crate::sync::Mutex;
-
-// ---------------------------------------------------------------------------
-// VirtIO MMIO register offsets (legacy v1)
-// ---------------------------------------------------------------------------
-
-const REG_STATUS:              u32 = 0x070;
-const REG_QUEUE_SEL:           u32 = 0x030;
-const REG_QUEUE_NUM_MAX:       u32 = 0x034;
-const REG_QUEUE_NUM:           u32 = 0x038;
-const REG_QUEUE_NOTIFY:        u32 = 0x050;
-const REG_INTERRUPT_STATUS:    u32 = 0x060;
-const REG_INTERRUPT_ACK:       u32 = 0x064;
-const REG_LEGACY_HOST_FEATURES:  u32 = 0x010;
-const REG_LEGACY_HOST_FEATURES_SEL:  u32 = 0x014;
-const REG_LEGACY_GUEST_FEATURES: u32 = 0x020;
-const REG_LEGACY_GUEST_FEATURES_SEL: u32 = 0x024;
-const REG_LEGACY_GUEST_PAGE_SIZE: u32 = 0x028;
-const REG_LEGACY_QUEUE_ALIGN:  u32 = 0x03C;
-const REG_LEGACY_QUEUE_PFN:    u32 = 0x040;
-const REG_CONFIG_CAPACITY_LO:  u32 = 0x100;
-const REG_CONFIG_CAPACITY_HI:  u32 = 0x104;
-
-// Device status bits
-const STATUS_ACKNOWLEDGE: u32 = 1 << 0;
-const STATUS_DRIVER:      u32 = 1 << 1;
-const STATUS_DRIVER_OK:   u32 = 1 << 2;
-const STATUS_FAILED:      u32 = 1 << 7;
-
-// Descriptor flags
-const VIRTQ_DESC_FLAG_NEXT:  u16 = 1 << 0;
-const VIRTQ_DESC_FLAG_WRITE: u16 = 1 << 1;
 
 // Block request types (virtio spec 1.1 §5.2.6 "Device Operation").
 const VIRTIO_BLK_TYPE_IN:  u32 = 0; // device → driver (read)
@@ -80,61 +63,16 @@ const VIRTIO_BLK_TYPE_FLUSH: u32 = 4;
 /// turns that cache off for a driver that does not accept the bit
 /// (`virtio_blk_set_status` in QEMU `hw/block/virtio-blk.c`), so every write
 /// is durable when it completes in that case.
-const VIRTIO_BLK_FEATURE_FLUSH: u32 = 1 << 9;
+const VIRTIO_BLK_FEATURE_FLUSH: u64 = 1 << 9;
 
 /// Sectors moved by one request: one DMA bounce page (4096 / 512).
 const SECTORS_PER_REQUEST: u32 = (PAGE_SIZE / 512) as u32;
 
-// Interrupt status flags
-const VIRTIO_MMIO_INT_VRING: u32 = 1 << 0;
-
-const BLK_VIRTQUEUE_SIZE: usize = 16;
-const BLK_VIRTQUEUE_ALIGN: u32 = 256;
 const PAGE_SIZE: u64 = 4096;
 
 // ---------------------------------------------------------------------------
-// Virtqueue structures (virtio spec 1.1 §2.7)
+// The queue page (virtio spec 1.1 §2.7; shared pieces in `queue.rs`)
 // ---------------------------------------------------------------------------
-
-#[repr(C)]
-struct VirtqDescriptor {
-    address: u64,
-    length:  u32,
-    flags:   u16,
-    next:    u16,
-}
-
-#[repr(C)]
-struct VirtqAvailableRing {
-    flags:      u16,
-    idx:        u16,
-    ring:       [u16; BLK_VIRTQUEUE_SIZE],
-    used_event: u16,
-}
-
-#[repr(C)]
-struct VirtqUsedElement {
-    identifier: u32,
-    length:     u32,
-}
-
-#[repr(C)]
-struct VirtqUsedRing {
-    flags:       u16,
-    idx:         u16,
-    ring:        [VirtqUsedElement; BLK_VIRTQUEUE_SIZE],
-    avail_event: u16,
-}
-
-// BLK_PADDING_SIZE = 512 - (sizeof(VirtqAvailableRing)) = 512 - (2+2+16*2+2) = 512 - 38 = 474?
-// Wait: with BLK_VIRTQUEUE_SIZE=16:
-//   descriptor_table: 16*16 = 256 bytes
-//   available_ring: 2+2+(2*16)+2 = 38 bytes → ends at 294
-//   alignment_pad: need to reach 512 → 512-294 = 218 bytes
-//   used_ring: 2+2+(8*16)+2 = 134 bytes
-//   request_header: 16 bytes
-//   status_byte: 1 byte
-const BLK_PADDING_SIZE: usize = 218;
 
 #[repr(C)]
 struct VirtioBlkRequestHeader {
@@ -143,15 +81,32 @@ struct VirtioBlkRequestHeader {
     sector:       u64,
 }
 
+/// The header the driver writes and the status byte the device writes,
+/// alone on their cache lines: a clean of the header must not write back
+/// stale bytes of the used ring in front of it.
+#[repr(C, align(128))]
+struct BlkRequest {
+    header:      VirtioBlkRequestHeader,
+    status_byte: u8,
+}
+
 #[repr(C)]
 struct BlkVirtqueue {
-    descriptor_table: [VirtqDescriptor; BLK_VIRTQUEUE_SIZE],   // offset 0
-    available_ring:   VirtqAvailableRing,                        // offset 256
-    alignment_pad:    [u8; BLK_PADDING_SIZE],                   // offset 294
-    used_ring:        VirtqUsedRing,                             // offset 512
-    request_header:   VirtioBlkRequestHeader,                    // after used ring
-    status_byte:      u8,
+    descriptor_table: [VirtqDescriptor; QUEUE_SIZE],   // offset 0
+    available_ring:   VirtqAvailableRing,               // offset 256
+    alignment_pad:    [u8; PADDING_BYTES],              // up to 512
+    used_ring:        VirtqUsedRing,                    // offset 512
+    request:          BlkRequest,                       // next DEVICE_AREA_ALIGN boundary
 }
+
+// The page layout `Transport::setup_queue` is told about.
+const _: () = {
+    assert!(core::mem::offset_of!(BlkVirtqueue, descriptor_table) == DESCRIPTORS_OFFSET);
+    assert!(core::mem::offset_of!(BlkVirtqueue, available_ring) == AVAILABLE_OFFSET);
+    assert!(core::mem::offset_of!(BlkVirtqueue, used_ring) == USED_OFFSET);
+    assert!(core::mem::offset_of!(BlkVirtqueue, request) % DEVICE_AREA_ALIGN == 0);
+    assert!(core::mem::size_of::<BlkVirtqueue>() <= PAGE_SIZE as usize);
+};
 
 // ---------------------------------------------------------------------------
 // Driver state
@@ -160,7 +115,9 @@ struct BlkVirtqueue {
 struct DiskState {
     virtqueue_virt:   u64,   // virtual address of BlkVirtqueue
     virtqueue_phys:   u64,   // physical address of the queue page
-    mmio_virt_base:   u64,   // virtual MMIO base
+    /// How to reach the device (`None` until `init_disk` succeeds).
+    transport:        Option<Transport>,
+    queue:            Option<Queue>,
     /// DMA bounce buffer — one page allocated directly from the physical
     /// allocator and accessed via HHDM.  Because it is a raw physical page,
     /// `dma_buf_phys = dma_buf_virt - hhdm_offset` is always correct.
@@ -169,11 +126,12 @@ struct DiskState {
     dma_buf_virt:     u64,
     dma_buf_phys:     u64,
     last_used_index:  u16,
-    irq_intid:        u32,
     capacity_sectors: u64,
     initialized:      bool,
     /// `VIRTIO_BLK_F_FLUSH` was offered and accepted.
     flush_supported:  bool,
+    /// The device's DMA is cache-coherent: no `hal::dma` maintenance.
+    coherent:         bool,
     /// The task sleeping until the request in flight completes; `None` when
     /// nobody sleeps (no request, or a polled one). Written by the requester
     /// and read by `disk_irq_handler`, both under the scheduler lock.
@@ -185,14 +143,15 @@ impl DiskState {
         Self {
             virtqueue_virt: 0,
             virtqueue_phys: 0,
-            mmio_virt_base: 0,
+            transport: None,
+            queue: None,
             dma_buf_virt: 0,
             dma_buf_phys: 0,
             last_used_index: 0,
-            irq_intid: 0,
             capacity_sectors: 0,
             initialized: false,
             flush_supported: false,
+            coherent: true,
             waiter: None,
         }
     }
@@ -218,20 +177,6 @@ static DISKS: SyncCell<Vec<Box<Disk>>> = SyncCell(core::cell::UnsafeCell::new(Ve
 fn disk(disk_index: usize) -> Option<&'static Disk> {
     // SAFETY: see `DISKS`; read after boot, entries are never removed.
     unsafe { (&*DISKS.0.get()).get(disk_index).map(|disk| &**disk) }
-}
-
-// ---------------------------------------------------------------------------
-// MMIO helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-unsafe fn mmio_read(base: u64, offset: u32) -> u32 {
-    read_volatile((base + offset as u64) as *const u32)
-}
-
-#[inline]
-unsafe fn mmio_write(base: u64, offset: u32, value: u32) {
-    write_volatile((base + offset as u64) as *mut u32, value);
 }
 
 // ---------------------------------------------------------------------------
@@ -266,6 +211,8 @@ fn current_wait_mode() -> WaitMode {
 /// True once the device has returned the request in flight; consumes it.
 unsafe fn take_completion(state: &mut DiskState) -> bool {
     let vq = state.virtqueue_virt as *const BlkVirtqueue;
+    // The device writes the used ring: drop the CPU's copy first.
+    dma::sync_for_cpu(state.virtqueue_virt as usize + USED_OFFSET, core::mem::size_of::<VirtqUsedRing>(), state.coherent);
     let used_idx = read_volatile(&(*vq).used_ring.idx);
     if used_idx == state.last_used_index {
         return false;
@@ -286,10 +233,13 @@ unsafe fn blk_do_request(
     mode: WaitMode,
 ) -> bool {
     let vq = state.virtqueue_virt as *mut BlkVirtqueue;
+    let (Some(transport), Some(queue)) = (state.transport, state.queue) else { return false };
 
     // Physical addresses of header and status within the queue page.
-    let header_offset = core::mem::offset_of!(BlkVirtqueue, request_header) as u64;
-    let status_offset = core::mem::offset_of!(BlkVirtqueue, status_byte) as u64;
+    let header_offset = core::mem::offset_of!(BlkVirtqueue, request) as u64
+        + core::mem::offset_of!(BlkRequest, header) as u64;
+    let status_offset = core::mem::offset_of!(BlkVirtqueue, request) as u64
+        + core::mem::offset_of!(BlkRequest, status_byte) as u64;
     let header_phys = state.virtqueue_phys + header_offset;
     let status_phys = state.virtqueue_phys + status_offset;
 
@@ -307,18 +257,26 @@ unsafe fn blk_do_request(
     let desc0 = &mut (*vq).descriptor_table[0] as *mut VirtqDescriptor;
     write_volatile(&mut (*desc0).address, header_phys);
     write_volatile(&mut (*desc0).length, core::mem::size_of::<VirtioBlkRequestHeader>() as u32);
-    write_volatile(&mut (*desc0).flags, VIRTQ_DESC_FLAG_NEXT);
+    write_volatile(&mut (*desc0).flags, DESCRIPTOR_FLAG_NEXT);
 
     // Descriptor 1: the data buffer, when there is one; a flush goes
     // straight from the header to the status byte.
     if let Some((data_buf_phys, data_len)) = data {
         write_volatile(&mut (*desc0).next, 1);
-        let data_write_flag = if request_type == VIRTIO_BLK_TYPE_IN { VIRTQ_DESC_FLAG_WRITE } else { 0 };
+        let data_write_flag = if request_type == VIRTIO_BLK_TYPE_IN { DESCRIPTOR_FLAG_WRITE } else { 0 };
         let desc1 = &mut (*vq).descriptor_table[1] as *mut VirtqDescriptor;
         write_volatile(&mut (*desc1).address, data_buf_phys);
         write_volatile(&mut (*desc1).length, data_len);
-        write_volatile(&mut (*desc1).flags, VIRTQ_DESC_FLAG_NEXT | data_write_flag);
+        write_volatile(&mut (*desc1).flags, DESCRIPTOR_FLAG_NEXT | data_write_flag);
         write_volatile(&mut (*desc1).next, 2);
+        if request_type == VIRTIO_BLK_TYPE_OUT {
+            // The device reads the bounce page: push the CPU's copy out.
+            dma::sync_for_device(state.dma_buf_virt as usize, data_len as usize, state.coherent);
+        } else {
+            // The device will write it: drop stale lines now, so none is
+            // evicted over the data later.
+            dma::sync_for_cpu(state.dma_buf_virt as usize, data_len as usize, state.coherent);
+        }
     } else {
         write_volatile(&mut (*desc0).next, 2);
     }
@@ -327,21 +285,30 @@ unsafe fn blk_do_request(
     let desc_status = &mut (*vq).descriptor_table[2] as *mut VirtqDescriptor;
     write_volatile(&mut (*desc_status).address, status_phys);
     write_volatile(&mut (*desc_status).length, 1);
-    write_volatile(&mut (*desc_status).flags, VIRTQ_DESC_FLAG_WRITE);
+    write_volatile(&mut (*desc_status).flags, DESCRIPTOR_FLAG_WRITE);
     write_volatile(&mut (*desc_status).next, 0);
 
     // Place descriptor chain head (0) in the available ring.
     let avail_ring = &mut (*vq).available_ring as *mut VirtqAvailableRing;
     let avail_idx = read_volatile(&(*avail_ring).idx);
-    let avail_slot = (avail_idx as usize) % BLK_VIRTQUEUE_SIZE;
+    let avail_slot = (avail_idx as usize) % QUEUE_SIZE;
     write_volatile(&mut (*avail_ring).ring[avail_slot], 0u16);
 
     fence(Ordering::Release);
     write_volatile(&mut (*avail_ring).idx, avail_idx.wrapping_add(1));
 
+    // Everything the device reads, out to RAM: descriptors and available
+    // ring (offsets 0 to USED_OFFSET), the header and the status sentinel.
+    dma::sync_for_device(state.virtqueue_virt as usize, USED_OFFSET, state.coherent);
+    dma::sync_for_device(
+        state.virtqueue_virt as usize + header_offset as usize,
+        (status_offset - header_offset) as usize + 1,
+        state.coherent,
+    );
+
     // Notify the device.
     fence(Ordering::Release);
-    mmio_write(state.mmio_virt_base, REG_QUEUE_NOTIFY, 0);
+    transport.notify(queue);
 
     match mode {
         WaitMode::Sleep => loop {
@@ -382,6 +349,12 @@ unsafe fn blk_do_request(
 
     fence(Ordering::Acquire);
 
+    // The device wrote the status byte (and, for a read, the bounce page).
+    dma::sync_for_cpu(status_ptr as usize, 1, state.coherent);
+    if let (Some((_, data_len)), true) = (data, request_type == VIRTIO_BLK_TYPE_IN) {
+        dma::sync_for_cpu(state.dma_buf_virt as usize, data_len as usize, state.coherent);
+    }
+
     // Check status byte.
     let status = read_volatile(status_ptr);
     status == 0 // VIRTIO_BLK_S_OK
@@ -415,76 +388,80 @@ unsafe fn with_device<R>(disk_index: usize, failure: R, request: impl FnOnce(&mu
 /// and return how many work. A device that fails is reported and skipped.
 ///
 /// # Safety
-/// Single-threaded boot, after `drivers::virtio::register` ran for every
-/// described window, with the heap and the scheduler up.
+/// Single-threaded boot, after `drivers::virtio::register_*` ran for every
+/// described device, with the heap and the scheduler up.
 pub unsafe fn init_all(hhdm_offset: u64) -> usize {
     let mut instance = 0usize;
-    while let Some(device) = super::find_device_by_index(super::DEVICE_ID_BLOCK, instance) {
+    while let Some(transport) = super::find_device_by_index(super::DEVICE_ID_BLOCK, instance) {
         instance += 1;
         let disk = Box::new(Disk {
             request_slot: Mutex::new(()),
             state: core::cell::UnsafeCell::new(DiskState::uninit()),
         });
         let index = (&*DISKS.0.get()).len();
-        if init_disk(hhdm_offset, &disk, index, device) {
+        if init_disk(hhdm_offset, &disk, index, transport) {
             (&mut *DISKS.0.get()).push(disk);
         }
     }
     (&*DISKS.0.get()).len()
 }
 
+/// Allocate one zeroed page from the physical allocator.
+unsafe fn alloc_page() -> Option<u64> {
+    crate::memory::with_physical_allocator(|phys| phys.alloc().map(|pa| pa.as_u64()))
+}
+
+/// Give a page back (an initialisation that failed after allocating it).
+unsafe fn free_page(page: u64) {
+    crate::memory::with_physical_allocator(|phys| phys.free_page(crate::memory::PhysicalAddress::new(page)));
+}
+
 /// Bring up one device as disk `index`.
-unsafe fn init_disk(hhdm_offset: u64, disk: &Disk, index: usize, device: super::VirtioMmioDevice) -> bool {
+unsafe fn init_disk(hhdm_offset: u64, disk: &Disk, index: usize, transport: Transport) -> bool {
     let state = &mut *disk.state.get();
-    let physical_base = device.physical_base;
-    state.mmio_virt_base = hhdm_offset + physical_base;
-    let base = state.mmio_virt_base;
-
-    // Step 1: Reset
-    mmio_write(base, REG_STATUS, 0);
-
-    // Step 2: ACKNOWLEDGE
-    mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE);
-
-    // Step 3: DRIVER
-    mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER);
-
-    // Step 4: Feature negotiation (legacy interface: one 32-bit word per
-    // selector value, §4.2.4). Accept only VIRTIO_BLK_F_FLUSH, when offered.
-    mmio_write(base, REG_LEGACY_HOST_FEATURES_SEL, 0);
-    let host_features = mmio_read(base, REG_LEGACY_HOST_FEATURES);
-    let accepted_features = host_features & VIRTIO_BLK_FEATURE_FLUSH;
-    mmio_write(base, REG_LEGACY_GUEST_FEATURES_SEL, 0);
-    mmio_write(base, REG_LEGACY_GUEST_FEATURES, accepted_features);
-    state.flush_supported = accepted_features != 0;
-
-    // Step 5: Guest page size
-    mmio_write(base, REG_LEGACY_GUEST_PAGE_SIZE, PAGE_SIZE as u32);
-
-    // Read device capacity from config space (offset 0x100).
-    let cap_lo = mmio_read(base, REG_CONFIG_CAPACITY_LO);
-    let cap_hi = mmio_read(base, REG_CONFIG_CAPACITY_HI);
-    state.capacity_sectors = ((cap_hi as u64) << 32) | cap_lo as u64;
-
-    // Step 6: Allocate virtqueue page.
-    let queue_phys = crate::memory::with_physical_allocator(|phys| {
-        phys.alloc().map(|pa| pa.as_u64())
-    });
-
-    let queue_phys = match queue_phys {
-        Some(p) => p,
-        None => {
-            crate::drivers::uart::puts("[blk] failed to alloc virtqueue page\r\n");
-            mmio_write(base, REG_STATUS, STATUS_FAILED);
-            return false;
-        }
+    let name = disk_name(index);
+    let fail = |reason: &str| {
+        crate::drivers::uart::puts("[blk] ");
+        crate::drivers::uart::puts(&name);
+        crate::drivers::uart::puts(": ");
+        crate::drivers::uart::puts(&alloc::format!("{}", transport));
+        crate::drivers::uart::puts(": ");
+        crate::drivers::uart::puts(reason);
+        crate::drivers::uart::puts(": skipped\r\n");
+        transport.fail();
+        false
     };
 
+    state.coherent = transport.dma_coherent();
+
+    // Interrupt first (on PCI it also enables the function), then reset
+    // and feature negotiation. The handler's argument is the `Disk`'s
+    // address, which the box keeps fixed; the handler is registered before
+    // the device can raise anything (it is not started yet).
+    if let Err(reason) = transport.attach_interrupt(disk_interrupt, disk as *const Disk as usize) {
+        return fail(reason);
+    }
+    // Accept only VIRTIO_BLK_F_FLUSH, when offered (and, on PCI,
+    // VIRTIO_F_VERSION_1, which the transport adds).
+    let accepted_features = match transport.negotiate(VIRTIO_BLK_FEATURE_FLUSH) {
+        Ok(features) => features,
+        Err(reason) => return fail(reason),
+    };
+    state.flush_supported = accepted_features & VIRTIO_BLK_FEATURE_FLUSH != 0;
+
+    // The capacity is the first field of the device-specific configuration
+    // (§5.2.4, `capacity` in 512-byte sectors).
+    state.capacity_sectors = match transport.device_config_u64(0) {
+        Ok(capacity) => capacity,
+        Err(reason) => return fail(reason),
+    };
+
+    // Allocate the virtqueue page.
+    let Some(queue_phys) = alloc_page() else { return fail("failed to allocate the virtqueue page") };
     let queue_virt = hhdm_offset + queue_phys;
-
-    // Zero the page.
     core::ptr::write_bytes(queue_virt as *mut u8, 0, PAGE_SIZE as usize);
-
+    // The device will read it: make the zeros visible to it.
+    dma::sync_for_device(queue_virt as usize, PAGE_SIZE as usize, state.coherent);
     state.virtqueue_phys = queue_phys;
     state.virtqueue_virt = queue_virt;
 
@@ -493,52 +470,38 @@ unsafe fn init_disk(hhdm_offset: u64, disk: &Disk, index: usize, device: super::
     // subtracting hhdm_offset from a heap pointer yields a wrong physical
     // address.  A raw physical page accessed through HHDM is always correct:
     //   dma_buf_phys = dma_buf_virt - hhdm_offset  ✓
-    let dma_phys = crate::memory::with_physical_allocator(|phys| {
-        phys.alloc().map(|pa| pa.as_u64())
-    });
-    let dma_phys = match dma_phys {
-        Some(p) => p,
-        None => {
-            crate::drivers::uart::puts("[blk] failed to alloc DMA bounce buffer\r\n");
-            mmio_write(base, REG_STATUS, STATUS_FAILED);
-            return false;
-        }
+    let Some(dma_phys) = alloc_page() else {
+        free_page(queue_phys);
+        return fail("failed to allocate the DMA bounce buffer");
     };
-    let dma_virt = hhdm_offset + dma_phys;
     state.dma_buf_phys = dma_phys;
-    state.dma_buf_virt = dma_virt;
+    state.dma_buf_virt = hhdm_offset + dma_phys;
 
-    // Configure queue 0.
-    mmio_write(base, REG_QUEUE_SEL, 0);
-
-    let queue_num_max = mmio_read(base, REG_QUEUE_NUM_MAX);
-    if queue_num_max < BLK_VIRTQUEUE_SIZE as u32 {
-        crate::drivers::uart::puts("[blk] device queue too small\r\n");
-        mmio_write(base, REG_STATUS, STATUS_FAILED);
-        return false;
+    // Queue 0, then DRIVER_OK.
+    match transport.setup_queue(
+        0,
+        QUEUE_SIZE as u16,
+        queue_phys + DESCRIPTORS_OFFSET as u64,
+        queue_phys + AVAILABLE_OFFSET as u64,
+        queue_phys + USED_OFFSET as u64,
+    ) {
+        Ok(queue) => state.queue = Some(queue),
+        Err(reason) => {
+            free_page(queue_phys);
+            free_page(dma_phys);
+            return fail(reason);
+        }
     }
-
-    mmio_write(base, REG_QUEUE_NUM, BLK_VIRTQUEUE_SIZE as u32);
-    mmio_write(base, REG_LEGACY_QUEUE_ALIGN, BLK_VIRTQUEUE_ALIGN);
-    mmio_write(base, REG_LEGACY_QUEUE_PFN, (queue_phys / PAGE_SIZE) as u32);
-
-    // Step 7: register this disk's handler for the interrupt the firmware
-    // described, then enable it in the interrupt controller (in that
-    // order, so the first interrupt already finds the handler). The
-    // handler's argument is the `Disk`'s address, which the box keeps
-    // fixed.
-    state.irq_intid = device.interrupt.intid;
-    crate::hal::irq::set_handler(state.irq_intid, disk_interrupt, disk as *const Disk as usize);
-    crate::hal::irq::enable(device.interrupt);
-
-    // Step 8: DRIVER_OK
-    mmio_write(base, REG_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK);
+    state.transport = Some(transport);
+    transport.start();
 
     state.initialized = true;
 
     crate::drivers::uart::puts("[blk] ");
-    crate::drivers::uart::puts(&disk_name(index));
-    crate::drivers::uart::puts(" initialized, capacity=");
+    crate::drivers::uart::puts(&name);
+    crate::drivers::uart::puts(" initialized (");
+    crate::drivers::uart::puts(&alloc::format!("{}", transport));
+    crate::drivers::uart::puts("), capacity=");
     crate::drivers::uart::put_hex(state.capacity_sectors);
     crate::drivers::uart::puts(if state.flush_supported { " sectors, flush\r\n" } else { " sectors, no flush\r\n" });
 
@@ -643,12 +606,10 @@ unsafe fn disk_irq_handler(disk: &Disk) {
         return;
     }
 
-    // Acknowledge the interrupt.
-    let base = (*state).mmio_virt_base;
-    let interrupt_status = mmio_read(base, REG_INTERRUPT_STATUS);
-    mmio_write(base, REG_INTERRUPT_ACK, interrupt_status);
-
-    if interrupt_status & VIRTIO_MMIO_INT_VRING == 0 {
+    // Acknowledge the interrupt (virtio-mmio) and learn whether a used
+    // buffer is why it was raised.
+    let Some(transport) = (*state).transport else { return };
+    if !transport.acknowledge_interrupt() {
         return;
     }
 

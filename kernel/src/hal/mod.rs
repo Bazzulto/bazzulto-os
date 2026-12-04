@@ -9,6 +9,7 @@
 // paths, so the forwarding costs nothing.
 
 pub mod clock;
+pub mod dma;
 pub mod disk;
 pub mod irq;
 pub mod keyboard;

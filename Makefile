@@ -422,15 +422,23 @@ release: kernel-release disk disk2 $(MKFATIMG_BIN)
 
 # Shared QEMU flags — peripherals common to all run targets.
 #
-# The machine is QEMU `virt` with `acpi=off`: edk2 then hands the OS a
-# devicetree instead of ACPI tables, and the kernel reads the machine from
-# it (release 1.1 phase P2). Without `acpi=off` the kernel reads the ACPI
-# tables instead (phase P3), but QEMU then describes its virtio-mmio disks
-# only in AML, so the full suite stays on the devicetree until virtio-pci
-# (phase P6). The three variables below select a
-# configuration of the test matrix (`make test-matrix`); the defaults are
-# the reference configuration the full suite runs on.
-QEMU_MACHINE_OPTIONS ?= virt,acpi=off
+# The reference configuration is QEMU `virt` booted through ACPI (release
+# 1.1 phase P3) with PCIe-only devices: edk2 hands the OS the ACPI tables, and
+# the disks and the keyboard are virtio-pci functions (phase P6). QEMU
+# describes its virtio-mmio devices to ACPI only in AML, which Bazzulto does
+# not read (decision D4), so those exist only on the devicetree path:
+# `acpi=off` makes edk2 hand over a devicetree instead (phase P2), and
+# QEMU_BUS=mmio swaps the virtio-pci disks and keyboard for virtio-mmio ones.
+# The variables below select a configuration of the test matrix
+# (`make test-matrix`); the defaults are the reference configuration the full
+# suite runs on.
+QEMU_MACHINE_OPTIONS ?= virt
+# `pci` (virtio 1.x over PCIe, the reference) or `mmio` (legacy virtio-mmio,
+# devicetree only).
+QEMU_BUS             ?= pci
+# The directory QEMU presents as the EFI System Partition (the kernel is
+# copied into it); the `noncoherent` configuration boots another one.
+ESP_DIR              ?= esp
 QEMU_CPU             ?= cortex-a72
 QEMU_SMP             ?= 1
 QEMU_SCREEN          ?= -device ramfb
@@ -458,6 +466,14 @@ QEMU_PCIE := \
 	    -device pcie-root-port,id=rp3,bus=pcie.0,chassis=4 \
 	    -device edu,bus=rp3
 
+ifeq ($(QEMU_BUS),mmio)
+QEMU_BLK      := virtio-blk-device
+QEMU_KEYBOARD := -device virtio-keyboard-device,bus=virtio-mmio-bus.0
+else
+QEMU_BLK      := virtio-blk-pci,bus=pcie.0
+QEMU_KEYBOARD := -device virtio-keyboard-pci,bus=pcie.0
+endif
+
 QEMU_MACHINE := \
 	    -machine $(QEMU_MACHINE_OPTIONS) \
 	    -cpu $(QEMU_CPU) \
@@ -466,27 +482,28 @@ QEMU_MACHINE := \
 	    -bios $(UEFI_FW) \
 	    $(QEMU_SCREEN) \
 	    $(QEMU_PCIE) \
-	    -device virtio-keyboard-device,bus=virtio-mmio-bus.0 \
+	    $(QEMU_KEYBOARD) \
 	    -monitor none \
 	    -serial stdio \
 	    -parallel none
 
 QEMU_COMMON := $(QEMU_MACHINE) \
 	    -drive file=disk.img,format=raw,if=none,id=disk0,snapshot=on \
-	    -device virtio-blk-device,drive=disk0 \
+	    -device $(QEMU_BLK),drive=disk0 \
 	    -drive file=disk2.img,format=raw,if=none,id=disk1,snapshot=on \
-	    -device virtio-blk-device,drive=disk1
+	    -device $(QEMU_BLK),drive=disk1
 
 # The ESP drive is attached after the data disks so it gets a higher virtio-mmio
-# slot and does not shift disk.img / disk2.img away from diska / diskb.
-# edk2 sees all virtio-blk devices regardless of slot order, so boot still works.
-QEMU_BOOT_ESP := -drive file=fat:rw:esp,format=raw,if=none,id=esp \
-	    -device virtio-blk-device,drive=esp
+# slot (or PCI device number) and does not shift disk.img / disk2.img away from
+# diska / diskb. edk2 sees all virtio-blk devices regardless of slot order, so
+# boot still works.
+QEMU_BOOT_ESP := -drive file=fat:rw:$(ESP_DIR),format=raw,if=none,id=esp \
+	    -device $(QEMU_BLK),drive=esp
 
 # The release image as the only drive.
 QEMU_BOOT_RELEASE := \
 	    -drive file=$(RELEASE),format=qcow2,if=none,id=disk0,snapshot=on \
-	    -device virtio-blk-device,drive=disk0
+	    -device $(QEMU_BLK),drive=disk0
 
 # ISO boot via virtio-scsi (for run-iso / distribution testing).
 # Boot the distributable ISO from a virtio-scsi CD-ROM.
@@ -501,7 +518,7 @@ QEMU_BOOT_ISO := \
 
 .PHONY: run
 run: kernel disk disk2
-	cp $(KERNEL_ELF) esp/bazzulto.elf
+	cp $(KERNEL_ELF) $(ESP_DIR)/bazzulto.elf
 	$(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP) -display cocoa
 
 # Boot headless and run the regression suite (shell, libc, dynamic linker).
@@ -512,73 +529,101 @@ run: kernel disk disk2
 .PHONY: test
 test: check-hardware-boundary kernel disk disk2
 	$(CARGO) test --quiet --manifest-path $(BSL_MANIFEST) -p sh-tests -p coreutils-tests -p accounts-tests -p bzinit-tests -p bzdisplayd-tests -p bsl-tests
-	cp $(KERNEL_ELF) esp/bazzulto.elf
+	cp $(KERNEL_ELF) $(ESP_DIR)/bazzulto.elf
 	python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 	$(MAKE) test-matrix
 
 # The QEMU configuration matrix (docs/releases/1.1.md, "Testing"): the boot
 # subset (CASE_PREFIX=boot:, the "boot:" cases of tests/run_qemu.py: shell
 # prompt, keyboard, a file written and read, Ctrl-C, the firmware clock,
-# PSCI reboot and power-off) on each configuration besides the reference:
+# PSCI reboot and power-off) on each configuration besides the reference,
+# which is ACPI + PCIe-only virtio devices (phase P6). Booted through ACPI:
 #   el2      virtualization=on: firmware at EL2, kernel entered at EL2 with
 #            VHE (Cortex-A76 has FEAT_VHE; on an Armv8.0 CPU such as the
 #            A72 Limine enters at EL1), EL2 physical timer, PSCI over SMC
 #   smp4     four CPUs; the three secondary cores stay off
-#   gicv3    gic-version=3: GICv3 redistributor discovery, affinity routing
+#   gicv3    gic-version=3: GICv3 redistributors from the MADT, ITS
+#   gicv3-v2m  GICv3 with a GICv2m frame instead of the ITS
 #   el2-gicv3-smp4  all three at once
 #   uart-only  no framebuffer device: the console is the PL011 only
-# and, booted from the ACPI tables (release 1.1 phase P3), the boot log
-# only (tests/run_qemu_boot_log.py): QEMU describes its virtio-mmio disks
-# only in AML, so under ACPI the kernel discovers the machine, brings up
-# the GIC, timer, console and PSCI, and then refuses for lack of a root
-# disk; the full suite moves to ACPI with virtio-pci in phase P6:
-#   acpi-gicv2           QEMU's default: GICv2 + v2m, PSCI over HVC
-#   acpi-gicv3           GICv3 + ITS, redistributors from MADT GICR structures
-#   acpi-gicv3-v2m       GICv3 with a GICv2m frame instead of the ITS
-#   acpi-el2-gicv3-smp4  kernel at EL2: EL2 timer from the GTDT, PSCI over SMC, four GICCs
+#   noncoherent  the kernel is told `dma=noncoherent` (a second ESP, built by
+#            esp-noncoherent): every virtio device gets cache maintenance
+#            (hal::dma) as if its firmware had not said it is coherent
+# Booted from a devicetree (`acpi=off`, release 1.1 phase P2):
+#   dt-mmio  legacy virtio-mmio disks and keyboard: the path of a machine
+#            whose firmware is a devicetree (QEMU_BUS=mmio)
+#   dt-gicv3, dt-gicv3-v2m  the PCIe devices through a devicetree host bridge
+#            (`msi-map` to the ITS, or the GICv2m frame)
+# and, with the machine description as the thing under test, the boot log
+# only (tests/run_qemu_boot_log.py): with no data disk the kernel discovers
+# the machine, brings up the GIC, timer, console and PSCI, and then refuses
+# for lack of a root disk:
+#   nodisk-gicv2           QEMU's default: GICv2 + v2m, PSCI over HVC
+#   nodisk-gicv3           GICv3 + ITS, redistributors from MADT GICR structures
+#   nodisk-gicv3-v2m       GICv3 with a GICv2m frame instead of the ITS
+#   nodisk-el2-gicv3-smp4  kernel at EL2: EL2 timer from the GTDT, PSCI over SMC, four GICCs
 # Release 1.1 phase P5 (MSI and MSI-X) is checked on all three interrupt
 # paths, from both firmware languages: each configuration above says in its
 # comment which controller delivers the test devices' interrupts, and the
 # kernel's self-test (kernel/src/drivers/pcie/selftest.rs) logs the vector
 # that fired and the controller it came through:
-#   GICv3 + ITS      gicv3, el2-gicv3-smp4 (devicetree), acpi-gicv3, acpi-el2-gicv3-smp4
-#   GICv3 + GICv2m   gicv3-v2m (devicetree), acpi-gicv3-v2m
-#   GICv2 + GICv2m   the reference configuration (devicetree), acpi-gicv2
+#   GICv3 + ITS      gicv3, el2-gicv3-smp4, dt-gicv3, nodisk-gicv3, nodisk-el2-gicv3-smp4
+#   GICv3 + GICv2m   gicv3-v2m, dt-gicv3-v2m, nodisk-gicv3-v2m
+#   GICv2 + GICv2m   the reference configuration, dt-mmio, nodisk-gicv2
 # One configuration alone: `make test-matrix-el2` (and so on).
-TEST_MATRIX := el2 smp4 gicv3 gicv3-v2m el2-gicv3-smp4 uart-only acpi-gicv2 acpi-gicv3 acpi-gicv3-v2m acpi-el2-gicv3-smp4
+TEST_MATRIX := el2 smp4 gicv3 gicv3-v2m el2-gicv3-smp4 uart-only noncoherent dt-mmio dt-gicv3 dt-gicv3-v2m \
+	nodisk-gicv2 nodisk-gicv3 nodisk-gicv3-v2m nodisk-el2-gicv3-smp4
 
 .PHONY: test-matrix $(addprefix test-matrix-,$(TEST_MATRIX))
 test-matrix: $(addprefix test-matrix-,$(TEST_MATRIX))
 
 test-matrix-el2:
-	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on QEMU_CPU=cortex-a76
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,virtualization=on QEMU_CPU=cortex-a76
 test-matrix-smp4:
 	$(MAKE) test-boot-subset QEMU_SMP=4
 test-matrix-gicv3:
-	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3 MSI_VIA=ITS
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,gic-version=3 MSI_VIA=ITS
 test-matrix-gicv3-v2m:
-	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3,msi=gicv2m MSI_VIA=GICv2m
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,gic-version=3,msi=gicv2m MSI_VIA=GICv2m
 test-matrix-el2-gicv3-smp4:
-	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4 MSI_VIA=ITS
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4 MSI_VIA=ITS
 test-matrix-uart-only:
 	$(MAKE) test-boot-subset QEMU_SCREEN=
-test-matrix-acpi-gicv2:
+test-matrix-noncoherent: esp-noncoherent
+	$(MAKE) test-boot-subset ESP_DIR=$(ESP_NONCOHERENT)
+test-matrix-dt-mmio:
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off QEMU_BUS=mmio
+test-matrix-dt-gicv3:
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3 MSI_VIA=ITS
+test-matrix-dt-gicv3-v2m:
+	$(MAKE) test-boot-subset QEMU_MACHINE_OPTIONS=virt,acpi=off,gic-version=3,msi=gicv2m MSI_VIA=GICv2m
+test-matrix-nodisk-gicv2:
 	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt MSI_VIA=GICv2m \
 	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*: 1 CPU' 'GICv2: GICD .*1 MSI frame' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: hvc'"
-test-matrix-acpi-gicv3:
+test-matrix-nodisk-gicv3:
 	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,gic-version=3 MSI_VIA=ITS \
 	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*kernel at EL1' 'GICv3: GICD .*from GICR structures.*1 ITS' 'using CNTV' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: hvc'"
-test-matrix-acpi-gicv3-v2m:
+test-matrix-nodisk-gicv3-v2m:
 	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,gic-version=3,msi=gicv2m MSI_VIA=GICv2m \
 	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*kernel at EL1' 'GICv3: GICD .*0 ITS, 1 MSI frame' 'using CNTV' 'PSCI: hvc'"
-test-matrix-acpi-el2-gicv3-smp4:
+test-matrix-nodisk-el2-gicv3-smp4:
 	$(MAKE) test-boot-log QEMU_MACHINE_OPTIONS=virt,virtualization=on,gic-version=3 QEMU_CPU=cortex-a76 QEMU_SMP=4 MSI_VIA=ITS \
 	    BOOT_LOG_PATTERNS="'Machine \(ACPI.*: 4 CPU.*kernel at EL2' 'GICv3: GICD' 'using CNTHP' 'Console UART \(SPCR\): PL011 at .*INTID 33' 'PSCI: smc'"
+
+# A copy of esp/ whose kernel command line also says `dma=noncoherent`
+# (kernel/src/main.rs): the `noncoherent` configuration boots from it.
+ESP_NONCOHERENT := build/esp-noncoherent
+
+.PHONY: esp-noncoherent
+esp-noncoherent:
+	rm -rf $(ESP_NONCOHERENT) && mkdir -p build && cp -R esp $(ESP_NONCOHERENT)
+	sed '/cmdline:/ s/$$/ dma=noncoherent/' esp/limine.conf > $(ESP_NONCOHERENT)/limine.conf
+	grep -q 'dma=noncoherent' $(ESP_NONCOHERENT)/limine.conf
 
 # The boot subset on the configuration the QEMU_* variables select.
 .PHONY: test-boot-subset
 test-boot-subset: kernel disk disk2
-	cp $(KERNEL_ELF) esp/bazzulto.elf
+	cp $(KERNEL_ELF) $(ESP_DIR)/bazzulto.elf
 	CASE_PREFIX=boot: python3 tests/run_qemu.py $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
 
 # What PCIe enumeration prints for QEMU_PCIE, in log order: the ECAM window
@@ -608,12 +653,12 @@ MSI_LOG_PATTERNS := \
 # then what every ACPI boot must show (the GIC up, PSCI answering, PCIe
 # enumeration, IRQs on, the MSI self-test, the storage refusal), in that order.
 .PHONY: test-boot-log
-test-boot-log: kernel disk disk2
+test-boot-log: kernel
 	cp $(KERNEL_ELF) esp/bazzulto.elf
 	python3 tests/run_qemu_boot_log.py $(BOOT_LOG_PATTERNS) \
 	    'GIC: GICv' 'PSCI: version' $(PCIE_LOG_PATTERNS) 'Exceptions: vectors set, IRQs unmasked' $(MSI_LOG_PATTERNS) \
 	    '\[storage\] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller' \
-	    -- $(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP)
+	    -- $(QEMU) $(QEMU_MACHINE) $(QEMU_BOOT_ESP)
 
 # Fail when kernel code hardcodes a QEMU virt address or an interrupt
 # number, or names a board module (release 1.1 P1, tightened in P2).
@@ -640,7 +685,7 @@ test-release: release
 
 .PHONY: debug-run
 debug-run: kernel disk disk2
-	cp $(KERNEL_ELF) esp/bazzulto.elf
+	cp $(KERNEL_ELF) $(ESP_DIR)/bazzulto.elf
 	$(QEMU) $(QEMU_COMMON) $(QEMU_BOOT_ESP) -display none
 
 .PHONY: debug-gdb

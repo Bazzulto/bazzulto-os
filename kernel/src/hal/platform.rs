@@ -46,3 +46,15 @@ pub unsafe fn init(hhdm_offset: u64, boot_time: Option<i64>) {
 pub fn msi_route(segment: u16, requester_id: u32) -> Option<MsiRoute> {
     crate::platform::msi_route(segment, requester_id)
 }
+
+/// Whether the PCIe functions of `segment` do cache-coherent DMA: the IORT
+/// root complex or the devicetree host bridge says so. Silence means no.
+pub fn pci_dma_coherent(segment: u16) -> bool {
+    crate::platform::pci_dma_coherent(segment)
+}
+
+/// Treat every device as non-coherent (`dma=noncoherent` on the kernel
+/// command line).
+pub fn assume_non_coherent_dma() {
+    crate::platform::assume_non_coherent_dma();
+}

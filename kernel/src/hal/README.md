@@ -43,7 +43,7 @@ The arrows back into the HAL are the registration direction: the platform layer 
 | `disk` | `BlockDevice`, `init`, `get_disk`, `disk_count`, `capacity` | every disk file system, `fs::partition`, `sys_mount`, `kernel_main` | `drivers::virtio::block` |
 | `keyboard` | `init` | `kernel_main` | `drivers::virtio::keyboard` |
 
-Disk index 0 is named `diska`, 1 `diskb`, and so on (`virtio::block::disk_name`), in the order the devicetree lists the virtio-mmio devices. There is no limit on their number. Under ACPI there are none: QEMU describes virtio-mmio only in AML, which is not read (decision D4), so the boot ends with the storage refusal until virtio-pci (P6).
+Disk index 0 is named `diska`, 1 `diskb`, and so on (`virtio::block::disk_name`), in the order the virtio devices were found: virtio-mmio nodes in devicetree order, then virtio-pci functions in bus, device, function order. There is no limit on their number. Under ACPI the disks are the virtio-pci ones (QEMU describes virtio-mmio only in AML, which is not read: decision D4).
 
 ## Contracts
 
@@ -74,5 +74,5 @@ Disk index 0 is named `diska`, 1 `diskb`, and so on (`virtio::block::disk_name`)
 
 ## Limitations
 
-- Limitation: no AML is read, so under ACPI the disks and keyboard that QEMU describes only in the DSDT are absent until virtio-pci (P6).
+- Limitation: no AML is read, so under ACPI the disks and keyboard that QEMU describes only in the DSDT are absent; the machine must offer them over PCIe (virtio-pci, P6).
 - Limitation: `capacity` without an index always means disk 0.

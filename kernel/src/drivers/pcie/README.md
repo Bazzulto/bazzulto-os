@@ -1,7 +1,7 @@
 # PCIe enumeration
 
 The code that finds every PCI Express function the firmware described and reads what firmware left in its configuration space: identity, class, Base Address Registers (BARs), bridge bus numbers and the capability list.
-It does not assign addresses or drive anything: the drivers that use the functions (virtio-pci in P6, then NVMe, AHCI and xHCI) start from the list this folder keeps. It also gives a driver message-signalled interrupts (MSI and MSI-X, phase P5): see [MSI and MSI-X](#msi-and-msi-x) below and the walkthrough [what happens when a PCIe device raises a message-signalled interrupt](../../../../docs/explanation/walkthroughs/message-signalled-interrupt.md).
+It does not assign addresses or drive anything: the drivers that use the functions (virtio-pci since P6, then NVMe, AHCI and xHCI) start from the list this folder keeps. It also gives a driver message-signalled interrupts (MSI and MSI-X, phase P5): see [MSI and MSI-X](#msi-and-msi-x) below and the walkthrough [what happens when a PCIe device raises a message-signalled interrupt](../../../../docs/explanation/walkthroughs/message-signalled-interrupt.md).
 
 Where the configuration space is comes from the firmware, never from the kernel: ACPI's MCFG table ([`../../firmware/acpi/mcfg.rs`](../../firmware/acpi/mcfg.rs)) or a devicetree `pci-host-ecam-generic` node ([`../../firmware/devicetree/machine.rs`](../../firmware/devicetree/machine.rs)), both reduced to the same `EcamWindow` in [`../../firmware/description.rs`](../../firmware/description.rs).
 `platform::init` hands the windows to `init` here; the HAL door for later drivers is [`../../hal/pcie.rs`](../../hal/pcie.rs).
@@ -22,7 +22,7 @@ A driver asks `hal::pcie::enable_interrupts(device, &[(handler, argument); n])` 
 
 1. `interrupt.rs` header comment: the sequence from driver to function.
 2. `msi.rs` header comment: the two capability layouts as tables, and the enable order (function masked while the table is written, bus mastering on).
-3. `selftest.rs`: the proof. An `edu` device (QEMU's test device: a register write makes it send its MSI) proves MSI; a modern virtio-rng, driven through the smallest possible virtio-pci transport, proves MSI-X including the table in a BAR. The kernel logs `[msi] self-test: MSI vector of edu <addr> fired (INTID n via ITS|GICv2m)` and the MSI-X line, and `make test` and `make test-matrix` assert them on GICv3 + ITS, GICv3 + GICv2m and GICv2 + GICv2m, from the devicetree and from ACPI. Why these two devices: they are the simplest QEMU devices that can raise each kind of vector without a full driver (edu has no queue and no DMA; virtio-rng needs one queue and one buffer); P6's real virtio-pci driver replaces the virtio part.
+3. `selftest.rs`: the proof. An `edu` device (QEMU's test device: a register write makes it send its MSI) proves MSI; a modern virtio-rng, driven through the smallest possible virtio-pci transport, proves MSI-X including the table in a BAR. The kernel logs `[msi] self-test: MSI vector of edu <addr> fired (INTID n via ITS|GICv2m)` and the MSI-X line, and `make test` and `make test-matrix` assert them on GICv3 + ITS, GICv3 + GICv2m and GICv2 + GICv2m, from the devicetree and from ACPI. Why these two devices: they are the simplest QEMU devices that can raise each kind of vector without a full driver (edu has no queue and no DMA; virtio-rng needs one queue and one buffer); the real virtio-pci driver ([`../virtio/README.md`](../virtio/README.md), P6) does not replace the self-test's own minimal transport, which still drives the virtio-rng so that the proof stays independent of the driver.
 
 Every refusal prints `[msi] <ssss:bb:dd.f>: <reason>: device refused`: no capability, no controller named by the firmware, no vectors left, a doorbell above 4 GiB for a 32-bit MSI address.
 
@@ -35,7 +35,8 @@ Contracts:
 - **Vectors are never given back** and a function is enabled once: there is no hot-unplug.
 - **BARs are mapped at enumeration.** `init` maps every memory BAR of a usable function Device-nGnRE at the HHDM address of its CPU address (`Device::bar_virtual_address`), translating through the host bridge window (`translate_bar`); the MSI-X table is reached that way.
 - **MSI-X masking is per vector in the table; MSI masks only with Per-Vector Masking** (`DeviceInterrupts::set_masked` says so).
-- **DMA addresses** (the virtio-rng queue) are CPU physical addresses: no IOMMU is programmed ("Not in 1.1").
+- **virtio-pci uses this door.** `drivers/virtio/pci.rs` takes the functions from `hal::pcie::devices`, reads their registers from the BARs mapped here (`Device::bar_virtual_address`) and asks `enable_interrupts` for one vector; it needs MSI-X, so a function with only MSI is refused there. See [the walkthrough](../../../../docs/explanation/walkthroughs/virtio-pci-device.md).
+- **DMA addresses** (the virtio queues) are CPU physical addresses: no IOMMU is programmed ("Not in 1.1").
 
 ## What the boot log shows
 

@@ -15,6 +15,16 @@ mod description;
 mod config;
 #[path = "../../../../../kernel/src/drivers/pcie/msi.rs"]
 mod msi;
+// The virtio-pci capability parser names `crate::drivers::pcie::config`,
+// where it lives in the kernel.
+mod drivers {
+    pub mod pcie {
+        pub(crate) use crate::config;
+    }
+}
+#[path = "../../../../../kernel/src/drivers/virtio/capability.rs"]
+mod capability;
+use capability::{Layout, Refusal, Structure};
 
 use config::{enumerate, Bar, BridgeBuses, ConfigSpace, Function};
 use description::{EcamWindow, PciRange, PciSpace};
@@ -488,4 +498,94 @@ fn a_function_with_neither_capability_has_none() {
     let function = found(&fake, &WINDOW, &[])[0];
     assert!(msi::find_msi(&fake, &function).is_none());
     assert!(msi::find_msix(&fake, &function).is_none());
+}
+
+// ---------------------------------------------------------------------------
+// virtio-pci capabilities (release 1.1 phase P6, virtio spec 1.2 §4.1.4)
+// ---------------------------------------------------------------------------
+
+/// One vendor capability: `(cfg_type, bar, offset, length, cap_len, notify multiplier)`.
+type Cap = (u8, u8, u32, u32, u8, u32);
+
+/// A modern virtio function with a 16 KiB memory BAR 0 and the given
+/// capabilities chained from 0x40, 0x14 bytes apart.
+fn virtio_function(fake: &Fake, caps: &[Cap]) -> Function {
+    fake.add(0, 4 << 3, 0x1042, OTHER_CLASS, ENDPOINT, &[BarSpec::Mem32 { size: 0x4000, address: 0x1000_0000 }]);
+    fake.set(0, 4 << 3, 0x04, 0x0010_0006); // Status: capabilities list
+    fake.set(0, 4 << 3, 0x34, 0x40);
+    for (index, &(cfg_type, bar, offset, length, cap_len, multiplier)) in caps.iter().enumerate() {
+        let at = 0x40 + index * 0x14;
+        let next = if index + 1 < caps.len() { (at + 0x14) as u32 } else { 0 };
+        fake.set(0, 4 << 3, at, 0x09 | next << 8 | (cap_len as u32) << 16 | (cfg_type as u32) << 24);
+        fake.set(0, 4 << 3, at + 4, bar as u32);
+        fake.set(0, 4 << 3, at + 8, offset);
+        fake.set(0, 4 << 3, at + 12, length);
+        fake.set(0, 4 << 3, at + 16, multiplier);
+    }
+    found(fake, &WINDOW, &[])[0]
+}
+
+const COMMON: u8 = 1;
+const NOTIFY: u8 = 2;
+const DEVICE: u8 = 4;
+
+fn layout_of(caps: &[Cap]) -> Result<Layout, Refusal> {
+    let fake = Fake::default();
+    let function = virtio_function(&fake, caps);
+    capability::parse(&fake, &function)
+}
+
+#[test]
+fn a_modern_virtio_function_has_common_notify_and_device_structures() {
+    let layout = layout_of(&[
+        (COMMON, 0, 0x0, 0x38, 16, 0),
+        (NOTIFY, 0, 0x1000, 0x100, 20, 4),
+        (3, 0, 0x2000, 4, 16, 0),
+        (DEVICE, 0, 0x3000, 0x40, 16, 0),
+    ])
+    .expect("a valid layout");
+    assert_eq!(layout.common, Structure { bar: 0, offset: 0, length: 0x38 });
+    assert_eq!(layout.notify, Structure { bar: 0, offset: 0x1000, length: 0x100 });
+    assert_eq!(layout.notify_multiplier, 4);
+    assert_eq!(layout.device, Some(Structure { bar: 0, offset: 0x3000, length: 0x40 }));
+}
+
+#[test]
+fn a_function_without_virtio_capabilities_is_legacy_only() {
+    assert_eq!(layout_of(&[]), Err(Refusal::NoCommonConfiguration));
+    assert_eq!(layout_of(&[(NOTIFY, 0, 0x1000, 0x100, 20, 4)]), Err(Refusal::NoCommonConfiguration));
+    assert_eq!(layout_of(&[(COMMON, 0, 0, 0x38, 16, 0)]), Err(Refusal::NoNotification));
+}
+
+#[test]
+fn malformed_virtio_capabilities_are_refused() {
+    let good_notify: Cap = (NOTIFY, 0, 0x1000, 0x100, 20, 4);
+    let malformed = |caps: &[Cap]| matches!(layout_of(caps), Err(Refusal::Malformed(_)));
+    // Common configuration shorter than virtio_pci_common_cfg.
+    assert!(malformed(&[(COMMON, 0, 0, 0x30, 16, 0), good_notify]));
+    // Capability shorter than a virtio_pci_cap, and a notify one without its multiplier.
+    assert!(malformed(&[(COMMON, 0, 0, 0x38, 12, 0), good_notify]));
+    assert!(malformed(&[(COMMON, 0, 0, 0x38, 16, 0), (NOTIFY, 0, 0x1000, 0x100, 16, 4)]));
+    // BAR out of range, absent, or too small for the structure.
+    assert!(malformed(&[(COMMON, 6, 0, 0x38, 16, 0), good_notify]));
+    assert!(malformed(&[(COMMON, 3, 0, 0x38, 16, 0), good_notify]));
+    assert!(malformed(&[(COMMON, 0, 0x3FF0, 0x38, 16, 0), good_notify]));
+    assert!(malformed(&[(COMMON, 0, u32::MAX - 3, 0x38, 16, 0), good_notify]));
+    // Misaligned offset, odd notify_off_multiplier.
+    assert!(malformed(&[(COMMON, 0, 2, 0x38, 16, 0), good_notify]));
+    assert!(malformed(&[(COMMON, 0, 0, 0x38, 16, 0), (NOTIFY, 0, 0x1000, 0x100, 20, 3)]));
+}
+
+#[test]
+fn the_first_valid_capability_of_a_type_wins() {
+    let layout = layout_of(&[
+        (COMMON, 0, 0x0, 0x38, 16, 0),
+        (COMMON, 0, 0x100, 0x38, 16, 0),
+        (NOTIFY, 0, 0x1000, 0x100, 20, 0),
+    ])
+    .unwrap();
+    assert_eq!(layout.common.offset, 0);
+    // A multiplier of 0 puts every queue's doorbell at the same address (§4.1.4).
+    assert_eq!(layout.notify_multiplier, 0);
+    assert_eq!(layout.device, None);
 }

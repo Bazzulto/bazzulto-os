@@ -13,17 +13,18 @@ firmware handoff (`DEVICE_TREE_BLOB_REQUEST`, `MEMMAP_REQUEST`,
 `FRAMEBUFFER_REQUEST`), and at `kernel/src/hal/README.md`, the layer every
 discovered value must go through. The rules marked "owner decision" were taken on
 2026-12-01 and are recorded in [release 1.1](../releases/1.1.md). Implemented
-so far (release 1.1 phases P2, bz-i35.2, P3, bz-i35.3, and P4, bz-i35.4): both paths of
+so far (release 1.1 phases P2 to P6, bz-i35.2 to bz-i35.6): both paths of
 section 1, ACPI first (RSDP, XSDT, FADT, MADT, GTDT and SPCR, section 13)
 and the devicetree without ACPI; Limine base revision 6 with EL1 and EL2
 entry (section 2); the GIC (GICv2, GICv3 with redistributors from MADT GICR
 or GICC structures), timer, console UART, PSCI and wall clock from either
 description (sections 3, 5, 6, 7, 9, 10); virtio-mmio storage on a
-devicetree (section 11); PCIe enumeration through ECAM from the MCFG or a
+devicetree and virtio 1.x (PCIe) storage and keyboard on both (sections 11, 12;
+phase P6, bz-i35.6), with DMA cache maintenance unless the firmware says a
+device is coherent (section 4); PCIe enumeration through ECAM from the MCFG or a
 `pci-host-ecam-generic` node (section 8); MSI and MSI-X through a GICv3 ITS (DeviceID
 from the IORT or `msi-map`) or a GICv2m frame (section 5, release 1.1 phase P5, bz-i35.5). Not implemented yet: the
-drivers behind PCIe (P6 to P9), so under ACPI QEMU boots to the storage
-refusal; [Current debt](#current-debt-against-this-baseline)
+other drivers behind PCIe (NVMe, AHCI, xHCI: P7 to P9); [Current debt](#current-debt-against-this-baseline)
 lists what still breaks a rule.
 
 ## Sources
@@ -662,14 +663,15 @@ now checks the whole kernel. What still breaks a rule:
 
 - AML is not interpreted (decision D4), so under ACPI the devices QEMU
   describes only in the DSDT (its virtio-mmio disks and keyboard) are not
-  found: an ACPI boot of QEMU reaches the console, prints the machine and
-  stops with the section 11 storage refusal until virtio-pci (phase P6).
-- Under ACPI, interrupt delivery after bring-up and PSCI `SYSTEM_OFF` /
-  `SYSTEM_RESET` are not exercised by a test (no shell yet); the GICC
-  `GICR Base Address` form of section 5 and a 16550 SPCR console are tested
-  on the host only.
-- DMA from virtio-mmio devices is assumed coherent; a node without
-  `dma-coherent` is not given cache maintenance (breaks section 4; phase P6).
+  found; the reference test machine has its disks and keyboard on PCIe
+  (virtio-pci, phase P6) and boots to a shell through ACPI.
+- The GICC `GICR Base Address` form of section 5 and a 16550 SPCR console are
+  tested on the host only; the UART receive interrupt is exercised by no case.
+- The DMA cache maintenance of section 4 runs only when the firmware is
+  silent or contradicted by `dma=noncoherent`; QEMU's devices are coherent, so
+  it is exercised on QEMU only by forcing it (matrix `noncoherent`), never on
+  a machine that really needs it. A devicetree `dma-coherent` is read on the
+  device node itself, not its parents.
 - Logical block sizes other than 512 bytes are not read from virtio-blk
   `blk_size` (breaks section 11; phase P7 brings D12 to every controller).
 - No QEMU configuration has a 16550, a UART without an interrupt (input

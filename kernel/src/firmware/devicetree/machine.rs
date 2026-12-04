@@ -122,6 +122,11 @@ pub struct MachineDescription<'a> {
 pub struct VirtioMmioNode {
     pub registers: Region,
     pub interrupt: Option<Interrupt>,
+    /// The node has the empty `dma-coherent` property (DTSpec §2.3, as the
+    /// baseline cites it): its DMA is cache-coherent. Absent means
+    /// non-coherent (baseline section 4, decision D14). Only the node itself
+    /// is looked at, not its parents.
+    pub dma_coherent: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -353,6 +358,9 @@ fn named_interrupt(gic: Node, node: Node, name: &str, position: usize) -> Option
 const ECAM_HOST_COMPATIBLE: &str = "pci-host-ecam-generic";
 
 const PCI_BUS_COUNT: u64 = 256;
+
+/// The empty property that says a device's DMA is cache-coherent.
+const DMA_COHERENT: &str = "dma-coherent";
 
 fn ecam_hosts<'a>(tree: Fdt<'a>) -> impl Iterator<Item = Node<'a>> + 'a {
     tree.nodes().filter(|node| node.is_enabled() && node.is_compatible(ECAM_HOST_COMPATIBLE))
@@ -621,6 +629,17 @@ impl<'a> MachineDescription<'a> {
         host_msi_route(self.tree, node, requester_id)
     }
 
+    /// Whether the PCIe functions behind the host bridge of `segment` do
+    /// cache-coherent DMA: the `pci-host-ecam-generic` node has the empty
+    /// `dma-coherent` property (devicetree schema `dma-coherent`, DTSpec
+    /// §2.3). Only the node itself is looked at, not its parents.
+    pub fn pci_dma_coherent(&self, segment: u16) -> bool {
+        ecam_hosts(self.tree)
+            .enumerate()
+            .find(|(index, node)| ecam_window(*node, *index).is_ok_and(|window| window.segment == segment))
+            .is_some_and(|(_, node)| node.property(DMA_COHERENT).is_some())
+    }
+
     /// The control frame of every enabled ITS node.
     pub fn its_frames(&self) -> impl Iterator<Item = Region> + 'a {
         self.tree
@@ -661,7 +680,11 @@ impl<'a> MachineDescription<'a> {
             .nodes()
             .filter(|node| node.is_enabled() && node.is_compatible("virtio,mmio"))
             .filter_map(move |node| {
-                Some(VirtioMmioNode { registers: first_region(node)?, interrupt: interrupt(gic, node, 0) })
+                Some(VirtioMmioNode {
+                    registers: first_region(node)?,
+                    interrupt: interrupt(gic, node, 0),
+                    dma_coherent: node.property(DMA_COHERENT).is_some(),
+                })
             })
     }
 
