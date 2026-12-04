@@ -640,6 +640,33 @@ def power_off_case(guest):
     return "kernel panic" if "KERNEL PANIC" in text else "the machine did not power off"
 
 
+# What the kernel prints while enumerating the PCIe devices QEMU_PCIE gives
+# the machine (Makefile), in log order. Matches `PCIE_LOG_PATTERNS` there.
+PCIE_ENUMERATION = [
+    r"PCIe: segment 0 buses 0-255, ECAM",
+    r"0000:00:00\.0 1b36:0008 class 060000 \(host bridge\)",
+    r"0000:01:00\.0 1af4:1044",
+    r"BAR4 mem64 0x[0-9a-f]+\+0x4000 prefetchable",
+    r"\[pcie\] 0000:03:01\.0: BAR 0 not assigned by firmware: device skipped",
+    r"0000:41:00\.0 1af4:1044",
+    r"PCIe: [0-9]+ function\(s\) usable",
+]
+
+
+def pcie_enumeration_case(guest):
+    """The kernel log lists every PCIe function QEMU was given, with its
+    BARs, skips the one whose BAR firmware left unassigned, and reaches the
+    second root bus (the expander bridge) in the same ECAM window."""
+    log = guest.log()
+    position = 0
+    for pattern in PCIE_ENUMERATION:
+        match = re.compile(pattern).search(log, position)
+        if not match:
+            return f"no {pattern!r} in the kernel log after offset {position}"
+        position = match.end()
+    return None
+
+
 CASES = [
     ("sh: sequence",          "echo alpha; echo beta", 0, ["alpha", "beta"], ()),
     ("sh: command subst",     "echo al$(echo pha)", 0, ["alpha"], ()),
@@ -1126,6 +1153,7 @@ CASES = [
     # boot itself), keys typed on the virtio keyboard (every case), a file
     # written and read back, Ctrl-C, the firmware's clock, a reboot and a
     # power-off through PSCI. Power-off ends the machine, so it is last.
+    ("boot: PCIe functions are enumerated with their BARs", pcie_enumeration_case, 0, [], ()),
     ("boot: a file written is read back", "echo boot-subset > /home/user/boot-check; cat /home/user/boot-check; rm /home/user/boot-check", 0, ["boot-subset"], ()),
     ("boot: Ctrl-C stops a foreground command", "sleep 30", 130, [], ("interrupt",)),
     ("boot: the clock starts from the firmware's boot time", "date +%Y | grep -v '^1970$' > /dev/null && echo clock-set", 0, ["clock-set"], ()),
