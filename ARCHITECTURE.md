@@ -59,7 +59,7 @@ Each folder below has its own README with a "Start reading here" list.
 | [`sync`](kernel/src/sync/README.md) | Ticket spinlock; sleeping mutex for state held across disk I/O. |
 | [`smp`](kernel/src/smp/README.md) | Per-CPU data (`PerCpuData` through `TPIDR_EL1`); only the boot CPU runs in 1.1. |
 | [`fs`](kernel/src/fs/README.md) | VFS and mount table, open file descriptions, Btrfs, FAT32, BAFS, tmpfs, devfs, procfs, pipes, poll readiness, epoll. |
-| [`drivers`](kernel/src/drivers/README.md) | Serial console (PL011 / Generic UART, 16550), framebuffer console, TTY, PTY, PL031 clock, virtio-mmio disks and keyboard. |
+| [`drivers`](kernel/src/drivers/README.md) | Serial console (PL011 / Generic UART, 16550), framebuffer console, TTY, PTY, PL031 clock, virtio-mmio disks and keyboard, [PCIe enumeration](kernel/src/drivers/pcie/README.md) (ECAM, BARs as firmware assigned them). |
 | [`hal`](kernel/src/hal/README.md) | The only way the rest of the kernel reaches hardware: tick, wall clock, interrupt handler table, discovery and bring-up, power, disks, keyboard, serial console. |
 | [`firmware`](kernel/src/firmware/acpi/README.md) | The firmware's description of the machine: the ACPI reader (static tables, no AML) and the [devicetree reader](kernel/src/firmware/devicetree/README.md), both producing the values of `firmware/description.rs`, host-tested on `tests/firmware/`. |
 | [`platform`](kernel/src/platform/README.md) | Discovery (which machine, refused or accepted) and bring-up order, from the firmware description; no board constants (`tools/check_hardware_boundary.py`). The Arm-architected GIC, Generic Timer and PSCI drivers are in [`arch`](kernel/src/arch/README.md). |
