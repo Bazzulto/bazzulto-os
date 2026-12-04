@@ -129,7 +129,23 @@ debt"; aquí, lo que queda de la fase P3 (ACPI, bz-i35.3):
   en QEMU forzado con `dma=noncoherent` (el hardware es coherente), nunca en
   una máquina no coherente real; `dma-coherent` se busca solo en el propio
   nodo, no en sus padres; solo se maneja el primer virtio-input, supuesto
-  teclado; `blk_size` (D12) sigue sin leerse (P7); sin IOMMU.
+  teclado; sin IOMMU. `blk_size` (D12) se lee desde P7.
+- NVMe (P7): solo se ha ejecutado en el dispositivo `nvme` de QEMU (coherente,
+  y no coherente forzado con `dma=noncoherent`); las especificaciones NVM
+  Command Set y NVMe over PCIe Transport no estaban disponibles, así que
+  Read/Write, el formato de Identify Namespace, BAR0 y los doorbells siguen a
+  QEMU y a otros drivers. Solo se usa el primer namespace activo de cada
+  controlador, un par de colas de E/S y una petición en vuelo (como
+  virtio-blk); una espera dormida no tiene timeout (un controlador que no
+  responde cuelga la tarea; la espera por sondeo sí lo tiene); el apagado no
+  borra las colas de E/S antes de `CC.SHN`; no hay recuperación de errores
+  (reset del controlador), eventos asíncronos ni gestión de energía; un
+  controlador cuyo `CAP.MPSMIN` supere 64 KiB se rechaza.
+- La imagen raíz FAT32 heredada (`make disk-fat32`) no llega al shell: `bzinit`
+  no puede lanzar `permissiond` ni `bzdisplayd`. Falla igual en origin/main con
+  virtio-blk y sectores de 512, así que no es de P7; el montaje de un volumen
+  FAT32 con sectores de 4096 (`mkfatimg --sector-size 4096`) sí funciona (el
+  log muestra `[storage] FAT32 mounted as /`).
 - PCIe (P4): la enumeración recorre todos los buses de cada ventana ECAM
   asumiendo que leer una función ausente devuelve todo unos; un controlador
   que lanza SError no está soportado. Bajo ACPI las direcciones PCI de los BAR se

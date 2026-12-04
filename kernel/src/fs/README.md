@@ -122,7 +122,7 @@ flowchart TB
 | `mount.rs` | `MountTable`, `vfs_init`, `vfs_mount`, `vfs_resolve`, `vfs_resolve_no_follow`, `vfs_resolve_parent`, symlink following. |
 | `vfs.rs` | `FileDescriptor` (an open file description), `FileOffset`, `FileDescriptorTable` (descriptor numbers to shared descriptions). |
 | `poll.rs` | Readiness of an open file, the readiness sequence and the sleep of `poll`, `select`, `epoll_wait`. |
-| `partition.rs` | MBR and GPT parsing; `Partition::mount_path` and `Partition::device_path` naming. |
+| `partition.rs` | MBR and GPT parsing (their LBAs are in the device's logical blocks and are scaled to 512-byte sectors); `Partition::mount_path` and `Partition::device_path` naming. |
 | `name_bytes.rs` | Lossless byte-string names. Also compiled into the BSL. |
 | `tmpfs.rs`, `ramfs.rs`, `devfs.rs`, `procfs.rs` | In-memory and virtual file systems. |
 | `pipe.rs`, `fifo.rs`, `epoll.rs` | Pipes, named pipes, epoll. |

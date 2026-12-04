@@ -268,6 +268,13 @@ See [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs) `vfs_init`, `vfs_mount
 A standard interface for virtual devices. A virtio-mmio device is a register window and an interrupt, each described by a devicetree `virtio,mmio` node. A virtio-pci device is a PCIe function whose registers are found through vendor-specific capabilities in its configuration space and whose interrupts are MSI-X vectors.
 Bazzulto uses virtio-blk (disks) and virtio-input (keyboard) on both; see [`kernel/src/drivers/virtio/`](../kernel/src/drivers/virtio/README.md) and [the walkthrough](explanation/walkthroughs/virtio-pci-device.md).
 
+**NVMe (NVM Express).**
+A storage interface for PCIe: the host and the controller share queues in RAM instead of a register protocol. The host writes 64-byte commands into a **submission queue** and rings its **doorbell** (a register holding the queue's new tail index); the controller writes 16-byte results into a **completion queue** and raises an interrupt. Each completion carries a **phase tag** bit that the controller inverts on every pass over the queue, so the host can tell a new entry from an old one without a counter. Data is described by **PRP** (physical region page) entries: the address of each controller memory page, the first two in the command and the rest in a list page.
+See [`kernel/src/drivers/nvme/`](../kernel/src/drivers/nvme/README.md) and [the walkthrough](explanation/walkthroughs/nvme-disk.md).
+
+**Logical block.**
+The smallest unit a disk reads or writes: 512 bytes on older disks, 4096 on newer ones ("4Kn"). Bazzulto's file systems count 512-byte sectors; `hal::disk::LogicalDisk` and `hal::block_translate` turn that into whole logical blocks of 512 to 4096 bytes (decision D12), reading and rewriting a block when a write covers only part of it (a read-modify-write).
+
 **Cache-coherent DMA.**
 A device whose memory accesses go through the same caches as the CPU's, so the CPU need not clean or invalidate cache lines around a transfer. The firmware says whether a device is (IORT Cache Coherent Attribute on ACPI, `dma-coherent` on a devicetree); Bazzulto assumes it is not when the firmware is silent (decision D14) and then calls `hal::dma` around every transfer.
 
