@@ -100,7 +100,7 @@ A missing timer interrupt is refused by `platform::discover` for the timer the k
 
 ## Limitations
 
-- Limitation: no AML, so nothing described only in the DSDT or an SSDT is found: virtio-mmio devices, an ACPI RTC, PCIe `_TRA` offsets and `_CCA` (decision D4; baseline "Risks").
+- Limitation: no AML, so nothing described only in the DSDT or an SSDT is found: virtio-mmio devices, an ACPI RTC, PCIe `_TRA` offsets and `_CCA` (decision D4; baseline "Risks"). DMA coherence of PCIe functions comes from the IORT root complex instead (`Iort::root_complex_coherent`, `MachineDescription::pci_dma_coherent`); no IORT means non-coherent.
 - Limitation: the PPTT is not read (topology, not needed while one CPU runs).
 - Limitation: the GTDT's memory-mapped timers and watchdogs (platform timer structures) are not read; the kernel uses the PE timers only.
 - Limitation: the Raspberry Pi 4 tables are firmware templates; no `acpidump` of a machine other than QEMU is in `tests/firmware/` yet (README "Wanted").

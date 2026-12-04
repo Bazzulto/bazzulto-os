@@ -35,22 +35,28 @@ sequenceDiagram
 
 ## The QEMU configuration matrix
 
-The full suite runs on the reference configuration: QEMU `virt` with `acpi=off` (so edk2 hands the kernel a devicetree), a Cortex-A72, one CPU, GICv2, virtio-mmio devices. `make test-matrix` (run by `make test`) then boots the other configurations and runs only the cases whose name starts with `boot:` (`CASE_PREFIX=boot:`): the shell prompt, typing on the virtio keyboard, a file written and read back, Ctrl-C, a clock set from the firmware, bzdisplayd never restarted (without a framebuffer it exits 69 and stays `failed`), a PSCI reboot and a PSCI power-off. `boot: power off` ends the machine, so it is always the last case.
+The full suite runs on the reference configuration: QEMU `virt` booted through ACPI, a Cortex-A72, one CPU, GICv2 with a GICv2m frame, and PCIe-only devices: a `virtio-keyboard-pci` and three `virtio-blk-pci` (the root disk, the home disk, the ESP) on the root bus, next to the PCIe test devices of phases P4 and P5. QEMU describes its virtio-mmio devices to ACPI only in AML, which Bazzulto does not read, so they exist only on the devicetree path (`QEMU_MACHINE_OPTIONS=virt,acpi=off`, and `QEMU_BUS=mmio` for the virtio-mmio devices). `make test-matrix` (run by `make test`) then boots the other configurations and runs only the cases whose name starts with `boot:` (`CASE_PREFIX=boot:`): the shell prompt, typing on the virtio keyboard, a file written and read back, Ctrl-C, a clock set from the firmware, bzdisplayd never restarted (without a framebuffer it exits 69 and stays `failed`), a PSCI reboot and a PSCI power-off. `boot: power off` ends the machine, so it is always the last case.
 
 | Target | `-machine` / `-cpu` / `-smp` | What it exercises |
 |---|---|---|
-| `make test-matrix-el2` | `virt,acpi=off,virtualization=on` / `cortex-a76` | kernel entered at EL2 with VHE, EL2 physical timer, PSCI over SMC |
+| `make test-matrix-el2` | `virt,virtualization=on` / `cortex-a76` | kernel entered at EL2 with VHE, EL2 physical timer, PSCI over SMC |
 | `make test-matrix-smp4` | default / default / `4` | four CPUs listed, three left powered off |
-| `make test-matrix-gicv3` | `virt,acpi=off,gic-version=3` | GICv3: redistributor found by affinity, affinity routing |
+| `make test-matrix-gicv3` | `virt,gic-version=3` | GICv3 with an ITS: redistributors from the MADT, MSI through the ITS |
+| `make test-matrix-gicv3-v2m` | `virt,gic-version=3,msi=gicv2m` | GICv3 with a GICv2m frame instead of the ITS |
+| `make test-matrix-noncoherent` | default, booted from `build/esp-noncoherent` (kernel command line `dma=noncoherent`) | every virtio device given DMA cache maintenance (`hal::dma`) as if the firmware had not said it is coherent |
+| `make test-matrix-dt-mmio` | `virt,acpi=off`, `QEMU_BUS=mmio` | the devicetree path with legacy virtio-mmio disks and keyboard |
+| `make test-matrix-dt-gicv3` | `virt,acpi=off,gic-version=3` | the PCIe devices through a devicetree host bridge, MSI through the ITS by `msi-map` |
+| `make test-matrix-dt-gicv3-v2m` | `virt,acpi=off,gic-version=3,msi=gicv2m` | the same, MSI through the GICv2m frame |
 | `make test-matrix-el2-gicv3-smp4` | all three | the combination |
 | `make test-matrix-uart-only` | default, without `-device ramfb` (`QEMU_SCREEN=`) | no framebuffer: the kernel and the shell use the PL011 only |
-| `make test-matrix-acpi-gicv2` | `virt` (ACPI) | boot log: ACPI discovery, GICv2 + v2m frame, SPCR PL011, PSCI over HVC |
-| `make test-matrix-acpi-gicv3` | `virt,gic-version=3` (ACPI) | boot log: GICv3 with redistributors from MADT GICR structures, ITS listed |
-| `make test-matrix-acpi-el2-gicv3-smp4` | `virt,virtualization=on,gic-version=3` / `cortex-a76` / `4` (ACPI) | boot log: kernel at EL2, EL2 timer from the GTDT, PSCI over SMC, four GICCs |
+| `make test-matrix-nodisk-gicv2` | `virt` (ACPI), no data disk | boot log: ACPI discovery, GICv2 + v2m frame, SPCR PL011, PSCI over HVC |
+| `make test-matrix-nodisk-gicv3` | `virt,gic-version=3` (ACPI), no data disk | boot log: GICv3 with redistributors from MADT GICR structures, ITS listed |
+| `make test-matrix-nodisk-gicv3-v2m` | `virt,gic-version=3,msi=gicv2m` (ACPI), no data disk | boot log: GICv3 with a GICv2m frame |
+| `make test-matrix-nodisk-el2-gicv3-smp4` | `virt,virtualization=on,gic-version=3` / `cortex-a76` / `4` (ACPI), no data disk | boot log: kernel at EL2, EL2 timer from the GTDT, PSCI over SMC, four GICCs |
 
-The ACPI configurations cannot reach a shell yet: QEMU describes its virtio-mmio disks and keyboard only in AML, which Bazzulto does not interpret (release 1.1 decision D4), so the kernel stops with `[storage] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller`. They run `run_qemu_boot_log.py` instead of the boot subset (`make test-boot-log`): it waits for the expected lines in order (the discovered machine, `GIC: GICv`, `PSCI: version`, `Exceptions: vectors set, IRQs unmasked`, the storage refusal), then two more seconds, and fails on a panic, an exception or an unexpected INTID. The full suite moves to ACPI with virtio-pci in phase P6.
+The `nodisk-*` configurations check the machine description and the refusal path: with no data disk (only the ESP) the kernel stops with `[storage] refused: no disk with a Btrfs volume labelled BAZZULTO on a supported controller`, and they run `run_qemu_boot_log.py` instead of the boot subset (`make test-boot-log`): it waits for the expected lines in order (the discovered machine, `GIC: GICv`, `PSCI: version`, the PCIe enumeration, `Exceptions: vectors set, IRQs unmasked`, the MSI self-test, the storage refusal), then two more seconds, and fails on a panic, an exception or an unexpected INTID.
 
-Any configuration can also be run by hand: `make test-boot-subset QEMU_MACHINE_OPTIONS=... QEMU_CPU=... QEMU_SMP=... QEMU_SCREEN=...`, or the full suite with `make test` and the same variables. The EL2 configuration needs a CPU with FEAT_VHE: on an Armv8.0 CPU (the A72) Limine enters the kernel at EL1 even with `virtualization=on`. 
+Any configuration can also be run by hand: `make test-boot-subset QEMU_MACHINE_OPTIONS=... QEMU_CPU=... QEMU_SMP=... QEMU_SCREEN=... QEMU_BUS=pci|mmio ESP_DIR=...`, or the full suite with `make test` and the same variables. The EL2 configuration needs a CPU with FEAT_VHE: on an Armv8.0 CPU (the A72) Limine enters the kernel at EL1 even with `virtualization=on`. 
 `Guest.__init__` removes the `-monitor`, `-serial` and `-display` options from that command line.
 It adds its own: no display, serial output to a temporary `serial.log`, and the monitor on a local TCP port.
 
@@ -116,7 +122,7 @@ The `Makefile` builds these and `mkfs_btrfs` copies them to `/data/test` on `dis
 | File | Role |
 |---|---|
 | `run_qemu.py` | The regression runner and the `CASES` list. |
-| `run_qemu_boot_log.py` | Boots once and checks serial log lines in order; for configurations without a shell (ACPI until P6). |
+| `run_qemu_boot_log.py` | Boots once and checks serial log lines in order; for configurations that stop before a shell (the `nodisk-*` ACPI configurations). |
 | `libc/` | Static C programs that exercise musl on Bazzulto. |
 | `dynlink/` | Dynamically linked C programs: dynamic linker, `libc.so`, `libbsl.so.1`. |
 | `bsl/` | Rust programs for each BSL module, plus their shared check helpers. |

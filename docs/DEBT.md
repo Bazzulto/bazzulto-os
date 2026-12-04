@@ -103,15 +103,14 @@ pasar sus buffers al heap.
 La lista normativa está en `docs/specs/arm-platform-baseline.md`, "Current
 debt"; aquí, lo que queda de la fase P3 (ACPI, bz-i35.3):
 
-- No se interpreta AML (decisión D4): bajo ACPI, QEMU describe sus discos y
-  teclado virtio-mmio solo en el DSDT, así que el arranque ACPI se detiene
-  en `[storage] refused: ...` hasta virtio-pci (P6). La suite completa sigue
-  en `acpi=off` hasta entonces.
-- Bajo ACPI no se ejercitan, por falta de shell, la entrega continua del tick,
-  la interrupción de recepción de la UART ni PSCI `SYSTEM_OFF` /
-  `SYSTEM_RESET`: el caso de arranque comprueba `PSCI_VERSION` por el
-  conducto del FADT y que no haya INTID inesperados ni excepciones. Se
-  cubren cuando la suite pase a ACPI (P6).
+- No se interpreta AML (decisión D4): bajo ACPI no se encuentra nada que QEMU
+  describa solo en el DSDT (discos y teclado virtio-mmio, RTC ACPI, `_CCA`);
+  desde P6 los discos y el teclado de la suite son virtio-pci y no lo
+  necesitan.
+- Bajo ACPI, PSCI `SYSTEM_OFF` / `SYSTEM_RESET` y la entrega continua del tick
+  los cubre el subconjunto de arranque (`boot: a reboot ...`, `boot: power
+  off`) en cada configuración de la matriz; la interrupción de recepción de
+  la UART no la ejercita ningún caso (la suite teclea por el teclado virtio).
 - Los redistribuidores GICv3 dados por el `GICR Base Address` de cada GICC
   solo se prueban en el host (tabla derivada de `APIC.its_off`): QEMU usa
   siempre estructuras GICR.
@@ -124,8 +123,13 @@ debt"; aquí, lo que queda de la fase P3 (ACPI, bz-i35.3):
   tabla de dispositivos plana (sin tabla indirecta) y una sola colección (la
   CPU de arranque); un ITS o redistribuidor que no admite Inner Shareable se
   rechaza porque no hay mantenimiento de caché. El self-test de
-  `drivers/pcie/selftest.rs` lleva un transporte virtio-pci mínimo que P6
-  sustituye por el driver real.
+  `drivers/pcie/selftest.rs` sigue llevando su propio transporte virtio-pci
+  mínimo (virtio-rng) en vez de usar `drivers/virtio/pci.rs`.
+- virtio-pci (P6): el mantenimiento de caché DMA (`hal::dma`) solo se ejecuta
+  en QEMU forzado con `dma=noncoherent` (el hardware es coherente), nunca en
+  una máquina no coherente real; `dma-coherent` se busca solo en el propio
+  nodo, no en sus padres; solo se maneja el primer virtio-input, supuesto
+  teclado; `blk_size` (D12) sigue sin leerse (P7); sin IOMMU.
 - PCIe (P4): la enumeración recorre todos los buses de cada ventana ECAM
   asumiendo que leer una función ausente devuelve todo unos; un controlador
   que lanza SError no está soportado. Bajo ACPI las direcciones PCI de los BAR se

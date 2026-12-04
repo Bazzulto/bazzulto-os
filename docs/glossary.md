@@ -264,9 +264,12 @@ See [`kernel/src/vdso/`](../kernel/src/vdso/README.md); the numbering is frozen 
 The layer that gives every filesystem the same interface (inodes, paths, mounts) and routes each path to the right mount.
 See [`kernel/src/fs/mount.rs`](../kernel/src/fs/mount.rs) `vfs_init`, `vfs_mount`, and [`kernel/src/fs/vfs.rs`](../kernel/src/fs/vfs.rs).
 
-**virtio / virtio-mmio.**
-A standard interface for virtual devices; a virtio-mmio device is a register window and an interrupt, each described by a devicetree `virtio,mmio` node.
-Bazzulto uses virtio-blk (disks) and virtio-keyboard; see [`kernel/src/drivers/virtio/`](../kernel/src/drivers/virtio/README.md).
+**virtio / virtio-mmio / virtio-pci.**
+A standard interface for virtual devices. A virtio-mmio device is a register window and an interrupt, each described by a devicetree `virtio,mmio` node. A virtio-pci device is a PCIe function whose registers are found through vendor-specific capabilities in its configuration space and whose interrupts are MSI-X vectors.
+Bazzulto uses virtio-blk (disks) and virtio-input (keyboard) on both; see [`kernel/src/drivers/virtio/`](../kernel/src/drivers/virtio/README.md) and [the walkthrough](explanation/walkthroughs/virtio-pci-device.md).
+
+**Cache-coherent DMA.**
+A device whose memory accesses go through the same caches as the CPU's, so the CPU need not clean or invalidate cache lines around a transfer. The firmware says whether a device is (IORT Cache Coherent Attribute on ACPI, `dma-coherent` on a devicetree); Bazzulto assumes it is not when the firmware is silent (decision D14) and then calls `hal::dma` around every transfer.
 
 **Wait status.**
 The integer `wait` returns: exit code in bits 15:8, or the killing signal in bits 6:0, as POSIX encodes it.
