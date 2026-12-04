@@ -217,6 +217,10 @@ pub unsafe fn init(hhdm_offset: u64) {
         let name = crate::drivers::virtio::block::disk_name(disk_count());
         register_disk(Arc::new(LogicalDisk::new(crate::drivers::virtio::block::VirtioBlockDriver { index }, name)));
     }
+    for driver in crate::drivers::nvme::init_all(hhdm_offset) {
+        let name = crate::drivers::virtio::block::disk_name(disk_count());
+        register_disk(Arc::new(LogicalDisk::new(driver, name)));
+    }
 }
 
 /// Total capacity in 512-byte sectors for disk 0.

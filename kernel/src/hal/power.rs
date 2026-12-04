@@ -4,7 +4,8 @@
 // the firmware. Which instruction reaches PSCI (HVC or SMC, the
 // "conduit") is a fact of the machine: the ACPI FADT `ARM_BOOT_ARCH`
 // flags or the devicetree `/psci` `method` (`platform::psci_conduit`).
-// Without a usable PSCI the CPU halts with the baseline's message
+// Before either, every NVMe controller is told to shut down
+// (`drivers::nvme::shutdown_all`, NVMe Base 3.6). Without a usable PSCI the CPU halts with the baseline's message
 // (docs/specs/arm-platform-baseline.md §9).
 
 use crate::arch::arm64::psci;
@@ -22,6 +23,7 @@ fn halt_without_psci() -> ! {
 /// # Safety
 /// Ends all execution; the caller must have written back what must survive.
 pub unsafe fn power_off() -> ! {
+    crate::drivers::nvme::shutdown_all();
     match crate::platform::psci_conduit() {
         Some(conduit) => psci::system_off(conduit),
         None => halt_without_psci(),
@@ -33,6 +35,7 @@ pub unsafe fn power_off() -> ! {
 /// # Safety
 /// Ends all execution; the caller must have written back what must survive.
 pub unsafe fn reset() -> ! {
+    crate::drivers::nvme::shutdown_all();
     match crate::platform::psci_conduit() {
         Some(conduit) => psci::system_reset(conduit),
         None => halt_without_psci(),
