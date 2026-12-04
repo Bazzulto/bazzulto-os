@@ -37,3 +37,15 @@ path = "tests/pcie.rs"
 [[test]]
 name = "its"
 path = "tests/its.rs"
+
+# NVMe wire formats (kernel/src/drivers/nvme/format.rs): CAP, commands,
+# completions, IDENTIFY structures, PRP entries.
+[[test]]
+name = "nvme"
+path = "tests/nvme.rs"
+
+# The 512-byte sector to logical block translation
+# (kernel/src/hal/block_translate.rs) on an in-memory device.
+[[test]]
+name = "block_translate"
+path = "tests/block_translate.rs"
